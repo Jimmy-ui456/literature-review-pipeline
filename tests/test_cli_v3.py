@@ -53,6 +53,33 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertEqual(manifest["counts"]["raw_before_failure"], 1)
             self.assertEqual(manifest["counts"]["by_source"], {"europepmc": 1})
 
+    def test_epmc_changed_hitcount_preserves_checkpoint_and_failed_event(self):
+        first = [{"id": str(index), "source": "MED", "title": f"First page {index}"}
+                 for index in range(100)]
+        for next_total, second in ((99, []), (102, [{"id": "101", "source": "MED", "title": "Second page"}])):
+            with self.subTest(next_total=next_total), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                pages = [({"hitCount": 101, "nextCursorMark": "next", "resultList": {"result": first}}, {}),
+                         ({"hitCount": next_total, "nextCursorMark": "later", "resultList": {"result": second}}, {})]
+                with patch("litsearch.cli.MetadataStore.get", side_effect=pages) as get, \
+                        patch("litsearch.net.HttpClient.get_json", side_effect=AssertionError("unexpected network")), \
+                        self.assertRaises(RuntimeError):
+                    run(self.args(root, ["--source", "europepmc", "--search-max", "200"]))
+                self.assertEqual(get.call_count, 2)
+                records = json.loads((root / "output/raw_records.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(records), 100)
+                self.assertEqual({record["title"] for record in records}, {row["title"] for row in first})
+                manifest = json.loads((root / "output/run_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["status"], "failed")
+                self.assertEqual(manifest["counts"]["raw_before_failure"], 100)
+                self.assertEqual(manifest["counts"]["by_source"], {"europepmc": 100})
+                events = [json.loads(line) for line in (root / "output/events.jsonl").read_text(encoding="utf-8").splitlines()]
+                coverage = [event for event in events if event["stage"] == "search_coverage"]
+                self.assertEqual(len(coverage), 1)
+                self.assertEqual(coverage[0]["status"], "failed")
+                self.assertIn(f"initial=101; current={next_total}; retrieved=100", coverage[0]["message"])
+                self.assertFalse(any(event["source"] == "europepmc" and event["status"] == "success" for event in events))
+
     def test_pubmed_failure_keeps_partial_checkpoint_and_id_diagnostic(self):
         def partial_pubmed(*args, **kwargs):
             kwargs["on_batch"]([Record(title="received PMID 1", doi="10.1234/one", pmid="1")])

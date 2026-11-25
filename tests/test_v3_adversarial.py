@@ -317,6 +317,47 @@ class PaginationAndSecurityTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
         self.assertEqual(events[-1].status, "truncated")
 
+    def test_epmc_hitcount_changes_fail_before_second_batch(self):
+        first = {"id": "1", "source": "MED", "title": "First"}
+        second = {"id": "2", "source": "MED", "title": "Second"}
+        for changed_total in (1, 3):
+            with self.subTest(changed_total=changed_total):
+                class Client:
+                    def __init__(self):
+                        self.pages = iter([
+                            {"hitCount": 2, "nextCursorMark": "next", "resultList": {"result": [first]}},
+                            {"hitCount": changed_total, "nextCursorMark": "last", "resultList": {"result": [second]}},
+                        ])
+                    def get_json(self, url):
+                        return next(self.pages)
+                events, batches = [], []
+                with self.assertRaisesRegex(ValueError, f"initial=2; current={changed_total}; retrieved=1"):
+                    fetch_europepmc(10, client=Client(), topic=load_topic(), events=events,
+                                    on_batch=batches.append, sleeper=lambda _: None)
+                self.assertEqual([[record.title for record in batch] for batch in batches], [["First"]])
+                self.assertEqual([(event.stage, event.status) for event in events], [("search_coverage", "failed")])
+
+    def test_epmc_stable_hitcount_zero_and_budget(self):
+        class Client:
+            def __init__(self, pages):
+                self.pages = iter(pages)
+            def get_json(self, url):
+                return next(self.pages)
+        def result(total, rows, cursor="next"):
+            return {"hitCount": total, "nextCursorMark": cursor, "resultList": {"result": rows}}
+        first = {"id": "1", "source": "MED", "title": "First"}
+        second = {"id": "2", "source": "MED", "title": "Second"}
+        for pages, limit, expected, status in (
+                ([result(0, [])], 10, [], "success"),
+                ([result(2, [first]), result(2, [second], "last")], 10, ["First", "Second"], "success"),
+                ([result(2, [first])], 1, ["First"], "truncated")):
+            with self.subTest(expected=expected):
+                events = []
+                records = fetch_europepmc(limit, client=Client(pages), topic=load_topic(), events=events,
+                                          sleeper=lambda _: None)
+                self.assertEqual([record.title for record in records], expected)
+                self.assertEqual(events[-1].status, status)
+
     def test_epmc_loop_is_failure_not_success(self):
         class Client:
             def get_json(self, url):

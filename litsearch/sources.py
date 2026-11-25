@@ -373,7 +373,7 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
     seen_cursors: set[str] = set()
     seen_ids: set[tuple[str, str]] = set()
     records: list[Record] = []
-    total = 0
+    total = None
     while len(records) < max_results:
         if cursor in seen_cursors:
             raise ValueError("Europe PMC cursor repeated before all requested results were read")
@@ -384,7 +384,15 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
         items = (data.get("resultList") or {}).get("result")
         if not isinstance(items, list) or "hitCount" not in data:
             raise ValueError("Europe PMC search response is invalid")
-        total = int(data["hitCount"])
+        page_total = int(data["hitCount"])
+        if total is None:
+            total = page_total
+        elif page_total != total:
+            message = (f"Europe PMC hitCount changed during pagination: "
+                       f"initial={total}; current={page_total}; retrieved={len(records)}")
+            events.append(AuditEvent("search_coverage", "failed", f"query={query}; {message}",
+                                     source="europepmc"))
+            raise ValueError(message)
         batch = []
         for item in items:
             identity = (str(item.get("source") or ""), str(item.get("id") or ""))
