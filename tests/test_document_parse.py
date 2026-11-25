@@ -10,9 +10,10 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from litsearch.document_parse import (Options, ParseError, _continuations, _ocr_image,
                                       _merge_pdf_wrapped_rows, _pdf_column_gutter,
@@ -356,6 +357,41 @@ class DocumentParseTests(unittest.TestCase):
         self.assertEqual(result["quality"], "noisy_or_empty")
         self.assertEqual(result["table_candidates"][0]["status"], "unresolved")
         self.assertIsNone(result["table_candidates"][0]["cells"][0]["rowspan"])
+
+    def test_cumulative_ocr_budget_excludes_rejected_page_tables(self):
+        def ocr(_source, number, _opts, _deadline):
+            return {"table_candidates": [{"page": number, "cells": [{}, {}], "grid": [[0, 1]]}],
+                    "quality": "confidence_only_not_validated", "raw_tsv": TSV, "text": "Synthetic row",
+                    "words": [{"bbox_pixels": [1, 2, 3, 4]}]}
+
+        pdf_pages = [Mock(width=100, height=100, rotation=0, chars=[],
+                          extract_text=Mock(return_value=""), find_tables=Mock(return_value=[]))
+                     for _ in range(2)]
+        for suffix, adapter, source in (
+            (".pdf", "_ocr_pdf", SimpleNamespace(pages=pdf_pages)),
+            (".tiff", "_ocr_image", Mock(n_frames=2)),
+        ):
+            with self.subTest(suffix=suffix):
+                path = self.root / ("synthetic" + suffix)
+                path.write_bytes(b"synthetic adapter input")
+                dependency = SimpleNamespace(open=lambda _: nullcontext(source))
+                with (
+                    patch("litsearch.document_parse._dependency", return_value=dependency),
+                    patch("litsearch.document_parse._pdf_text_candidates", return_value=[]),
+                    patch("litsearch.document_parse." + adapter, side_effect=ocr),
+                ):
+                    report = parse_document(path, Options(ocr="always", max_cells=3))
+                first, second = report["pages"]
+                self.assertEqual(report["tables"], first["ocr"]["table_candidates"])
+                self.assertEqual(len(report["tables"]), 1)
+                self.assertEqual(report["tables"][0]["source_sha256"], report["source"]["sha256"])
+                self.assertEqual(second["ocr"]["table_candidates"], [])
+                self.assertEqual(second["ocr"]["raw_tsv"], TSV)
+                self.assertEqual(second["ocr"]["text"], "Synthetic row")
+                self.assertEqual(second["ocr"]["words"], [{"bbox_pixels": [1, 2, 3, 4]}])
+                self.assertEqual(second["status"], "partial")
+                self.assertEqual(report["status"], "partial")
+                self.assertIn("Document total cell/grid count exceeds max_cells", str(report["errors"]))
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow optional")
     def test_ocr_missing_engine_timeout_and_failure(self):

@@ -218,6 +218,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     source_counts[source] = len(raw_records) - before
                     events.append(AuditEvent("search", "success", f"读取{source_counts[source]}条", source=source))
                 except Exception as exc:
+                    received = len(raw_records) - before
+                    if received:
+                        source_counts[source] = received
                     events.append(AuditEvent("search", "failed", f"{type(exc).__name__}: {exc}", source=source))
                     if not args.allow_partial_sources:
                         raise RuntimeError(f"{source}检索失败，已保留收到的原始记录；重试或明确 --allow-partial-sources") from exc

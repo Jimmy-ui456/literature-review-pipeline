@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 from .core import norm_title, title_key
-from .discovery import _doi, _epmc_id
+from .discovery import _doi, _epmc_id, _is_doi_seed_observation, _title_representation_variants
 from .models import Record
 from .verification import epmc_record
 
@@ -211,7 +211,26 @@ def convert_discovery(path: Path) -> tuple[list[dict], dict]:
             if len(values) > 1:
                 computed[prefix.rstrip(":")] = sorted(values)
         candidate_meta["computed_conflicts"] = computed
-        candidate_meta["withheld"] = bool(conflicts or computed)
+        effective_conflicts = conflicts.copy()
+        # Discovery omits the former title declaration for equivalent formats.
+        # Preserve its conservative treatment when an observation cannot be checked.
+        variants = _title_representation_variants(observations)
+        incomplete_variants = bool(variants and any(
+            "unresolved_reason" in link and not _is_doi_seed_observation(link["observation"])
+            for link in candidate_links
+        ))
+        if incomplete_variants:
+            candidate_meta["withheld_incomplete_title_variants"] = True
+        if ("title" in conflicts
+                and all("unresolved_reason" not in link or _is_doi_seed_observation(link["observation"])
+                        for link in candidate_links)
+                and all(record.doi for record, _, _ in prepared)):
+            declared = conflicts["title"]
+            if variants and isinstance(declared, list) and len(declared) == 2 and all(
+                value in declared for value in variants
+            ):
+                del effective_conflicts["title"]
+        candidate_meta["withheld"] = bool(effective_conflicts or computed or incomplete_variants)
         if candidate_meta["withheld"]:
             for link in candidate_links:
                 if "unresolved_reason" in link:

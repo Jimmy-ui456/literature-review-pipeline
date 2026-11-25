@@ -9,6 +9,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from litsearch.discovery import Budgets, build_plan, execute, main, validate_aliases, validate_plan, validate_seeds
+from litsearch.discovery_bridge import convert_discovery
 from litsearch.net import Response
 from litsearch.topics import load_topic
 
@@ -570,6 +571,188 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(set(candidate["identifiers"]), {"epmc:MED:1", "doi:10.1234/same"})
         self.assertEqual({obs["route"]["provider"] for obs in candidate["observations"]}, {"europepmc", "crossref"})
         self.assertIn("title", candidate["conflicts"])
+
+    def test_same_title_mixed_provider_candidate_reaches_bridge(self):
+        title = "Synthetic shared title"
+        epmc = article("1", title, doi="10.1234/same")
+        crossref = crossref_article("same", title)
+
+        def handler(url):
+            if urlsplit(url).netloc == "api.crossref.org":
+                return crossref_page([crossref])
+            return page(rows=[epmc])
+
+        report, _, out = self.run_discovery(handler, self.plan(sources=["europepmc", "crossref"]))
+        candidate = report["candidates"][0]
+        self.assertEqual(candidate["conflicts"], {})
+        path = out / "discovery.json"
+        rows, provenance = convert_discovery(path)
+        self.assertEqual(len(rows), len(candidate["observations"]))
+        self.assertFalse(provenance["candidates"][0]["withheld"])
+        for observation in candidate["observations"]:
+            expected = epmc if observation["route"]["provider"] == "europepmc" else crossref
+            self.assertEqual(observation["payload"], expected)
+        self.assertEqual(candidate["status"], "unreviewed")
+        self.assertIsNone(candidate["approval"])
+
+        for declared, withheld in [
+            ({"title": [title, [title]]}, False),
+            ({"title": [title, [title]], "unknown": ["value"]}, True),
+            ({"title": [title, ["Unobserved title"]]}, True),
+        ]:
+            with self.subTest(declared=declared):
+                candidate["conflicts"] = declared
+                path.write_text(json.dumps(report), encoding="utf-8")
+                rows, provenance = convert_discovery(path)
+                saved = provenance["candidates"][0]
+                self.assertEqual(saved["withheld"], withheld)
+                self.assertEqual(saved["conflicts"], declared)
+                self.assertEqual(len(rows), 0 if withheld else len(candidate["observations"]))
+
+        candidate["conflicts"] = {"title": [title, [title]]}
+        for change in [{"DOI": "10.1234/different"}, {"author": "invalid"}, {"title": [title.upper()]}]:
+            with self.subTest(change=change):
+                for observation in candidate["observations"]:
+                    if observation["route"]["provider"] == "crossref":
+                        observation["payload"] = {**crossref, **change}
+                path.write_text(json.dumps(report), encoding="utf-8")
+                rows, provenance = convert_discovery(path)
+                self.assertEqual(rows, [])
+                self.assertTrue(provenance["candidates"][0]["withheld"])
+
+    def test_equivalent_title_formats_with_invalid_observation_are_withheld(self):
+        title = "Synthetic shared title"
+        for invalid_provider in ("europepmc", "crossref"):
+            with self.subTest(invalid_provider=invalid_provider):
+                epmc = article("1", title, doi="10.1234/same")
+                crossref = crossref_article("same", title)
+                if invalid_provider == "europepmc":
+                    epmc["authorList"] = "invalid"
+                else:
+                    crossref["author"] = "invalid"
+
+                def handler(url):
+                    return (crossref_page([crossref]) if urlsplit(url).netloc == "api.crossref.org"
+                            else page(rows=[epmc]))
+
+                out = self.root / invalid_provider
+                report = execute(self.plan(sources=["europepmc", "crossref"]), out,
+                                 online=True, client=FakeClient(handler))
+                candidate = report["candidates"][0]
+                self.assertEqual(candidate["conflicts"], {})
+                path = out / "discovery.json"
+                for declared in ({}, {"title": [title, [title]]}):
+                    with self.subTest(declared=declared):
+                        candidate["conflicts"] = declared
+                        path.write_text(json.dumps(report), encoding="utf-8")
+                        rows, provenance = convert_discovery(path)
+                        self.assertEqual(rows, [])
+                        self.assertTrue(provenance["candidates"][0]["withheld"])
+                        links = provenance["observations"]
+                        self.assertTrue(all(link["unresolved_reason"] == "withheld_conflicting_candidate"
+                                            for link in links))
+                        self.assertTrue(any("normalization_error" in link for link in links))
+                        self.assertEqual([link["observation"] for link in links], candidate["observations"])
+
+    def test_invalid_observation_with_doi_seed_retains_original_provenance(self):
+        title = "Synthetic shared title"
+        doi = "10.1234/same"
+        def handler(url):
+            if urlsplit(url).netloc == "api.crossref.org":
+                return crossref_page([{**crossref_article("same", title), "author": "invalid"}])
+            return page(rows=[article("1", title, doi=doi)])
+        report, _, out = self.run_discovery(
+            handler, self.plan(sources=["europepmc", "crossref"], seeds=[{"doi": doi}], depth=0))
+        candidate = report["candidates"][0]
+        original_seed = {"payload": {"doi": doi}, "route": {"kind": "seed"}, "request_id": None}
+        self.assertEqual(candidate["observations"][0], original_seed)
+        self.assertEqual(candidate["conflicts"], {})
+        for declared in ({}, {"title": [title, [title]]}):
+            with self.subTest(declared=declared):
+                candidate["conflicts"] = declared
+                path = out / "discovery.json"
+                path.write_text(json.dumps(report), encoding="utf-8")
+                rows, provenance = convert_discovery(path)
+                self.assertEqual(rows, [])
+                self.assertTrue(provenance["candidates"][0]["withheld"])
+                seed_link = provenance["observations"][0]
+                self.assertEqual(seed_link["observation"], original_seed)
+                self.assertEqual(seed_link["normalization_error"], "Unsupported or missing stable source identifier")
+
+    def test_ordinary_incomplete_candidate_is_not_withheld(self):
+        title = "Synthetic shared title"
+        first = crossref_article("same", title)
+        invalid = {**first, "author": "invalid"}
+        calls = []
+        def handler(url):
+            calls.append(url)
+            return crossref_page([first if len(calls) == 1 else invalid])
+        report, _, out = self.run_discovery(handler, self.plan(sources=["crossref"]))
+        candidate = report["candidates"][0]
+        self.assertEqual(candidate["conflicts"], {})
+        rows, provenance = convert_discovery(out / "discovery.json")
+        self.assertFalse(provenance["candidates"][0]["withheld"])
+        self.assertGreater(len(rows), 0)
+        self.assertTrue(any("Invalid Crossref authors" == link.get("unresolved_reason")
+                            for link in provenance["observations"]))
+
+    def test_doi_seed_does_not_block_matching_provider_titles(self):
+        title = "Synthetic shared title"
+        doi = "10.1234/same"
+        seed = {"payload": {"doi": doi}, "route": {"kind": "seed"}, "request_id": None}
+
+        def handler(url):
+            parts = urlsplit(url)
+            if parts.netloc == "api.crossref.org":
+                return crossref_page([crossref_article("same", title)])
+            return page(rows=[article("1", title, doi=doi)])
+
+        plan = self.plan(sources=["europepmc", "crossref"], seeds=[seed["payload"]], depth=0)
+        report, _, out = self.run_discovery(handler, plan)
+        self.assertEqual(len(report["candidates"]), 1)
+        candidate = report["candidates"][0]
+        self.assertEqual(candidate["observations"][0], seed)
+        self.assertEqual(candidate["conflicts"], {})
+        expected_records = len(candidate["observations"]) - 1
+        self.assertGreaterEqual(expected_records, 2)
+        path = out / "discovery.json"
+
+        for declared in ({}, {"title": [title, [title]]}):
+            with self.subTest(declared=declared):
+                candidate["conflicts"] = declared
+                path.write_text(json.dumps(report), encoding="utf-8")
+                rows, provenance = convert_discovery(path)
+                self.assertEqual(len(rows), expected_records)
+                self.assertEqual(provenance["candidates"][0]["conflicts"], declared)
+                seed_link = provenance["observations"][0]
+                self.assertEqual(seed_link["observation"], seed)
+                self.assertIsNone(seed_link["record_index"])
+                self.assertEqual(seed_link["unresolved_reason"], "Unsupported or missing stable source identifier")
+
+        for invalid_seed in (
+            {**seed, "route": {"kind": "query"}},
+            {**seed, "route": {"kind": "seed", "provider": "crossref"}},
+            {**seed, "request_id": 0},
+            {"payload": seed["payload"], "route": seed["route"]},
+            {**seed, "payload": {"doi": doi, "year": 2025}},
+            {**seed, "payload": {"doi": "10.1234/different"}},
+        ):
+            with self.subTest(invalid_seed=invalid_seed):
+                candidate["observations"][0] = invalid_seed
+                path.write_text(json.dumps(report), encoding="utf-8")
+                rows, provenance = convert_discovery(path)
+                self.assertEqual(rows, [])
+                self.assertTrue(provenance["candidates"][0]["withheld"])
+
+        candidate["observations"][0] = seed
+        for observation in candidate["observations"][1:]:
+            if observation["route"]["provider"] == "crossref":
+                observation["payload"]["title"] = ["Different title"]
+        candidate["conflicts"] = {"title": [title, ["Different title"]]}
+        path.write_text(json.dumps(report), encoding="utf-8")
+        rows, provenance = convert_discovery(path)
+        self.assertEqual(rows, [])
+        self.assertTrue(provenance["candidates"][0]["withheld"])
 
     def test_crossref_existing_keyword_candidate_still_expands_from_seed(self):
         plan = self.plan(sources=["crossref"], seeds=[{"doi": "10.1234/seed"}], depth=2)

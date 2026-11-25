@@ -57,6 +57,32 @@ def _doi(value: Any) -> str:
     return value.casefold() if re.fullmatch(r"10\.\d{4,9}/[^\s\"<>\\]{1,180}", value) else ""
 
 
+def _is_doi_seed_observation(observation: dict) -> bool:
+    payload = observation["payload"]
+    return (
+        observation["route"] == {"kind": "seed"}
+        and "request_id" in observation
+        and observation["request_id"] is None
+        and payload.keys() == {"doi"}
+        and bool(_doi(payload["doi"]))
+    )
+
+
+def _title_representation_variants(observations: list[dict]) -> tuple[str, list[str]] | None:
+    payloads = [observation["payload"] for observation in observations]
+    titles = [observation["payload"].get("title") for observation in observations
+              if not _is_doi_seed_observation(observation)]
+    title = next((value for value in titles if isinstance(value, str)), "")
+    if not title.strip() or [title] not in titles or any(value not in (title, [title]) for value in titles):
+        return None
+    primary_dois = {_doi(payload.get("doi") or payload.get("DOI")) for payload in payloads}
+    explicit_dois = {_doi(payload[field]) for payload in payloads for field in ("doi", "DOI")
+                     if payload.get(field)}
+    if len(primary_dois) != 1 or "" in primary_dois or explicit_dois != primary_dois:
+        return None
+    return title, [title]
+
+
 def _epmc_id(source: Any, identifier: Any) -> tuple[str, str] | None:
     if not isinstance(source, str) or not isinstance(identifier, str):
         return None
@@ -483,7 +509,9 @@ class Discovery:
                 value = obs["payload"].get(field)
                 if value is not None and value not in vals:
                     vals.append(value)
-            if len(vals) > 1:
+            if len(vals) > 1 and not (
+                field == "title" and _title_representation_variants(candidate["observations"])
+            ):
                 candidate["conflicts"][field] = vals
         return candidate["candidate_id"], fresh
 

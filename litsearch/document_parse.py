@@ -1192,6 +1192,14 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
             raise ParseError("Document total cell/grid count exceeds max_cells")
         report["tables"].extend(tables)
         table_cells += extra
+
+    def add_ocr_tables(ocr):
+        try:
+            add_tables(ocr["table_candidates"])
+        except ParseError:
+            ocr["table_candidates"] = []
+            raise
+
     suffix = path.suffix.lower()
     if suffix in {".html", ".htm"}:
         selected_pages(opts.pages, 1, opts.max_pages)
@@ -1257,7 +1265,7 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
                     if needs_ocr:
                         try:
                             page_report["ocr"] = _ocr_pdf(raw, number, opts, deadline)
-                            add_tables(page_report["ocr"]["table_candidates"])
+                            add_ocr_tables(page_report["ocr"])
                             if page_report["ocr"]["quality"] == "noisy_or_empty":
                                 page_report["errors"].append({"layer": "ocr_quality", "error": "OCR empty or contains low-confidence words; unusable without review"})
                         except Exception as exc:
@@ -1287,7 +1295,7 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
                 try:
                     image.seek(number - 1)
                     page_report["ocr"] = _ocr_image(image, number, opts, deadline)
-                    add_tables(page_report["ocr"]["table_candidates"])
+                    add_ocr_tables(page_report["ocr"])
                     if page_report["ocr"]["quality"] == "noisy_or_empty":
                         page_report["status"] = "partial"
                         report["errors"].append({"page": number, "layer": "ocr_quality", "error": "OCR empty or low-confidence; requires review"})

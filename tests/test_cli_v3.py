@@ -27,6 +27,7 @@ class CliIntegrationTests(unittest.TestCase):
             with patch("litsearch.net.HttpClient.get_json", side_effect=AssertionError("unexpected network")):
                 result = run(args)
             self.assertEqual(result["review_ready"], 0)
+            self.assertEqual(result["by_source"], {})
             self.assertEqual(result["identity_verified"], 0)
             self.assertEqual(json.loads((root / "output/review_ready.json").read_text()), [])
             self.assertTrue((root / "output/all_screened_records.json").exists())
@@ -38,12 +39,19 @@ class CliIntegrationTests(unittest.TestCase):
             raise RuntimeError("simulated second-page failure")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch("litsearch.cli.fetch_europepmc", side_effect=partial), self.assertRaises(RuntimeError):
-                run(self.args(root))
+            args = self.args(root, ["--source", "europepmc", "--source", "pubmed", "--email", "a@example.org"])
+            with (
+                patch("litsearch.cli.fetch_europepmc", side_effect=partial),
+                patch("litsearch.cli.fetch_pubmed") as later_source,
+                self.assertRaises(RuntimeError),
+            ):
+                run(args)
+            later_source.assert_not_called()
             self.assertEqual(len(json.loads((root / "output/raw_records.json").read_text())), 1)
             manifest = json.loads((root / "output/run_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["status"], "failed")
             self.assertEqual(manifest["counts"]["raw_before_failure"], 1)
+            self.assertEqual(manifest["counts"]["by_source"], {"europepmc": 1})
 
     def test_pubmed_failure_keeps_partial_checkpoint_and_id_diagnostic(self):
         def partial_pubmed(*args, **kwargs):
@@ -62,11 +70,49 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertIn('missing', events)
             self.assertIn('2', events)
 
-    def test_all_sources_failed_not_completed_even_with_partial_allowed(self):
+    def test_partial_source_counts_survive_with_successful_source(self):
+        def partial(*args, **kwargs):
+            kwargs["on_batch"]([Record(title="Partial search result", doi="10.1234/one")])
+            raise RuntimeError("simulated second-page failure")
+
+        def success(*args, **kwargs):
+            kwargs["on_batch"]([Record(title="Complete search result", doi="10.1234/two")])
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch("litsearch.cli.fetch_europepmc", side_effect=RuntimeError("unavailable")), self.assertRaisesRegex(RuntimeError, "全部"):
-                run(self.args(root, ["--allow-partial-sources"]))
+            args = self.args(root, ["--allow-partial-sources", "--source", "europepmc",
+                                    "--source", "pubmed", "--email", "a@example.org"])
+            with (
+                patch("litsearch.cli.fetch_europepmc", side_effect=partial),
+                patch("litsearch.cli.fetch_pubmed", side_effect=success),
+            ):
+                result = run(args)
+            self.assertEqual(result["status"], "completed_with_warnings")
+            self.assertEqual(result["raw"], 2)
+            self.assertEqual(result["by_source"], {"europepmc": 1, "pubmed": 1})
+            events = [json.loads(line) for line in (root / "output/events.jsonl").read_text(encoding="utf-8").splitlines()]
+            search = [event for event in events if event["stage"] == "search" and event["source"] == "europepmc"]
+            self.assertEqual([(event["status"], event["message"]) for event in search],
+                             [("failed", "RuntimeError: simulated second-page failure")])
+
+    def test_all_sources_failed_not_completed_even_with_partial_allowed(self):
+        def partial(*args, **kwargs):
+            kwargs["on_batch"]([Record(title="Partial search result", doi="10.1234/one")])
+            raise RuntimeError("simulated second-page failure")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.args(root, ["--allow-partial-sources", "--source", "europepmc",
+                                    "--source", "pubmed", "--email", "a@example.org"])
+            with (
+                patch("litsearch.cli.fetch_europepmc", side_effect=partial),
+                patch("litsearch.cli.fetch_pubmed", side_effect=RuntimeError("unavailable")),
+                self.assertRaisesRegex(RuntimeError, "全部"),
+            ):
+                run(args)
+            manifest = json.loads((root / "output/run_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["status"], "failed")
+            self.assertEqual(manifest["counts"], {"raw_before_failure": 1, "by_source": {"europepmc": 1}})
 
     def test_truncated_search_is_visible_in_status(self):
         def capped(*args, **kwargs):
