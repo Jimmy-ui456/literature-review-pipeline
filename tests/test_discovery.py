@@ -1,6 +1,7 @@
 """Synthetic, offline adversarial coverage for recovery and citation graphs."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -695,6 +696,92 @@ class DiscoveryTests(unittest.TestCase):
         self.assertGreater(len(rows), 0)
         self.assertTrue(any("Invalid Crossref authors" == link.get("unresolved_reason")
                             for link in provenance["observations"]))
+
+    def test_doi_seed_spelling_conflicts_require_complete_matching_evidence(self):
+        title = "Synthetic shared title"
+        doi = "10.1234/same"
+        epmc_doi = "https://doi.org/10.1234/SAME"
+        crossref_doi = "https://dx.doi.org/10.1234/SAME"
+        def handler(url):
+            if urlsplit(url).netloc == "api.crossref.org":
+                return crossref_page([{**crossref_article("same", title), "DOI": crossref_doi}])
+            return page(rows=[article("1", title, doi=epmc_doi)])
+        report, _, out = self.run_discovery(
+            handler, self.plan(sources=["europepmc", "crossref"], seeds=[{"doi": doi}], depth=0))
+        original = report["candidates"][0]
+        self.assertEqual(set(original["conflicts"]["doi"]), {doi, epmc_doi})
+        path = out / "discovery.json"
+
+        def check(candidate, withheld):
+            report["candidates"] = [candidate]
+            path.write_text(json.dumps(report), encoding="utf-8")
+            rows, provenance = convert_discovery(path)
+            self.assertEqual(provenance["candidates"][0]["withheld"], withheld)
+            self.assertEqual(provenance["candidates"][0]["conflicts"], candidate["conflicts"])
+            self.assertEqual([link["observation"] for link in provenance["observations"]],
+                             candidate["observations"])
+            self.assertEqual(bool(rows), not withheld)
+            return provenance
+
+        for old_title in (False, True):
+            with self.subTest(old_title=old_title):
+                candidate = copy.deepcopy(original)
+                if old_title:
+                    candidate["conflicts"]["title"] = [title, [title]]
+                provenance = check(candidate, False)
+                self.assertEqual(provenance["observations"][0]["observation"], original["observations"][0])
+                self.assertIsNone(provenance["observations"][0]["record_index"])
+
+        # A second Crossref spelling can also produce an uppercase DOI declaration.
+        candidate = copy.deepcopy(original)
+        crossref = next(obs for obs in candidate["observations"] if "DOI" in obs["payload"])
+        extra = copy.deepcopy(crossref)
+        extra["payload"]["DOI"] = "10.1234/same"
+        candidate["observations"].append(extra)
+        candidate["conflicts"]["DOI"] = [crossref_doi, doi]
+        check(candidate, False)
+        for declaration in ([crossref_doi, "10.1234/unobserved"],
+                            [crossref_doi, doi, "10.1234/unobserved"],
+                            [crossref_doi, doi, doi]):
+            changed = copy.deepcopy(candidate)
+            changed["conflicts"]["DOI"] = declaration
+            with self.subTest(declaration=declaration):
+                check(changed, True)
+
+        for case in ("different_doi", "contradictory_fields", "invalid_provider", "invalid_seed",
+                     "no_seed", "extra_declaration", "other_conflict", "candidate_doi",
+                     "computed_candidate_conflict", "title_conflict", "extra_malformed", "missing_doi"):
+            changed = copy.deepcopy(original)
+            epmc = next(obs for obs in changed["observations"] if "source" in obs["payload"])
+            if case == "different_doi":
+                epmc["payload"]["doi"] = "10.1234/different"
+            elif case == "contradictory_fields":
+                epmc["payload"]["DOI"] = "10.1234/different"
+            elif case == "invalid_provider":
+                epmc["payload"]["authorList"] = "invalid"
+            elif case == "invalid_seed":
+                changed["observations"][0]["route"] = {"kind": "query"}
+            elif case == "no_seed":
+                changed["observations"].pop(0)
+            elif case == "extra_declaration":
+                changed["conflicts"]["doi"].append("10.1234/unobserved")
+            elif case == "other_conflict":
+                changed["conflicts"]["year"] = ["2020", "2021"]
+            elif case == "candidate_doi":
+                changed["identifiers"].append("doi:10.1234/different")
+            elif case == "computed_candidate_conflict":
+                changed["identifiers"].append("doi:10.1234/SAME")
+            elif case == "title_conflict":
+                changed["conflicts"]["title"] = [title, ["Different title"]]
+            elif case == "extra_malformed":
+                changed["observations"].append({"payload": {"doi": doi},
+                                                "route": {"kind": "query"}, "request_id": None})
+            elif case == "missing_doi":
+                extra = copy.deepcopy(epmc)
+                del extra["payload"]["doi"]
+                changed["observations"].append(extra)
+            with self.subTest(case=case):
+                check(changed, True)
 
     def test_doi_seed_does_not_block_matching_provider_titles(self):
         title = "Synthetic shared title"

@@ -132,6 +132,32 @@ def _record(payload: dict) -> tuple[Record, list[str]]:
     return record, ids
 
 
+def _equivalent_doi_conflict_fields(observations, candidate_links, identifiers, conflicts, prepared):
+    """Identify declared spelling differences backed by complete matching evidence."""
+    if (not any(_is_doi_seed_observation(obs) for obs in observations)
+            or any("unresolved_reason" in link and not _is_doi_seed_observation(link["observation"])
+                   for link in candidate_links)):
+        return set()
+    candidate_dois = [_doi(value[4:]) for value in identifiers if value.startswith("doi:")]
+    payloads = [obs["payload"] for obs in observations]
+    doi_fields = [_doi(payload[field]) for payload in payloads for field in ("doi", "DOI")
+                  if field in payload]
+    if (not candidate_dois or not doi_fields or not all(candidate_dois + doi_fields)
+            or len(set(candidate_dois + doi_fields)) != 1):
+        return set()
+    if not prepared or any(record.doi != candidate_dois[0] for record, _, _ in prepared):
+        return set()
+    equivalent = set()
+    for field in ("doi", "DOI"):
+        observed = [payload[field] for payload in payloads if field in payload]
+        declared = conflicts.get(field)
+        if (isinstance(declared, list) and all(isinstance(value, str) for value in declared)
+                and len(set(observed)) >= 2 and len(declared) == len(set(declared))
+                and set(declared) == set(observed)):
+            equivalent.add(field)
+    return equivalent
+
+
 def convert_discovery(path: Path) -> tuple[list[dict], dict]:
     if not path.is_file():
         raise ValueError("Discovery input must be a local JSON file")
@@ -212,6 +238,8 @@ def convert_discovery(path: Path) -> tuple[list[dict], dict]:
                 computed[prefix.rstrip(":")] = sorted(values)
         candidate_meta["computed_conflicts"] = computed
         effective_conflicts = conflicts.copy()
+        for field in _equivalent_doi_conflict_fields(observations, candidate_links, identifiers, conflicts, prepared):
+            del effective_conflicts[field]
         # Discovery omits the former title declaration for equivalent formats.
         # Preserve its conservative treatment when an observation cannot be checked.
         variants = _title_representation_variants(observations)
