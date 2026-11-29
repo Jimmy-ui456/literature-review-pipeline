@@ -27,6 +27,36 @@ class ResponseTooLarge(NetworkError):
     pass
 
 
+def _backoff_delay(attempt: int, backoff_seconds: float, headers: Any | None = None) -> float:
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                return max(0.0, email.utils.parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(30.0, backoff_seconds * (2**attempt))
+
+
+def transport_retry_delay(error: NetworkError, attempt: int) -> float | None:
+    """Return a bounded retry delay for transient transport failures only."""
+    cause = error.__cause__
+    if error.status is not None:
+        if error.status not in RETRYABLE_STATUS:
+            return None
+        delay = _backoff_delay(attempt, 0.5, getattr(cause, "headers", None))
+        return delay if delay <= 60 else None
+    if isinstance(cause, urllib.error.URLError):
+        cause = cause.reason
+    if isinstance(cause, (TimeoutError, ConnectionError, http.client.IncompleteRead)) or (
+        isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+    ):
+        return _backoff_delay(attempt, 0.5)
+    return None
+
+
 def validate_public_http_url(url: str) -> str:
     """Reject local/file URLs supplied by untrusted scholarly metadata."""
 
@@ -171,18 +201,7 @@ class HttpClient:
         self.user_agent = f"metabolic-literature-pipeline/3.0 (mailto:{contact})"
 
     def _retry_delay(self, attempt: int, headers: Any | None = None) -> float:
-        if headers is not None:
-            retry_after = headers.get("Retry-After")
-            if retry_after:
-                try:
-                    return max(0.0, float(retry_after))
-                except ValueError:
-                    try:
-                        parsed = email.utils.parsedate_to_datetime(retry_after)
-                        return max(0.0, parsed.timestamp() - time.time())
-                    except (TypeError, ValueError, OverflowError):
-                        pass
-        return min(30.0, self.backoff_seconds * (2**attempt))
+        return _backoff_delay(attempt, self.backoff_seconds, headers)
 
     @staticmethod
     def _read_bounded(response: Any, max_bytes: int) -> bytes:
@@ -215,6 +234,7 @@ class HttpClient:
         max_bytes: int = 20 * 1024 * 1024,
         accept: str = "*/*",
         data: bytes | None = None,
+        retry_limit: int | None = None,
     ) -> Response:
         with self._throttle_lock:
             elapsed = time.monotonic() - self._last_request_at
@@ -228,7 +248,8 @@ class HttpClient:
             headers={"User-Agent": self.user_agent, "Accept": accept},
         )
         last_error: Exception | None = None
-        for attempt in range(self.retries + 1):
+        retries = self.retries if retry_limit is None else retry_limit
+        for attempt in range(retries + 1):
             try:
                 with self.opener.open(request, timeout=timeout) as response:
                     status = int(getattr(response, "status", 200))
@@ -241,16 +262,16 @@ class HttpClient:
                     )
             except urllib.error.HTTPError as exc:
                 last_error = exc
-                if exc.code not in RETRYABLE_STATUS or attempt >= self.retries:
+                if exc.code not in RETRYABLE_STATUS or attempt >= retries:
                     break
                 delay = self._retry_delay(attempt, exc.headers)
                 if delay > 60:
                     # Do not retry earlier than the server asked or block for minutes.
                     break
                 self.sleeper(delay)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as exc:
                 last_error = exc
-                if attempt >= self.retries:
+                if attempt >= retries:
                     break
                 self.sleeper(self._retry_delay(attempt))
         raise NetworkError(f"request failed after {attempt + 1} attempt(s): {redact_url(safe_url)}",

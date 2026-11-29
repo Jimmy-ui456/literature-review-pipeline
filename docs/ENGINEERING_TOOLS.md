@@ -54,7 +54,9 @@ Europe PMC 支持检索、向后找参考文献、向前找引用文章。Crossr
 
 默认请求/页/观察条目/引用深度预算是 50/30/1000/1；--page-size 默认为 100。计划中的用户别名是独立检索路线；种子先登记，DOI 解析与向后/向前引用路线分别审计。调度先轮流请求别名、种子路线、来源基线和主题词的首页，再按路线轮流请求后续页，避免宽泛词分页耗尽预算而跳过具体别名或种子。请求失败不重试。预算计数包含重复观察和未解析条目；请求数包含失败请求，page_attempts 记录发起的页请求，pages 只计通过响应结构验证的页面，因此网络失败不会伪装成成功页或消耗页预算。请求/页预算及未完成的路线都会保留在报告中。
 
-`discovery.json` 使用 schema_version 2；coverage 按 source/provider、query/seed、route_class、方向和深度列路线及页数、API 报告总数、返回数和原因。`priority_order` 给出固定顺序：1 用户别名，2 显式种子解析/引文，3 来源基线，4 主题词，5 新发现邻居；即使预算截断，未尝试路线仍保留并带预算原因，部分路线标为 budget_truncated。状态包括 unattempted、failed、zero_hit、partial、api_reported_end、budget_truncated；Crossref 未提供的向前接口或无法解析的 DOI 会标为 unavailable，不与失败或零命中混为一谈。counts.requests、counts.page_attempts 和 counts.pages 分别是请求总数、页请求尝试数和已验证页面数。达到预算或待扩展深度边界会明确报告 partial。plan.json 保存课题快照、指纹、查询和预算；discovery.json 保存候选、引用边、冲突、覆盖和失败；responses.json 及 response_*.json 保存请求索引和原响应哈希。
+`discovery.json` 使用 schema_version 2；coverage 按 source/provider、query/seed、route_class、方向和深度列路线及页数、API 报告总数、返回数和原因。`priority_order` 给出固定顺序：1 用户别名，2 显式种子解析/引文，3 来源基线，4 主题词，5 新发现邻居；即使预算截断，未尝试路线仍保留并带预算原因，部分路线标为 budget_truncated。状态包括 unattempted、failed、zero_hit、partial、api_reported_end、budget_truncated；Crossref 未提供的向前接口或无法解析的 DOI 会标为 unavailable，不与失败或零命中混为一谈。counts.requests、counts.page_attempts 和 counts.pages 分别是实际请求次数、页面尝试数和已验证页面数。达到预算或待扩展深度边界会明确报告 partial。plan.json 保存课题快照、指纹、查询和预算；discovery.json 保存候选、引用边、冲突、覆盖和失败；responses.json 及 response_*.json 保存请求索引和原响应哈希。
+
+同一次查询或分页遇到瞬时传输故障时，最多补发两次。每次补发都占用 `--max-requests`，失败尝试在 `responses.json` 中保留，回放时按记录重现这些尝试。重试遵守 `Retry-After`，超过 60 秒的等待交由下一次运行。重试或请求预算耗尽时保留已完成的页面，并报告 `partial`。
 
 退出码 0 表示离线计划或所声明范围内的读取结束，2 表示部分结果，1 表示输入、复放或输出错误。候选一直保持未审阅状态，不自动进入稿件或人工批准清单。
 

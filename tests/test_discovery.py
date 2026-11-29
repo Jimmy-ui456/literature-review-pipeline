@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from litsearch.discovery import Budgets, build_plan, execute, main, validate_aliases, validate_plan, validate_seeds
-from litsearch.net import Response
+from litsearch.net import HttpClient, NetworkError, Response
 from litsearch.topics import load_topic
 
 
@@ -124,6 +126,78 @@ class DiscoveryTests(unittest.TestCase):
         replay = execute(plan, self.root / "replay", replay_dir=out, client=fake)
         self.assertEqual(report, replay)
         self.assertFalse(fake.urls)
+
+    def test_transport_retries_share_the_cursor_and_replay_the_attempts(self):
+        timeout = NetworkError("transport details must stay out of the audit")
+        timeout.__cause__ = TimeoutError("read timed out")
+        throttled = NetworkError("rate limited", status=429)
+        throttled.__cause__ = HTTPError("https://example.org/", 429, "Too Many Requests", {"Retry-After": "2"}, None)
+        responses = iter([page(rows=[article("1"), article("2")], count=3), timeout, throttled,
+                          page(rows=[article("3")], count=3)])
+        plan = self.plan(requests=4)
+        with patch("litsearch.discovery.sleep") as pause:
+            report, fake, out = self.run_discovery(lambda _: next(responses), plan)
+        self.assertEqual([call.args for call in pause.call_args_list], [(0.5,), (2.0,)])
+        self.assertEqual(fake.urls[1:], [fake.urls[1]] * 3)
+        self.assertEqual(report["status"], "bounded_retrieval_finished")
+        self.assertFalse(report["errors"])
+        self.assertEqual(report["counts"]["requests"], 4)
+        self.assertEqual(report["counts"]["page_attempts"], 2)
+        self.assertEqual(report["coverage"][0]["pages"][1]["request_id"], 4)
+        audit = json.loads((out / "responses.json").read_text())
+        self.assertEqual([row["status"] for row in audit], ["received", "failed", "failed", "received"])
+        self.assertEqual([row["transport_failure"]["http_status"] for row in audit[1:3]], [None, 429])
+        self.assertNotIn("transport details", json.dumps(audit))
+        with patch("litsearch.discovery.sleep", side_effect=AssertionError("replay must not sleep")):
+            replay = self.root / "retried-replay"
+            self.assertEqual(execute(plan, replay, replay_dir=out), report)
+        self.assertEqual(json.loads((replay / "responses.json").read_text()), audit)
+
+    def test_transport_retry_exhaustion_and_budget_preserve_valid_pages(self):
+        for request_budget, expected_requests, reason in ((2, 2, "request_budget"),
+                                                         (10, 4, "request_or_response_failure")):
+            def handler(url):
+                if parse_qs(urlsplit(url).query)["cursorMark"] == ["*"]:
+                    return page(rows=[article("1"), article("2")], count=3)
+                return NetworkError("temporary gateway failure", status=503)
+
+            with patch("litsearch.discovery.sleep") as pause:
+                report = execute(self.plan(requests=request_budget), self.root / str(request_budget),
+                                 online=True, client=FakeClient(handler))
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["counts"]["requests"], expected_requests)
+            self.assertEqual(report["counts"]["pages"], 1)
+            self.assertEqual(report["counts"]["candidates"], 2)
+            self.assertEqual(report["coverage"][0]["reason"], reason)
+            self.assertEqual(pause.call_count, expected_requests - 2)
+
+    def test_permanent_http_errors_and_long_retry_after_stop_immediately(self):
+        for status in (403, 429):
+            error = NetworkError("stopped", status=status)
+            if status == 429:
+                error.__cause__ = HTTPError("https://example.org/", 429, "Too Many Requests", {"Retry-After": "120"}, None)
+            client = FakeClient(lambda _: error)
+            with patch("litsearch.discovery.sleep", side_effect=AssertionError("must not wait")):
+                report = execute(self.plan(), self.root / str(status), online=True, client=client)
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["counts"]["requests"], 1)
+            self.assertEqual(report["errors"][0]["request_id"], 1)
+
+    def test_injected_http_client_cannot_retry_outside_the_discovery_budget(self):
+        class Opener:
+            calls = 0
+
+            def open(self, request, timeout):
+                self.calls += 1
+                raise TimeoutError("read timed out")
+
+        opener = Opener()
+        client = HttpClient(email="", retries=3, sleeper=lambda _: None, opener=opener)
+        with patch("litsearch.discovery.sleep"):
+            report = execute(self.plan(requests=2), self.root / "budget", online=True, client=client)
+        self.assertEqual(opener.calls, 2)
+        self.assertEqual(report["counts"]["requests"], 2)
+        self.assertEqual(report["coverage"][0]["reason"], "request_budget")
 
     def test_plan_tampering_is_rejected(self):
         plan = self.plan()

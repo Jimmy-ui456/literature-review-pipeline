@@ -13,15 +13,17 @@ import json
 from pathlib import Path
 import re
 import sys
+from time import sleep
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
-from .net import HttpClient
+from .net import HttpClient, NetworkError, ResponseTooLarge, transport_retry_delay
 from .topics import Topic, load_topic
 
 EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 CROSSREF = "https://api.crossref.org/works/"
 MAX_JSON = 4 * 1024 * 1024
+MAX_TRANSPORT_ATTEMPTS = 3
 SOURCES = {"MED", "PMC", "AGR", "CBA", "CTX", "ETH", "HIR", "NBK", "PAT", "PPR"}
 
 
@@ -275,7 +277,7 @@ class Discovery:
         self._page_states: dict[str, dict] = {}
         self._task_results: dict[str, list] = {}
         self.seed_routes: list[dict] = []
-        self.replay: dict[str, bytes] | None = None
+        self.replay: dict[str, deque[bytes | dict]] | None = None
         if replay_dir is not None:
             if replay_dir.is_symlink():
                 raise ValueError("replay directory cannot be a symlink")
@@ -289,7 +291,19 @@ class Discovery:
             for row in index:
                 if not isinstance(row, dict) or not _safe_endpoint(row.get("url", "")):
                     raise ValueError("invalid replay endpoint")
+                url = row["url"]
                 if row.get("status") != "received":
+                    if "transport_failure" in row:
+                        failure = row["transport_failure"]
+                        if (row.get("status") != "failed" or not isinstance(failure, dict)
+                                or set(failure) != {"error_type", "http_status", "retry_delay_seconds"}
+                                or failure["error_type"] not in ("NetworkError", "ResponseTooLarge")):
+                            raise ValueError("invalid replay transport failure")
+                        status, delay = failure["http_status"], failure["retry_delay_seconds"]
+                        if (status is not None and (type(status) is not int or not 100 <= status <= 599)
+                                or delay is not None and (type(delay) not in (int, float) or not 0 <= delay <= 60)):
+                            raise ValueError("invalid replay transport failure")
+                        self.replay.setdefault(url, deque()).append(failure)
                     continue
                 filename = row.get("file", "")
                 if not re.fullmatch(r"response_\d{4}\.json", filename):
@@ -301,9 +315,10 @@ class Discovery:
                     body = stream.read(MAX_JSON + 1)
                 if len(body) > MAX_JSON or hashlib.sha256(body).hexdigest() != row.get("sha256"):
                     raise ValueError("replay snapshot digest/size mismatch")
-                if row["url"] in self.replay:
+                attempts = self.replay.setdefault(url, deque())
+                if any(isinstance(attempt, bytes) for attempt in attempts):
                     raise ValueError("duplicate replay URL")
-                self.replay[row["url"]] = body
+                attempts.append(body)
 
     def _stop(self, reason: str, route: dict) -> None:
         self.truncations.append({"reason": reason, "route": route})
@@ -373,25 +388,50 @@ class Discovery:
                 return result
 
     def _get(self, url: str, route: dict) -> tuple[dict, int]:
-        if len(self.requests) >= self.budgets.requests:
-            self._stop("request_budget", route)
         if not _safe_endpoint(url):
             raise ValueError("endpoint is not a fixed trusted API")
-        number = len(self.requests) + 1
-        entry = {"request_id": number, "url": url, "route": route, "status": "failed"}
-        self.requests.append(entry)
         try:
-            if self.replay is not None:
-                if url not in self.replay:
-                    raise ValueError("requested response absent from replay")
-                body = self.replay[url]
-            elif self.client is not None:
-                response = self.client.request(url, max_bytes=MAX_JSON, accept="application/json")
-                if not 200 <= response.status < 300:
-                    raise ValueError("non-success API status")
-                body = response.body
-            else:
-                raise ValueError("network execution requires an explicit client")
+            for attempt in range(MAX_TRANSPORT_ATTEMPTS):
+                if len(self.requests) >= self.budgets.requests:
+                    self._stop("request_budget", route)
+                number = len(self.requests) + 1
+                entry = {"request_id": number, "url": url, "route": route, "status": "failed"}
+                self.requests.append(entry)
+                try:
+                    if self.replay is not None:
+                        attempts = self.replay.get(url)
+                        if not attempts:
+                            raise ValueError("requested response absent from replay")
+                        saved = attempts.popleft()
+                        if isinstance(saved, dict):
+                            entry["transport_failure"] = saved
+                            raise NetworkError("recorded transport failure", status=saved["http_status"])
+                        body = saved
+                    elif self.client is not None:
+                        if isinstance(self.client, HttpClient):
+                            response = self.client.request(url, max_bytes=MAX_JSON, accept="application/json", retry_limit=0)
+                        else:
+                            response = self.client.request(url, max_bytes=MAX_JSON, accept="application/json")
+                        if not 200 <= response.status < 300:
+                            raise NetworkError("non-success API status", status=response.status)
+                        body = response.body
+                    else:
+                        raise ValueError("network execution requires an explicit client")
+                except NetworkError as exc:
+                    failure = entry.get("transport_failure")
+                    if failure is None:
+                        failure = {"error_type": "ResponseTooLarge" if isinstance(exc, ResponseTooLarge) else "NetworkError",
+                                   "http_status": exc.status, "retry_delay_seconds": transport_retry_delay(exc, attempt)}
+                        entry["transport_failure"] = failure
+                    delay = failure["retry_delay_seconds"]
+                    if delay is None or attempt + 1 == MAX_TRANSPORT_ATTEMPTS:
+                        raise
+                    if len(self.requests) >= self.budgets.requests:
+                        self._stop("request_budget", route)
+                    if self.replay is None:
+                        sleep(delay)
+                    continue
+                break
             if len(body) > MAX_JSON:
                 raise ValueError("response exceeds 4 MiB")
             name = f"response_{number:04d}.json"
@@ -402,9 +442,12 @@ class Discovery:
             if not isinstance(value, dict) or value.get("error"):
                 raise ValueError("API response is not a success object")
             return value, number
+        except BudgetStop:
+            raise
         except Exception as exc:
             # No exception text: third-party errors can include tokens or private URLs.
-            self.errors.append({"request_id": number, "route": route, "error_type": type(exc).__name__,
+            error_type = entry.get("transport_failure", {}).get("error_type", type(exc).__name__)
+            self.errors.append({"request_id": number, "route": route, "error_type": error_type,
                                 "reason": "request_or_response_failure"})
             raise
 
