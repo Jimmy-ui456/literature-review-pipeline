@@ -163,6 +163,50 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(report["status"], "partial")
             self.assertEqual(report["counts"]["candidates"], 2)
 
+    def test_search_recovers_boundary_overlaps_over_sixty_pages(self):
+        responses = []
+        next_id = 1
+        for index in range(60):
+            overlap = 0 if not responses else 1 + index % 2
+            prefix = responses[-1][-overlap:] if overlap else []
+            new_count = 1 if index == 59 else 4 - overlap
+            responses.append([*prefix, *(article(str(i)) for i in range(next_id, next_id + new_count))])
+            next_id += new_count
+        total = next_id - 1
+
+        def handler(url):
+            cursor = parse_qs(urlsplit(url).query)["cursorMark"][0]
+            index = 0 if cursor == "*" else int(cursor)
+            return page(rows=responses[index], count=total, cursor=str(index + 1))
+
+        plan = build_plan(load_topic(), [], [], Budgets(requests=60, pages=60, records=240, page_size=4))
+        report, fake, _ = self.run_discovery(handler, plan)
+        self.assertEqual(len(fake.urls), 60)
+        self.assertEqual(report["status"], "bounded_retrieval_finished")
+        self.assertFalse(report["errors"])
+        self.assertEqual(report["counts"]["pages"], 60)
+        self.assertEqual(report["counts"]["candidates"], total)
+        self.assertEqual(report["counts"]["observations"], total)
+        coverage = report["coverage"][0]
+        self.assertEqual(coverage["status"], "api_reported_end")
+        self.assertEqual(coverage["returned"], total)
+        self.assertEqual(sum(p.get("boundary_duplicates_skipped", 0) for p in coverage["pages"]),
+                         sum(len(rows) for rows in responses) - total)
+
+    def test_search_rejects_duplicates_outside_an_identical_boundary(self):
+        for index, second in enumerate(([article("1"), article("3")],
+                                        [article("2", "Changed title"), article("3")])):
+            def handler(url):
+                cursor = parse_qs(urlsplit(url).query)["cursorMark"][0]
+                rows = [article("1"), article("2")] if cursor == "*" else second
+                return page(rows=rows, count=4)
+
+            report = execute(self.plan(), self.root / f"duplicate-{index}", online=True, client=FakeClient(handler))
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["counts"]["candidates"], 2)
+            self.assertEqual(report["counts"]["pages"], 1)
+            self.assertEqual(report["errors"][0]["reason"], "malformed_or_repeated_page")
+
     def test_request_page_and_record_limits_are_explicit(self):
         for key in ("requests", "pages", "records"):
             plan = self.plan(**{key: 1})

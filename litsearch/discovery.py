@@ -408,7 +408,8 @@ class Discovery:
                                 "reason": "request_or_response_failure"})
             raise
 
-    def _page(self, data: dict, kind: str, offset: int, expected_total: int | None) -> tuple[list, int]:
+    def _page(self, data: dict, kind: str, offset: int, expected_total: int | None,
+              previous_search_rows: list[dict]) -> tuple[list[dict], int, int]:
         total = data.get("hitCount")
         if type(total) is not int or total < 0:
             raise ValueError("missing/noninteger hitCount")
@@ -424,13 +425,22 @@ class Discovery:
             rows = []
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("invalid result list")
-        if len(rows) != min(self.budgets.page_size, max(0, total - offset)):
-            raise ValueError("page count is inconsistent with hitCount")
         if kind == "search" and any(not _epmc_id(row.get("source"), row.get("id"))
                                      or not isinstance(row.get("title"), str) or not row["title"].strip()
                                      for row in rows):
             raise ValueError("invalid indexed article metadata")
-        return rows, total
+        overlap = 0
+        if kind == "search" and rows and previous_search_rows and rows[0] in previous_search_rows:
+            previous_tail = previous_search_rows[previous_search_rows.index(rows[0]):]
+            if len(previous_tail) < len(rows) and rows[:len(previous_tail)] == previous_tail:
+                overlap = len(previous_tail)
+        remaining = max(0, total - offset)
+        expected = min(self.budgets.page_size, remaining)
+        # Europe PMC can include a suffix of the old page at the head of the new one.
+        # Count new rows toward hitCount and allow the overlap to occupy page slots.
+        if len(rows) > self.budgets.page_size or expected not in (len(rows), len(rows) - overlap):
+            raise ValueError("page count is inconsistent with hitCount")
+        return rows, total, overlap
 
     def _identity(self, item: dict) -> list[str]:
         result = []
@@ -492,7 +502,7 @@ class Discovery:
         route_key = self._route_key(route)
         state = self._page_states.setdefault(route_key, {"cursor": "*", "offset": 0, "total": None,
             "page": 1, "done": False, "seen_cursors": set(), "seen_pages": set(),
-            "seen_identifiers": set()})
+            "seen_identifiers": set(), "previous_search_rows": []})
         audit = self._coverage_for(route)
         if state["done"]:
             return
@@ -520,11 +530,12 @@ class Discovery:
                 state["done"] = True
                 raise
             try:
-                rows, count = self._page(data, kind, offset, total)
+                raw_rows, count, overlap = self._page(data, kind, offset, total, state["previous_search_rows"])
                 total = count
-                digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
-                if rows and digest in state["seen_pages"]:
+                digest = hashlib.sha256(json.dumps(raw_rows, sort_keys=True).encode()).hexdigest()
+                if raw_rows and digest in state["seen_pages"]:
                     raise ValueError("repeated page payload")
+                rows = raw_rows[overlap:]
                 page_ids = []
                 for row in rows:
                     ids = self._identity(row)
@@ -540,6 +551,10 @@ class Discovery:
                 done = next_offset >= total
                 page_entry = {"request_id": request_id, "page": page, "reported_total": total,
                               "returned": len(rows), "offset": offset, "status": "page_validated"}
+                if overlap:
+                    page_entry["boundary_duplicates_skipped"] = overlap
+                if kind == "search":
+                    state["previous_search_rows"] = raw_rows
                 self.pages += 1
                 audit["pages_validated"] += 1
                 audit["reported_total"] = total

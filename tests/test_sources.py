@@ -4,7 +4,7 @@ import urllib.parse
 import unittest
 
 from litsearch.net import Response
-from litsearch.sources import fetch_openalex, fetch_pubmed
+from litsearch.sources import fetch_europepmc, fetch_openalex, fetch_pubmed
 from litsearch.topics import load_topic
 
 
@@ -56,6 +56,27 @@ PUBMED_XML = b"""<?xml version="1.0"?>
 
 
 class SourceConfigurationTests(unittest.TestCase):
+    def test_europepmc_result_limit_keeps_room_for_a_boundary_duplicate(self) -> None:
+        class Client(FakeSourceClient):
+            def get_json(self, url: str) -> dict:
+                self.json_urls.append(url)
+                params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                if params["cursorMark"] == ["*"]:
+                    ids = ["1"]
+                else:
+                    ids = ["1", "2", "3"][:int(params["pageSize"][0])]
+                return {"hitCount": 3, "nextCursorMark": "next", "resultList": {"result": [
+                    {"source": "MED", "id": identifier, "title": f"Article {identifier}"} for identifier in ids
+                ]}}
+
+        client, events, batches = Client(), [], []
+        records = fetch_europepmc(2, client=client, topic=load_topic(), events=events,
+                                   on_batch=batches.append, sleeper=lambda _: None)
+        self.assertEqual([record.pmid for record in records], ["1", "2"])
+        self.assertEqual([[record.pmid for record in batch] for batch in batches], [["1"], ["2"]])
+        self.assertEqual(len(client.json_urls), 2)
+        self.assertEqual(events[-1].status, "truncated")
+
     def test_openalex_requests_include_key_and_contact(self) -> None:
         client = FakeSourceClient()
         records = fetch_openalex(

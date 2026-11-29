@@ -370,6 +370,8 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
     if not 1 <= max_results <= 100_000:
         raise ValueError("Europe PMC max_results must be 1..100000")
     query, cursor = topic.query("europepmc"), "*"
+    # Keep room for new records when a cursor page repeats the previous tail.
+    page_size = min(100, max_results)
     seen_cursors: set[str] = set()
     seen_ids: set[tuple[str, str]] = set()
     records: list[Record] = []
@@ -379,7 +381,7 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
             raise ValueError("Europe PMC cursor repeated before all requested results were read")
         seen_cursors.add(cursor)
         url = EPMC_SEARCH + urllib.parse.urlencode({"query": query, "format": "json", "resultType": "core",
-                                                   "pageSize": min(100, max_results - len(records)), "cursorMark": cursor})
+                                                   "pageSize": page_size, "cursorMark": cursor})
         data = store.get(url)[0] if store else client.get_json(url)
         items = (data.get("resultList") or {}).get("result")
         if not isinstance(items, list) or "hitCount" not in data:
@@ -393,6 +395,8 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
             if identity not in seen_ids:
                 seen_ids.add(identity)
                 batch.append(epmc_record(item))
+                if len(records) + len(batch) == max_results:
+                    break
         records.extend(batch)
         if on_batch:
             on_batch(batch)
