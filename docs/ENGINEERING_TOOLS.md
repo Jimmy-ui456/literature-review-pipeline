@@ -46,17 +46,27 @@ python -m litsearch.discovery --topic lysine --aliases-json aliases.json --seeds
 python -m litsearch.discovery --topic custom-topic.json --source crossref --online --out-dir validation/crossref-live
 # 用先前快照离线复放；原计划、预算和哈希都要相符
 python -m litsearch.discovery --replay validation/discovery-live --out-dir validation/discovery-replay
+# 带起止日期的关键词检索，正式请求前先探测来源
+python -m litsearch.discovery --topic lysine --source europepmc --source crossref --published-from 2024-11-30 --published-until 2026-11-30 --online --preflight --out-dir validation/discovery-dated
+# 复用前次成功快照，补取失败或此前未读取的请求
+python -m litsearch.discovery --retry-from validation/discovery-dated --preflight --out-dir validation/discovery-retry
 ```
 
 aliases.json 是普通短语数组，例如 ["目标物的另一种写法", "明确的同义词"]；不接受检索语法。seeds.json 是标识符数组，每项必须是 {"source":"MED","id":"已知PMID"} 或 {"doi":"已知DOI"} 的形状；请将占位文字替换成有效标识符。没有种子时只检索，不虚构引用图。
 
 Europe PMC 支持检索、向后找参考文献、向前找引用文章。Crossref 可检索一般学科论文并提供已登记的向后引用；它没有本工具所用的向前引用接口。覆盖范围会保存到报告，不宣称查全所有文献。--source 可指定检索源；未指定时使用 Europe PMC。相同 DOI/来源 ID 的候选保留全部发现途径及冲突信息；没有可靠标识符的参考条目保留为 unresolved。
 
-默认请求/页/观察条目/引用深度预算是 50/30/1000/1；--page-size 默认为 100。计划中的用户别名是独立检索路线；种子先登记，DOI 解析与向后/向前引用路线分别审计。调度先轮流请求别名、种子路线、来源基线和主题词的首页，再按路线轮流请求后续页，避免宽泛词分页耗尽预算而跳过具体别名或种子。请求失败不重试。预算计数包含重复观察和未解析条目；请求数包含失败请求，page_attempts 记录发起的页请求，pages 只计通过响应结构验证的页面，因此网络失败不会伪装成成功页或消耗页预算。请求/页预算及未完成的路线都会保留在报告中。
+`--published-from` 和 `--published-until` 必须成对使用，包含两端，仅作用于关键词检索。Europe PMC 使用 `FIRST_PDATE`，Crossref 使用 `from-pub-date` 与 `until-pub-date`。每个候选保留日期来源字段、精度和状态。完整日期与窗口一致、窗口外、跨界冲突、只有粗粒度日期及缺失日期分别计数。最终正式在线日期仍需逐篇核对。种子身份解析和引文扩展按原语义运行。
+
+默认请求/页/观察条目/引用深度预算是 50/30/1000/1；--page-size 默认为 100。计划中的用户别名是独立检索路线；种子先登记，DOI 解析与向后/向前引用路线分别审计。调度先轮流请求别名、种子路线、来源基线和主题词的首页，再按路线轮流请求后续页，避免宽泛词分页耗尽预算而跳过具体别名或种子。预算计数包含重复观察和未解析条目。请求数包含失败请求，`page_attempts` 记录调度的页请求，`pages` 只计验证通过的页面。请求/页预算及未完成的路线都会保留在报告中。
+
+`--preflight` 仅用于在线执行。正式检索前每个来源最多有两个独立探测请求，探测结果不计入检索请求预算。来源探测失败或连续两次发生暂时性传输失败时，暂停该来源的后续网络请求，其余来源可继续运行。实际网络请求、快照复用和暂停的请求分别计数。使用 `--retry-from` 时，输入须为记录了失败的部分运行，沿用原计划与预算，在新目录校验并复用通过响应验证的快照。失败后的分页可继续在预算内运行。游标失效或索引结果数变化会保留为失败，此时可用原检索条件从首页重新查询。原快照和旧审计保持可追溯。
 
 `discovery.json` 使用 schema_version 2；coverage 按 source/provider、query/seed、route_class、方向和深度列路线及页数、API 报告总数、返回数和原因。`priority_order` 给出固定顺序：1 用户别名，2 显式种子解析/引文，3 来源基线，4 主题词，5 新发现邻居；即使预算截断，未尝试路线仍保留并带预算原因，部分路线标为 budget_truncated。状态包括 unattempted、failed、zero_hit、partial、api_reported_end、budget_truncated；Crossref 未提供的向前接口或无法解析的 DOI 会标为 unavailable，不与失败或零命中混为一谈。counts.requests、counts.page_attempts 和 counts.pages 分别是请求总数、页请求尝试数和已验证页面数。达到预算或待扩展深度边界会明确报告 partial。plan.json 保存课题快照、指纹、查询和预算；discovery.json 保存候选、引用边、冲突、覆盖和失败；responses.json 及 response_*.json 保存请求索引和原响应哈希。
 
 退出码 0 表示离线计划或所声明范围内的读取结束，2 表示部分结果，1 表示输入、复放或输出错误。候选一直保持未审阅状态，不自动进入稿件或人工批准清单。
+
+[微生物机器学习补检案例](DISCOVERY_CASE_STUDY.md)给出如何诊断漏检，以及可复用的选文追溯字段。
 
 ## 5、6：复杂表格及 OCR
 
