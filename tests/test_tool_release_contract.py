@@ -13,13 +13,14 @@ from scripts.release_check import inspect_archive, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
-    "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py",
+    "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py", "litsearch/evidence_audit.py",
     "litsearch/service_probe.py", "litsearch/discovery.py", "litsearch/discovery_bridge.py", "litsearch/document_parse.py",
     "litsearch/document_source.py",
     "litsearch_zotero/__init__.py", "litsearch_zotero/attach_pdfs.py",
     "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py",
 )
 ENTRIES = """[console_scripts]
+literature-evidence-audit = litsearch.evidence_audit:main
 literature-service-probe = litsearch.service_probe:main
 literature-discover = litsearch.discovery:main
 literature-parse = litsearch.document_parse:main

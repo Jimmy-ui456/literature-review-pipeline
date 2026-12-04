@@ -26,6 +26,7 @@ release = ["build>=1.2,<2", "setuptools>=77", "wheel>=0.45,<1"]
 [project.scripts]
 literature-search = "litsearch.cli:main"
 engineering-review = "litsearch.engineering:main"
+literature-evidence-audit = "litsearch.evidence_audit:main"
 literature-service-probe = "litsearch.service_probe:main"
 literature-discover = "litsearch.discovery:main"
 literature-parse = "litsearch.document_parse:main"

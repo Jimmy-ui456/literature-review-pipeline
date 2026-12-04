@@ -111,4 +111,6 @@ python -m litsearch_zotero.audit_missing_pdfs --help
 
 ## 发布状态与反馈
 
+通用科学表述准则和可选的证据记录校验详见 [综述证据校验与写作](docs/EVIDENCE_AUDIT.md)。
+
 公开准备的核查范围和未完成能力见 [发布准备说明](docs/RELEASE_READINESS.md)。遇到问题请通过仓库 Issues 提交运行环境、命令、错误和脱敏后的最小示例；不要提交论文全文、私有研究数据或 API 密钥。

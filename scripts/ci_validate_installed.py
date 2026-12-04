@@ -63,6 +63,7 @@ def main() -> int:
         for module in ("dynamic_citations", "word_plugin"):
             run([sys.executable, "-m", "litsearch_zotero." + module, "--help"], cwd=fixture, env=env)
         run([sys.executable, "-c", "import lxml.etree"], cwd=fixture, env=env)
+        run([sys.executable, "-m", "litsearch.evidence_audit", "--help"], cwd=fixture, env=env)
 
         run([sys.executable, "-X", "utf8", "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=fixture, env=env)
         demo_out = args.demo_out.resolve()
