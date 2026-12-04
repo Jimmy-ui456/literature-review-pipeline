@@ -107,7 +107,7 @@ python -m litsearch_zotero.audit_missing_pdfs --help
 
 ## 联网验证、补漏检、表格与 OCR
 
-新增三个独立命令：`literature-service-probe`、`literature-discover`、`literature-parse`。前两个默认只生成离线计划；第三个仅解析显式指定的本地 PDF/HTML/图片。解析依赖按需安装，OCR 需外部 Tesseract；结果保留原文位置与待核对状态。完整用法及合成演示见 [工程工具说明](docs/ENGINEERING_TOOLS.md)。
+`literature-service-probe` 和 `literature-discover` 默认生成离线计划。`literature-parse` 解析指定的本地 PDF、HTML 或图片。`literature-parse-remote` 从公开直链提取所选 PDF 页或 JATS 正文，原文在内存中处理。解析依赖按需安装，OCR 需外部 Tesseract。完整用法及合成演示见 [工程工具说明](docs/ENGINEERING_TOOLS.md)。
 
 ## 发布状态与反馈
 

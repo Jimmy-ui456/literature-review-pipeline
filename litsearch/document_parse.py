@@ -40,6 +40,14 @@ class ParseError(ValueError):
     """Invalid input, missing dependency, or exceeded resource limit."""
 
 
+@dataclass(frozen=True)
+class DocumentBytes:
+    """An already-fetched source that does not need a local file."""
+
+    raw: bytes
+    suffix: str
+
+
 @dataclass
 class Options:
     ocr: str = "off"
@@ -1158,24 +1166,32 @@ def _report_json(report: dict):
     yield "\n"
 
 
-def parse_document(path: Path | str, options: Options | None = None) -> dict:
-    """Extract locally. For untrusted documents use parse_bounded (also used by CLI)."""
+def parse_document(path: Path | str | DocumentBytes, options: Options | None = None) -> dict:
+    """Extract a file or in-memory source. Use parse_bounded for untrusted input."""
     opts = options or Options()
     opts.validate()
     if opts.max_seconds < time.get_clock_info("monotonic").resolution:
         raise ParseError("max_seconds is below the platform monotonic clock resolution")
     deadline = time.monotonic() + opts.max_seconds
-    path = Path(os.path.abspath(path))
-    if not path.is_file() or path.stat().st_size == 0:
-        raise ParseError("Input must be a nonempty file")
-    if path.stat().st_size > opts.max_input_bytes:
-        raise ParseError("Input exceeds max_input_bytes")
-    with path.open("rb") as source:
-        raw = source.read(opts.max_input_bytes + 1)
+    if isinstance(path, DocumentBytes):
+        raw = path.raw
+        suffix = path.suffix.lower()
+        local_path = None
+        if not raw:
+            raise ParseError("Input must be nonempty")
+    else:
+        local_path = Path(os.path.abspath(path))
+        if not local_path.is_file() or local_path.stat().st_size == 0:
+            raise ParseError("Input must be a nonempty file")
+        if local_path.stat().st_size > opts.max_input_bytes:
+            raise ParseError("Input exceeds max_input_bytes")
+        with local_path.open("rb") as source:
+            raw = source.read(opts.max_input_bytes + 1)
+        suffix = local_path.suffix.lower()
     if len(raw) > opts.max_input_bytes:
         raise ParseError("Input exceeds max_input_bytes")
     source_hash = hashlib.sha256(raw).hexdigest()
-    report = {"schema_version": "document-parse/1", "source": {"path": str(path),
+    report = {"schema_version": "document-parse/1", "source": {"path": str(local_path) if local_path else None,
               "sha256": source_hash, "bytes": len(raw)}, "options": asdict(opts),
               "status": "extracted_pending_review", "ai_status": "pending",
               "science_approval": "none", "human_review": None,
@@ -1192,7 +1208,6 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
             raise ParseError("Document total cell/grid count exceeds max_cells")
         report["tables"].extend(tables)
         table_cells += extra
-    suffix = path.suffix.lower()
     if suffix in {".html", ".htm"}:
         selected_pages(opts.pages, 1, opts.max_pages)
         try:
@@ -1299,12 +1314,13 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
     _check(deadline)
     if sum(len(table["cells"]) for table in report["tables"]) > opts.max_cells:
         raise ParseError("Document total cell count exceeds max_cells")
-    if path.stat().st_size != len(raw):
-        raise ParseError("Source changed during extraction; output rejected")
-    with path.open("rb") as source:
-        current_bytes = source.read(opts.max_input_bytes + 1)
-    if hashlib.sha256(current_bytes).hexdigest() != source_hash:
-        raise ParseError("Source changed during extraction; output rejected")
+    if local_path is not None:
+        if local_path.stat().st_size != len(raw):
+            raise ParseError("Source changed during extraction; output rejected")
+        with local_path.open("rb") as source:
+            current_bytes = source.read(opts.max_input_bytes + 1)
+        if hashlib.sha256(current_bytes).hexdigest() != source_hash:
+            raise ParseError("Source changed during extraction; output rejected")
     _continuations(report["tables"])
     for table in report["tables"]:
         table["source_sha256"] = source_hash
@@ -1319,7 +1335,7 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
     return report
 
 
-def _worker(connection, path: str, opts: Options) -> None:
+def _worker(connection, path: str | DocumentBytes, opts: Options) -> None:
     global _IN_WORKER
     _IN_WORKER = True
     if os.name != "nt":
@@ -1336,13 +1352,16 @@ def _worker(connection, path: str, opts: Options) -> None:
         connection.close()
 
 
-def parse_bounded(path: Path | str, options: Options | None = None) -> dict:
+def parse_bounded(path: Path | str | DocumentBytes, options: Options | None = None) -> dict:
     """Hard wall-clock bound for native PDF/image adapters, in a spawned worker."""
     opts = options or Options()
     opts.validate()
+    if isinstance(path, DocumentBytes) and len(path.raw) > opts.max_input_bytes:
+        raise ParseError("Input exceeds max_input_bytes")
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(sender, str(path), opts))
+    source = path if isinstance(path, DocumentBytes) else str(path)
+    process = context.Process(target=_worker, args=(sender, source, opts))
     process.start()
     sender.close()
     try:
