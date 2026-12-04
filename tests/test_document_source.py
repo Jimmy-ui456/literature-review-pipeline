@@ -65,6 +65,31 @@ class JATSSourceTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("internal DTD", stderr.getvalue())
 
+    def test_jats_finds_nested_paragraphs_and_keeps_tables_out_of_prose(self):
+        raw = f"""<article>{FRONT}<body><sec id="methods">
+          <p>Before <table-wrap id="t1"><caption>Table caption</caption>
+            <table><tr><td>unverified table value</td></tr></table>
+          </table-wrap> after.</p>
+          <list><list-item><p>Report A &amp; B.</p></list-item></list>
+        </sec></body></article>""".encode()
+        with mock_response(raw):
+            report = read_source(URL, DOI)
+        paragraph, table, listed_paragraph = report["blocks"]
+        self.assertEqual(paragraph["text"], "Before after.")
+        self.assertEqual(table["text"], "Table caption")
+        self.assertTrue(table["table_visual_check_required"])
+        self.assertEqual(listed_paragraph["text"], "Report A & B.")
+        self.assertEqual(listed_paragraph["anchor"], "body/sec[1]/list[2]/list-item[1]/p[1]")
+
+    def test_jats_does_not_silently_drop_an_unresolved_entity(self):
+        raw = f"""<!DOCTYPE article SYSTEM "https://example.org/unused.dtd">
+        <article>{FRONT}<body><p>Measured &alpha; value: 4.</p></body></article>""".encode()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock_response(raw), redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(main([URL, "--doi", DOI]), 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("Unresolved JATS XML entity: alpha", stderr.getvalue())
+
 
 @unittest.skipUnless(importlib.util.find_spec("reportlab"), "reportlab fixture dependency is unavailable")
 class PDFSourceTests(unittest.TestCase):

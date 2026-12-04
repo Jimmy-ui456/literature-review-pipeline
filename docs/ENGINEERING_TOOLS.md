@@ -86,7 +86,7 @@ literature-parse-remote "https://example.org/article.pdf" --doi "10.0000/example
 literature-parse-remote "https://example.org/article.xml" --doi "10.0000/example"
 ~~~
 
-单次读取上限为 20 MB，PDF 每次最多选 30 页。JSON 保留实际提取范围、来源字节数、SHA-256、取回时间和移除查询参数值的最终地址。PDF 的 DOI 由调用者提供，需核对首页标题和 DOI。JATS 要求文首 DOI 匹配并含有可提取的正文，其章节和段落带定位信息。遇到扫描页、图或表，引用前应对照原文。退出码 0 表示所选范围已提取并待核对，3 表示部分提取，2 表示失败。
+单次读取上限为 20 MB，PDF 每次最多选 30 页。JSON 保留实际提取范围、来源字节数、SHA-256、取回时间和移除查询参数值的最终地址。PDF 的 DOI 由调用者提供，需核对首页标题和 DOI。JATS 要求文首 DOI 匹配并含有可提取的正文，正文段落及图表题注带定位信息。遇到未解析的 XML 实体时会报错，可改用 PDF。引用扫描页、图或表前应对照原文。退出码 0 表示所选范围已提取并待核对，3 表示部分提取，2 表示失败。
 
 ## 合成验证与发布
 

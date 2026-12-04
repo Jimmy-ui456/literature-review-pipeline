@@ -40,11 +40,15 @@ def _xml_element(raw: bytes) -> Element:
         if has_internal_subset:
             raise ValueError("JATS internal DTD subsets are unsupported")
 
+    def skipped_entity(name: str, _parameter: int) -> None:
+        raise ValueError(f"Unresolved JATS XML entity: {name}")
+
     parser.StartElementHandler = start
     parser.EndElementHandler = end
     parser.CharacterDataHandler = builder.data
     parser.StartDoctypeDeclHandler = doctype
     parser.ExternalEntityRefHandler = lambda *_: 0
+    parser.SkippedEntityHandler = skipped_entity
     parser.Parse(raw, True)
     return builder.close()
 
@@ -64,24 +68,40 @@ def _jats_body(raw: bytes, doi: str) -> dict[str, Any]:
     if body is None:
         raise ValueError("JATS response has no article body")
 
-    blocks = []
-    pending = [(body, "body")]
-    while pending:
-        element, anchor = pending.pop()
-        if element.tag in {"body", "sec"}:
-            pending.extend(
-                (child, f"{anchor}/{child.tag}[{index}]")
-                for index, child in reversed(list(enumerate(element, 1)))
-            )
-        elif element.tag in {"p", "title", "fig", "table-wrap"}:
-            text = element if element.tag in {"p", "title"} else element.find("caption")
-            block = {
-                "anchor": anchor, "id": element.get("id"), "kind": element.tag,
-                "text": " ".join("".join(text.itertext()).split()) if text is not None else "",
-            }
+    blocks: list[dict[str, Any]] = []
+
+    def visit(element: Element, anchor: str, parent_text: list[str] | None = None) -> None:
+        if len(anchor) > 4096:
+            raise ValueError("JATS body anchor exceeds the length limit")
+        if element.tag in {"fig", "table-wrap"}:
+            caption = element.find("caption")
+            block = {"anchor": anchor, "id": element.get("id"), "kind": element.tag,
+                     "text": " ".join("".join(caption.itertext()).split()) if caption is not None else ""}
             if element.tag == "table-wrap":
                 block["table_visual_check_required"] = True
             blocks.append(block)
+            if parent_text is not None:
+                parent_text.append(" ")
+            return
+
+        block = None
+        text = parent_text
+        if element.tag in {"p", "title"}:
+            block = {"anchor": anchor, "id": element.get("id"), "kind": element.tag, "text": ""}
+            blocks.append(block)
+            if parent_text is not None:
+                parent_text.append(" ")
+            text = []
+        if text is not None and element.text:
+            text.append(element.text)
+        for index, child in enumerate(element, 1):
+            visit(child, f"{anchor}/{child.tag}[{index}]", text)
+            if text is not None and child.tail:
+                text.append(child.tail)
+        if block is not None:
+            block["text"] = " ".join("".join(text).split())
+
+    visit(body, "body")
     if not any(block["kind"] == "p" and block["text"] for block in blocks):
         raise ValueError("JATS body has no extractable paragraphs")
     return {"status": "extracted_pending_review", "blocks": blocks}
