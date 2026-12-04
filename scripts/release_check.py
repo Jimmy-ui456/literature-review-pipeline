@@ -146,7 +146,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         if expected not in files: findings.append({"path":expected,"rule":"required_member_missing"})
     required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py",
                       "litsearch/service_probe.py","litsearch/discovery.py","litsearch/discovery_bridge.py","litsearch/document_parse.py",
-                      "litsearch_zotero/__init__.py","litsearch_zotero/attach_pdfs.py",
+                      "litsearch/document_source.py", "litsearch_zotero/__init__.py","litsearch_zotero/attach_pdfs.py",
                       "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py")
     for req in required_modules:
         expected=req if kind=="wheel" else "d_pan_literature_pipeline-3.0.0/"+req
@@ -202,6 +202,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         "literature-service-probe": "litsearch.service_probe:main",
         "literature-discover": "litsearch.discovery:main",
         "literature-parse": "litsearch.document_parse:main",
+        "literature-parse-remote": "litsearch.document_source:main",
     }
     entries = configparser.ConfigParser(interpolation=None)
     try:

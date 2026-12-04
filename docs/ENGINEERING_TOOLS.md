@@ -18,7 +18,7 @@ python -m pip install ".[parsing,test]"
 
 HTML 表格使用标准库，无额外解析依赖。PDF 表格使用 pdfplumber；扫描 PDF 渲染使用 pypdfium2；图片使用 Pillow。OCR 还需要单独安装 Tesseract 可执行程序及所需语言包：Ubuntu 可安装 tesseract-ocr；其他平台按 Tesseract 官方安装说明配置。Python 安装包不会偷偷安装原生引擎。若程序不在 PATH，使用 --tesseract 指定自己的可执行程序。中文需安装 chi_sim 语言数据，再指定 --language eng+chi_sim。
 
-安装后有三个命令：literature-service-probe、literature-discover、literature-parse；对应的 python -m 调用在下面给出。所有输出应使用新的独立目录。
+安装后可使用 literature-service-probe、literature-discover、literature-parse 和 literature-parse-remote。目录型输出应使用新的独立目录。
 
 ## 3：真实服务验证工具
 
@@ -76,6 +76,17 @@ document.json 保存来源 SHA-256、页码、原生字符、OCR 词位置与置
 OCR 默认关闭。auto 在原生文字不足时启用，always 强制保留另一层识别结果；原始 PDF/图片保持原样。扫描表格的行列是位置启发式候选，仍可能把双栏正文当表格，必须核对；低置信度的原生 PDF 表格会明确拒绝可靠提取，而不是包装成 pending review。数字、单位、实验条件不会自动改写。所有结果保持 AI pending、science approval none、human review null。
 
 输入大小、页数、格数、跨度、像素、OCR 超时、总时间和输出大小均有显式限额。输出采用紧凑 JSON，保留原字段和字符位置，按实际写入的 UTF-8 字节检查 `--max-output-bytes`。整篇触及上限时可选页运行，或显式提高输出预算。CLI 使用隔离解析进程；缺少依赖、损坏文件或失败页面会报错或返回部分结果。退出码 0 表示提取完成但待核对，3 表示部分结果，2 表示失败。详细参数用 --help 查看。
+
+## 按链接读取全文
+
+对有权访问的直链，可按需读取远程 PDF 或 JATS XML。工具将原文响应读入内存，向标准输出返回提取结果。PDF 支持原生文字和可选 OCR，OCR 可能生成短期临时图像。若要保留证据快照，可保存提取结果或所需的核对片段，其体积取决于所选内容。
+
+~~~sh
+literature-parse-remote "https://example.org/article.pdf" --doi "10.0000/example" --pages 1-5 --ocr auto
+literature-parse-remote "https://example.org/article.xml" --doi "10.0000/example"
+~~~
+
+单次读取上限为 20 MB，PDF 每次最多选 30 页。JSON 保留实际提取范围、来源字节数、SHA-256、取回时间和移除查询参数值的最终地址。PDF 的 DOI 由调用者提供，需核对首页标题和 DOI。JATS 要求文首 DOI 匹配并含有可提取的正文，其章节和段落带定位信息。遇到扫描页、图或表，引用前应对照原文。退出码 0 表示所选范围已提取并待核对，3 表示部分提取，2 表示失败。
 
 ## 合成验证与发布
 
