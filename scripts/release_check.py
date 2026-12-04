@@ -144,7 +144,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
     for req in ("litsearch/profiles/pantothenate.json","litsearch/profiles/lysine.json","litsearch/profiles/glutathione.json"):
         expected=req if kind=="wheel" else "d_pan_literature_pipeline-3.0.0/"+req
         if expected not in files: findings.append({"path":expected,"rule":"required_member_missing"})
-    required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py",
+    required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py","litsearch/evidence_audit.py",
                       "litsearch/service_probe.py","litsearch/discovery.py","litsearch/discovery_bridge.py","litsearch/document_parse.py",
                       "litsearch_zotero/__init__.py","litsearch_zotero/attach_pdfs.py",
                       "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py")
@@ -198,6 +198,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
                   if kind == "wheel" else "d_pan_literature_pipeline-3.0.0/d_pan_literature_pipeline.egg-info/entry_points.txt")
     expected_entries = {
         "literature-cite": "litsearch_zotero.dynamic_citations:main",
+        "literature-evidence-audit": "litsearch.evidence_audit:main",
         "literature-cite-word": "litsearch_zotero.word_plugin:main",
         "literature-service-probe": "litsearch.service_probe:main",
         "literature-discover": "litsearch.discovery:main",
