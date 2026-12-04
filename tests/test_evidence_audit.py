@@ -72,6 +72,24 @@ class EvidenceAuditTests(unittest.TestCase):
             review.write_text("# Review\n\n**REWORK.**\n\nMentions PASS later.\n", encoding="utf-8")
             self.assertIn("Opening verdict", verify_round(root)["issues"][0])
 
+    def test_gate_rejects_false_visual_checks_and_nonfinite_numbers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            draft.write_text("Synthetic claim [E01]", encoding="utf-8")
+            for visual_check in (False, "false", "  ", "pending"):
+                with self.subTest(visual_check=visual_check):
+                    write_json(evidence, {"evidence": [{**CARD, "method": "ocr", "visual_check": visual_check}]})
+                    self.assertEqual(gate(evidence, draft)["status"], "fail")
+            for visual_check in (True, "Matched the digit against the figure"):
+                with self.subTest(visual_check=visual_check):
+                    write_json(evidence, {"evidence": [{**CARD, "method": "ocr", "visual_check": visual_check}]})
+                    self.assertEqual(gate(evidence, draft)["status"], "structural_pass")
+            for value in (float("nan"), float("inf")):
+                with self.subTest(value=value):
+                    write_json(evidence, {"evidence": [{**CARD, "value": value}]})
+                    self.assertIn("E01: missing value", gate(evidence, draft)["issues"])
+
     def test_verify_rechecks_both_versions_and_confines_correction_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

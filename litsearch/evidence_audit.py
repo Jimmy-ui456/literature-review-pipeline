@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import re
+from math import isfinite
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,12 +50,18 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
             for field in ("metric", "value", "unit", "conditions", "baseline"):
                 value = card.get(field)
                 present = isinstance(value, str) and bool(value.strip())
-                if field == "value" and type(value) in (int, float):
-                    present = True
+                if field == "value":
+                    present = present or type(value) is int or (isinstance(value, float) and isfinite(value))
                 if not present:
                     faults.append(f"{key}: missing {field}")
-        if card.get("method") in ("ocr", "image_table", "figure_readout") and not card.get("visual_check"):
-            faults.append(f"{key}: extraction requires a recorded visual check")
+        if card.get("method") in ("ocr", "image_table", "figure_readout"):
+            visual_check = card.get("visual_check")
+            if isinstance(visual_check, str):
+                visual_check = visual_check.strip().casefold() not in {
+                    "", "0", "false", "no", "none", "null", "n/a", "pending", "unchecked", "not checked",
+                }
+            if visual_check is not True:
+                faults.append(f"{key}: extraction requires a recorded visual check")
 
     return {
         "status": "fail" if faults else "structural_pass",

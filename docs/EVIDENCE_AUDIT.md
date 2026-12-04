@@ -35,7 +35,7 @@ literature-evidence-audit gate --evidence evidence.json --draft draft.md
 literature-evidence-audit verify-round --round-dir audit-package
 ~~~
 
-`gate` 检查草稿所引用的证据记录、位置、来源及定量字段。对 `method` 标记为 `ocr`、`image_table` 或 `figure_readout` 的记录，还要求登记 `visual_check`。`structural_pass` 只表示字段与引用关系通过结构检查。证据内容及定量读数仍需核对原文。
+`gate` 检查草稿所引用的证据记录、位置、来源及定量字段。对 `method` 标记为 `ocr`、`image_table` 或 `figure_readout` 的记录，`visual_check` 须为 `true` 或记录已完成核对的说明。`structural_pass` 只表示字段与引用关系通过结构检查。证据内容及定量读数仍需核对原文。
 
 `verify-round` 用于有审核留档的工作。目录内需有 `run.json`、`evidence.json`、`baseline.md`、`revised.md`、两份 `gate` 输出（`baseline-gate.json`、`revised-gate.json`）和独立审核 Markdown。`run.json` 记录 `stage: "validated"`、`independent_review` 相对路径和以 `evidence`、`baseline`、`revised` 为键的 `sha256` 映射。独立审核首个正文行应以 `PASS` 开头。
 
