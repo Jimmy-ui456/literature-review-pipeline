@@ -204,8 +204,9 @@ def safe_pdf_name(rec: Record) -> str:
 
 
 def split_sentences(text: str) -> list[str]:
-    text = re.sub(r"\b([A-Z])\.\s+(?=[a-z])", r"\1<dot> ", text)
-    return [x.strip().replace("<dot>", ".") for x in re.split(r"(?<=[.!?])\s+|(?<=[。！？])", text) if x.strip()]
+    # A capital initial followed by a lowercase word does not end a sentence.
+    boundary = r"(?<=[.!?])(?!(?<=\b[A-Z]\.)\s+[a-z])\s+|(?<=[。！？])"
+    return [part.strip() for part in re.split(boundary, text) if part.strip()]
 
 
 VALUE_RE = re.compile(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:mg|g|mmol|mol)\s*(?:/\s*[lL]|[lL][−-]1)(?!\w)|\d+(?:\.\d+)?\s*%", re.I)
@@ -226,6 +227,15 @@ END_HEADING_RE = re.compile(r"(?im)^[ \t]*(?:\d+(?:\.\d+){0,3}[.)]?[ \t]+)?(?:di
 
 def extract_results_like(text: str) -> str:
     clean = normalize_pdf_text(text)
+    span = _results_span(clean)
+    if not span:
+        return ""
+    start, end = span
+    return clean[start:end]
+
+
+def _results_span(clean: str) -> tuple[int, int] | None:
+    """Return the trimmed Results range in normalized PDF text."""
     # Skip TOC headings with no body; keep repeated Results page headers.
     for heading in RESULT_HEADING_RE.finditer(clean):
         end = END_HEADING_RE.search(clean, heading.end())
@@ -234,8 +244,11 @@ def extract_results_like(text: str) -> str:
         body = re.sub(r"\[\[PAGE \d+]]", "", clean[heading.end():probe_end]).strip()
         if len(body) < 40:
             continue
-        return clean[heading.start():end.start() if end else len(clean)].strip()
-    return ""
+        excerpt = clean[heading.start():end.start() if end else len(clean)]
+        left_trimmed = excerpt.lstrip()
+        start = heading.start() + len(excerpt) - len(left_trimmed)
+        return start, start + len(left_trimmed.rstrip())
+    return None
 
 
 def normalize_pdf_text(text: str) -> str:

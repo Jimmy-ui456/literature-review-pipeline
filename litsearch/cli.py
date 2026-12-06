@@ -14,7 +14,9 @@ from typing import Any, Sequence
 
 from . import __version__
 from .core import classify_and_score, extract_evidence, key_for, merge_records, passes_final_scope, record_fingerprint
-from .evidence import apply_review_decisions, build_evidence_cards, write_review_bundle
+from .evidence import (
+    apply_review_decisions, build_evidence_cards, load_review_payload, review_decision_items, write_review_bundle,
+)
 from .models import AuditEvent, Record
 from .net import HttpClient
 from .outputs import _atomic_write_text, write_outputs, write_records_json, write_run_audit
@@ -233,15 +235,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if args.supplement_manifest else {}
         )
         requested = set()
+        review = None
         if args.review_decisions:
-            review_path = Path(args.review_decisions)
-            if review_path.stat().st_size > 10 * 1024 * 1024:
-                raise ValueError("人工审阅文件超过10MB")
-            review = json.loads(review_path.read_text(encoding="utf-8-sig"))
-            if not isinstance(review, dict) or review.get("topic_hash") != topic.fingerprint:
-                raise ValueError("人工审阅文件与课题不匹配")
-            requested = {d.get("record_hash") for d in review.get("decisions", [])
-                         if isinstance(d, dict) and d.get("decision") == "include" and isinstance(d.get("record_hash"), str)}
+            review = load_review_payload(Path(args.review_decisions))
+            requested = {d.get("record_hash") for d in review_decision_items(review, topic)
+                         if d.get("decision") == "include" and isinstance(d.get("record_hash"), str)}
         candidates = [rec for rec in merged if record_fingerprint(rec) in requested or (
             rec.relevance_score >= args.score_threshold and passes_final_scope(rec, include_auxiliary=not args.core_only))]
         with ThreadPoolExecutor(max_workers=args.verification_workers) as executor:
@@ -255,7 +253,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         # Re-screen authoritative abstracts. Keep ALL records and identity failures in
         # the audit instead of letting a conflict disappear behind relevance filtering.
         write_records_json(out_dir / "pre_download_records.json", candidates)
-        if args.download_pdfs and not args.skip_download:
+        active_pdf_download = args.download_pdfs and not args.skip_download
+        offline_pdf_recovery = (args.from_json and not args.verify_online and not args.skip_pdf_extraction
+                                and not active_pdf_download)
+        if active_pdf_download:
             verified = [rec for rec in candidates if rec.identity_status == "verified"]
             # download_pdfs validates serialized paths itself; preserve them until
             # that check so even undersized historical PDFs receive a rejection record.
@@ -265,10 +266,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                           max_urls_per_record=args.max_urls_per_record, max_pdf_bytes=args.max_pdf_mb * 1024 * 1024,
                           include_landing=args.discover_landing_pdfs and not args.skip_landing_discovery,
                           log_path=out_dir / "pdf_download_log.csv"))
-        else:
+        elif not offline_pdf_recovery:
             link_existing_pdfs(candidates, pdf_dir)
         if not args.skip_pdf_extraction:
-            events.extend(enrich_from_pdfs(candidates, max_pages=args.max_pdf_pages))
+            if offline_pdf_recovery:
+                events.extend(enrich_from_pdfs(candidates, max_pages=args.max_pdf_pages, offline_pdf_dir=pdf_dir))
+            else:
+                events.extend(enrich_from_pdfs(candidates, max_pages=args.max_pdf_pages))
         for rec in candidates:
             build_evidence_cards(
                 rec,
@@ -277,7 +281,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             )
         # Use all screened rows so human reviewers can rescue relevant rule false-negatives.
         # Rescued rows still need identity and evidence verification on a subsequent run.
-        approved = apply_review_decisions(merged, topic, Path(args.review_decisions) if args.review_decisions else None)
+        approved = (apply_review_decisions(merged, topic, payload=review) if args.review_decisions
+                    else apply_review_decisions(merged, topic, None))
         for rec in merged:
             extract_evidence(rec, topic)
         write_review_bundle(out_dir, merged, topic, approved)

@@ -40,6 +40,14 @@ class ParseError(ValueError):
     """Invalid input, missing dependency, or exceeded resource limit."""
 
 
+@dataclass(frozen=True)
+class DocumentBytes:
+    """An already-fetched source that does not need a local file."""
+
+    raw: bytes
+    suffix: str
+
+
 @dataclass
 class Options:
     ocr: str = "off"
@@ -171,11 +179,14 @@ class _TablesHTML(HTMLParser):
         self.current: dict[str, Any] | None = None
         self.cell: dict[str, Any] | None = None
         self.rows: list[list[dict[str, Any]]] = []
+        self.row_groups: list[int] = []
+        self.row_group = 0
         self.row: list[dict[str, Any]] | None = None
         self.section = "body"
         self.caption = False
         self.table_depth = 0
         self.ignore_depth = 0
+        self.template_depth = 0
         self.page_text: list[str] = []
         self.after: list[str] = []
         self.total_cells = 0
@@ -200,11 +211,15 @@ class _TablesHTML(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list) -> None:
         _check(self.deadline)
+        if tag == "template":
+            self.template_depth += 1
+        if self.template_depth:
+            return
+        parent = self.structure[-1] if self.structure else None
         parents = {"table": {None}, "thead": {"table"}, "tbody": {"table"},
                    "tfoot": {"table"}, "caption": {"table"},
                    "tr": {"table", "thead", "tbody", "tfoot"}, "td": {"tr"}, "th": {"tr"}}
         if tag in parents:
-            parent = self.structure[-1] if self.structure else None
             if parent not in parents[tag]:
                 raise ParseError(f"Invalid/unclosed HTML table structure before <{tag}>")
             self.structure.append(tag)
@@ -223,8 +238,13 @@ class _TablesHTML(HTMLParser):
             self.current["source_start"] = self._offset()
             self.current["source_line"] = self.getpos()[0]
             self.rows = []
+            self.row_groups = []
+            self.row_group = 0
             self.section = "body"
         elif self.current is not None:
+            # Adjacent explicit groups need distinct IDs, even with the same tag.
+            if parent == "table" and tag in {"thead", "tbody", "tfoot", "caption", "colgroup", "col"}:
+                self.row_group += 1
             if tag in {"thead", "tbody", "tfoot"}:
                 self.section = tag
             elif tag == "caption":
@@ -235,6 +255,7 @@ class _TablesHTML(HTMLParser):
                     raise ParseError("Unclosed/nested HTML row")
                 self.row = []
                 self.rows.append(self.row)
+                self.row_groups.append(self.row_group)
                 if len(self.rows) > self.opts.max_cells:
                     raise ParseError("HTML row count exceeds max_cells")
             elif tag in {"td", "th"}:
@@ -249,6 +270,11 @@ class _TablesHTML(HTMLParser):
                 self.total_cells += 1
                 if self.total_cells > self.opts.max_cells:
                     raise ParseError("HTML cell count exceeds max_cells")
+
+    def handle_startendtag(self, tag: str, attrs: list) -> None:
+        if tag == "template":
+            raise ParseError("Self-closing HTML template has ambiguous extent")
+        super().handle_startendtag(tag, attrs)
 
     def _boundary(self, *, force: bool = False) -> None:
         """Retain rendered breaks explicitly, without silently joining numbers."""
@@ -267,6 +293,13 @@ class _TablesHTML(HTMLParser):
             self.after.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "template":
+            if not self.template_depth:
+                raise ParseError("Unmatched HTML template closing tag")
+            self.template_depth -= 1
+            return
+        if self.template_depth:
+            return
         structural = {"table", "thead", "tbody", "tfoot", "caption", "tr", "td", "th"}
         if tag in structural:
             if not self.structure or self.structure[-1] != tag:
@@ -289,13 +322,14 @@ class _TablesHTML(HTMLParser):
             self.caption = False
         elif tag in {"thead", "tbody", "tfoot"}:
             self.section = "body"
+            self.row_group += 1
         elif tag == "table":
             if self.row is not None or self.cell is not None:
                 raise ParseError("Unclosed HTML row/cell")
             self._finish()
 
     def handle_data(self, data: str) -> None:
-        if self.ignore_depth:
+        if self.ignore_depth or self.template_depth:
             return
         self.page_text.append(data)
         if self.cell is not None:
@@ -308,6 +342,14 @@ class _TablesHTML(HTMLParser):
     def _finish(self) -> None:
         table = self.current
         assert table is not None
+        for r, row in enumerate(self.rows):
+            _check(self.deadline)
+            for cell in row:
+                last_row = r + cell["rowspan"] - 1
+                if last_row >= len(self.rows):
+                    raise ParseError("HTML rowspan extends beyond explicit rows")
+                if self.row_groups[last_row] != self.row_groups[r]:
+                    raise ParseError("HTML rowspan crosses a row group")
         table["raw_html"] = self.source[table["source_start"]:self.source.find(">", self._offset()) + 1]
         occupied: dict[tuple[int, int], str] = {}
         anchors: dict[tuple[int, int], str] = {}
@@ -320,8 +362,6 @@ class _TablesHTML(HTMLParser):
             for cell in row:
                 while (r, col) in occupied:
                     col += 1
-                if r + cell["rowspan"] > len(self.rows):
-                    raise ParseError("HTML rowspan extends beyond explicit rows")
                 count = cell["rowspan"] * cell["colspan"]
                 if len(occupied) + count > self.opts.max_cells:
                     raise ParseError("Expanded HTML grid exceeds max_cells")
@@ -356,6 +396,8 @@ class _TablesHTML(HTMLParser):
 
     def finish(self) -> None:
         self.close()
+        if self.template_depth:
+            raise ParseError("Unclosed HTML template")
         if self.current is not None:
             raise ParseError("Unclosed HTML table")
         if self.tables and self.after:
@@ -981,7 +1023,7 @@ def _continuations(tables: list[dict]) -> None:
                                  "headers_copied": False}
 
 
-def parse_tsv(raw: str, width: int, height: int) -> list[dict]:
+def parse_tsv(raw: str, width: int, height: int, *, expected_page: int | None = None) -> list[dict]:
     columns = ["level", "page_num", "block_num", "par_num", "line_num", "word_num",
                "left", "top", "width", "height", "conf", "text"]
     # Tesseract emits literal text (including quotes), not CSV quoting.
@@ -997,6 +1039,8 @@ def parse_tsv(raw: str, width: int, height: int) -> list[dict]:
             row = dict(zip(columns, fields))
             level = int(row["level"])
             hierarchy = tuple(int(row[k]) for k in columns[1:6])
+            if expected_page is not None and hierarchy[0] != expected_page:
+                raise ValueError(f"TSV input page must be {expected_page}")
             if not 1 <= level <= 5 or hierarchy[0] < 1 or any(v < 0 for v in hierarchy):
                 raise ValueError("invalid hierarchy identifiers")
             # At each level its IDs are positive and all lower-level IDs zero.
@@ -1110,7 +1154,8 @@ def _ocr_image(image: Any, number: int, opts: Options, deadline: float, mapper=N
             detail = err_path.read_bytes()[:2000].decode("utf-8", errors="replace")
             raise ParseError(f"Tesseract failed ({completed_code}): {detail}")
         raw = out_path.read_text(encoding="utf-8")
-    words = parse_tsv(raw, image.width, image.height)
+    # The OCR input is one PNG, independent of its page number in the source document.
+    words = parse_tsv(raw, image.width, image.height, expected_page=1)
     if len(words) > opts.max_cells:
         raise ParseError("OCR word count exceeds max_cells")
     for word in words:
@@ -1158,24 +1203,32 @@ def _report_json(report: dict):
     yield "\n"
 
 
-def parse_document(path: Path | str, options: Options | None = None) -> dict:
-    """Extract locally. For untrusted documents use parse_bounded (also used by CLI)."""
+def parse_document(path: Path | str | DocumentBytes, options: Options | None = None) -> dict:
+    """Extract a file or in-memory source. Use parse_bounded for untrusted input."""
     opts = options or Options()
     opts.validate()
     if opts.max_seconds < time.get_clock_info("monotonic").resolution:
         raise ParseError("max_seconds is below the platform monotonic clock resolution")
     deadline = time.monotonic() + opts.max_seconds
-    path = Path(os.path.abspath(path))
-    if not path.is_file() or path.stat().st_size == 0:
-        raise ParseError("Input must be a nonempty file")
-    if path.stat().st_size > opts.max_input_bytes:
-        raise ParseError("Input exceeds max_input_bytes")
-    with path.open("rb") as source:
-        raw = source.read(opts.max_input_bytes + 1)
+    if isinstance(path, DocumentBytes):
+        raw = path.raw
+        suffix = path.suffix.lower()
+        local_path = None
+        if not raw:
+            raise ParseError("Input must be nonempty")
+    else:
+        local_path = Path(os.path.abspath(path))
+        if not local_path.is_file() or local_path.stat().st_size == 0:
+            raise ParseError("Input must be a nonempty file")
+        if local_path.stat().st_size > opts.max_input_bytes:
+            raise ParseError("Input exceeds max_input_bytes")
+        with local_path.open("rb") as source:
+            raw = source.read(opts.max_input_bytes + 1)
+        suffix = local_path.suffix.lower()
     if len(raw) > opts.max_input_bytes:
         raise ParseError("Input exceeds max_input_bytes")
     source_hash = hashlib.sha256(raw).hexdigest()
-    report = {"schema_version": "document-parse/1", "source": {"path": str(path),
+    report = {"schema_version": "document-parse/1", "source": {"path": str(local_path) if local_path else None,
               "sha256": source_hash, "bytes": len(raw)}, "options": asdict(opts),
               "status": "extracted_pending_review", "ai_status": "pending",
               "science_approval": "none", "human_review": None,
@@ -1200,7 +1253,6 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
             ocr["table_candidates"] = []
             raise
 
-    suffix = path.suffix.lower()
     if suffix in {".html", ".htm"}:
         selected_pages(opts.pages, 1, opts.max_pages)
         try:
@@ -1307,12 +1359,13 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
     _check(deadline)
     if sum(len(table["cells"]) for table in report["tables"]) > opts.max_cells:
         raise ParseError("Document total cell count exceeds max_cells")
-    if path.stat().st_size != len(raw):
-        raise ParseError("Source changed during extraction; output rejected")
-    with path.open("rb") as source:
-        current_bytes = source.read(opts.max_input_bytes + 1)
-    if hashlib.sha256(current_bytes).hexdigest() != source_hash:
-        raise ParseError("Source changed during extraction; output rejected")
+    if local_path is not None:
+        if local_path.stat().st_size != len(raw):
+            raise ParseError("Source changed during extraction; output rejected")
+        with local_path.open("rb") as source:
+            current_bytes = source.read(opts.max_input_bytes + 1)
+        if hashlib.sha256(current_bytes).hexdigest() != source_hash:
+            raise ParseError("Source changed during extraction; output rejected")
     _continuations(report["tables"])
     for table in report["tables"]:
         table["source_sha256"] = source_hash
@@ -1327,7 +1380,7 @@ def parse_document(path: Path | str, options: Options | None = None) -> dict:
     return report
 
 
-def _worker(connection, path: str, opts: Options) -> None:
+def _worker(connection, path: str | DocumentBytes, opts: Options) -> None:
     global _IN_WORKER
     _IN_WORKER = True
     if os.name != "nt":
@@ -1344,13 +1397,16 @@ def _worker(connection, path: str, opts: Options) -> None:
         connection.close()
 
 
-def parse_bounded(path: Path | str, options: Options | None = None) -> dict:
+def parse_bounded(path: Path | str | DocumentBytes, options: Options | None = None) -> dict:
     """Hard wall-clock bound for native PDF/image adapters, in a spawned worker."""
     opts = options or Options()
     opts.validate()
+    if isinstance(path, DocumentBytes) and len(path.raw) > opts.max_input_bytes:
+        raise ParseError("Input exceeds max_input_bytes")
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(target=_worker, args=(sender, str(path), opts))
+    source = path if isinstance(path, DocumentBytes) else str(path)
+    process = context.Process(target=_worker, args=(sender, source, opts))
     process.start()
     sender.close()
     try:

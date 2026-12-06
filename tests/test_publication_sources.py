@@ -141,6 +141,42 @@ class OpenAlexPublicationMatrixTests(unittest.TestCase):
                 self.assertEqual(events[-1].status, expected_status)
                 self.assertEqual(len(client.urls), 1)
 
+    def test_each_path_rejects_duplicate_abstract_positions_before_checkpoint(self):
+        for path in ("title", "search"):
+            for index in ({"TOKEN_SENTINEL": [0], "sample": [0]}, {"TOKEN_SENTINEL": [0, 0]}):
+                with self.subTest(path=path, index=index):
+                    first = {**oa_item(), "abstract_inverted_index": {"normal": [0]}}
+                    second = {**oa_item("second", 2), "abstract_inverted_index": index}
+                    _, events, batches, error, serialized_events = self.invoke(
+                        path, {"results": [first, second], "meta": {"count": 2}}, 2,
+                    )
+                    self.assertEqual(batches, [])
+                    self.assertEqual([(event.stage, event.status, event.source) for event in events],
+                                     [("search_coverage", "failed", "openalex")])
+                    self.assertIn("abstract index", str(error))
+                    for sentinel in ("KEY_SENTINEL", "mail-sentinel@example.org", "TOKEN_SENTINEL"):
+                        self.assertNotIn(sentinel, str(error))
+                        self.assertNotIn(sentinel, serialized_events)
+
+    def test_each_path_reconstructs_valid_abstracts_in_position_order(self):
+        results = [
+            {**oa_item(), "abstract_inverted_index": {"two": [2], "one": [3, 1], "zero": [0]}},
+            {**oa_item("null", 2), "abstract_inverted_index": None},
+            {**oa_item("empty", 3), "abstract_inverted_index": {}},
+        ]
+        payload = {"results": results, "meta": {"count": len(results)}}
+        expected = ["zero one two one", "", ""]
+        for path in ("title", "search"):
+            client, events, batches = OpenAlexClient(payload), [], []
+            with self.subTest(path=path), \
+                 patch.object(sources, "TITLE_QUERIES", ("title-case",) if path == "title" else ()), \
+                 patch.object(sources, "SEARCH_QUERIES", ("search-case",) if path == "search" else ()):
+                records = sources.fetch_openalex(len(results), client=client, api_key="key", email="",
+                                                 events=events, on_batch=batches.append, sleeper=lambda _: None)
+                self.assertEqual([record.abstract for record in records], expected)
+                self.assertEqual([[record.abstract for record in batch] for batch in batches], [expected])
+                self.assertEqual([event.status for event in events], ["success"])
+
     def test_successful_first_path_is_checkpointed_before_second_path_failure(self):
         client = OpenAlexClient([{"results": [oa_item("first")], "meta": {"count": 1}}, {"results": {}, "meta": {"count": 0}}])
         events = []; batches = []
@@ -160,6 +196,38 @@ class OpenAlexPublicationMatrixTests(unittest.TestCase):
 
 
 class PubMedPublicationMatrixTests(unittest.TestCase):
+    def test_pubmed_preserves_comparisons_entities_and_inline_xml_text(self):
+        xml = b"""
+        <PubmedArticleSet><PubmedArticle><MedlineCitation>
+          <PMID>1</PMID>
+          <Article>
+            <ArticleTitle>  A <i>comparison</i> of yield &lt; 5 and yield &gt; 20 &amp; notes &amp;lt;  </ArticleTitle>
+            <Abstract>
+              <AbstractText Label="RESULTS">  The <i>first</i> test gave p &lt; 0.05; the second gave
+                  p &gt; 0.20 &amp; a 10<sup>2</sup> ratio.  </AbstractText>
+              <AbstractText Label="CONCLUSIONS"> &#xff26;ollow-up used &amp;gt; as a literal. </AbstractText>
+              <AbstractText>Ordinary text.</AbstractText>
+            </Abstract>
+          </Article>
+        </MedlineCitation></PubmedArticle></PubmedArticleSet>
+        """
+        client = PubMedClient(["1"], xml)
+        events, saved = [], []
+        records = sources.fetch_pubmed(1, client=client, email="a@b.org", events=events,
+                                       on_batch=saved.extend, sleeper=lambda _: None)
+        self.assertEqual(records, saved)
+        self.assertEqual(len(records), 1)
+        expected = {
+            "title": "A comparison of yield < 5 and yield > 20 & notes &lt;",
+            "abstract": ("The first test gave p < 0.05; the second gave p > 0.20 & a 102 ratio. "
+                         "Follow-up used &gt; as a literal. Ordinary text."),
+        }
+        for field, value in expected.items():
+            with self.subTest(field=field):
+                self.assertEqual(getattr(records[0], field), value)
+                self.assertEqual(getattr(saved[0], field), value)
+        self.assertEqual([event.status for event in events if event.stage == "efetch_coverage"], ["success"])
+
     def run_case(self, requested, returned, *, on_batch=True):
         client = PubMedClient(requested, article_xml(returned)); events = []; saved = []
         kwargs = {"client": client, "email": "a@b.org", "events": events, "sleeper": lambda _: None}

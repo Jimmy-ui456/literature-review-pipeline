@@ -3,19 +3,22 @@ from __future__ import annotations
 import csv
 import html
 import hashlib
+import io
 import json
 import os
 import re
 import tempfile
 import urllib.parse
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import (
     extract_evidence,
-    extract_results_like,
+    _results_span,
     key_for,
+    norm_doi,
     safe_pdf_name,
     title_key,
     normalize_pdf_text,
@@ -32,18 +35,21 @@ class PdfIndex:
     excluded_paths: set[str] = field(default_factory=set)
 
     @classmethod
-    def build(cls, root: Path) -> "PdfIndex":
+    def build(cls, root: Path, *, honor_rejections: bool = True) -> "PdfIndex":
         by_name: dict[str, Path] = {}
         paths: list[Path] = []
         if not root.exists():
             return cls(by_name, paths)
-        rejections = _load_pdf_rejections(root)
+        rejections = _load_pdf_rejections(root) if honor_rejections else {}
+        root_path = root.resolve() if not honor_rejections else None
         try:
             candidates = sorted(root.rglob("*.pdf"), key=lambda p: (
                 0 if p.parent.name == "_litsearch_accepted" else 1, p.as_posix().casefold()
             ))
             for path in candidates:
                 try:
+                    if root_path is not None and not path.resolve().is_relative_to(root_path):
+                        continue
                     if path.is_file() and path.stat().st_size > 1_000:
                         path_key = str(path.resolve())
                         rejected_hash = rejections.get(path_key)
@@ -51,11 +57,20 @@ class PdfIndex:
                             continue
                         paths.append(path)
                         by_name.setdefault(path.name.lower(), path)
-                except OSError:
+                except (OSError, RuntimeError):
                     continue
         except OSError:
             pass
         return cls(by_name, paths)
+
+    def matching_paths(self, record: Record) -> Iterator[Path]:
+        current = safe_pdf_name(record).lower()
+        suffix_prefix = Path(current).stem + "--"
+        legacy = _legacy_pdf_name(record)
+        yield from (path for path in self.paths if path.name.lower() == current)
+        yield from (path for path in self.paths if path.name.lower().startswith(suffix_prefix))
+        if legacy:
+            yield from (path for path in self.paths if path.name.lower() == legacy)
 
     def find(self, record: Record) -> Path | None:
         current_name = safe_pdf_name(record).lower()
@@ -69,8 +84,7 @@ class PdfIndex:
             if str(path.resolve()) not in self.excluded_paths and path.name.lower().startswith(current_stem):
                 return path
         # Migration lookup only; a legacy filename never proves PDF identity.
-        legacy = re.sub(r"[^A-Za-z0-9._-]+", "_", record.doi.replace("/", "_").replace(":", "_")) + ".pdf"
-        legacy_path = self.by_name.get(legacy.lower()) if record.doi else None
+        legacy_path = self.by_name.get(_legacy_pdf_name(record))
         if legacy_path and str(legacy_path.resolve()) not in self.excluded_paths:
             return legacy_path
         return None
@@ -85,6 +99,12 @@ class PdfIndex:
         self.excluded_paths.add(resolved)
         self.by_name = {name: candidate for name, candidate in self.by_name.items()
                         if str(candidate.resolve()) != resolved}
+
+
+def _legacy_pdf_name(record: Record) -> str:
+    if not record.doi:
+        return ""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", record.doi.replace("/", "_").replace(":", "_")).lower() + ".pdf"
 
 
 _PDF_REJECTIONS = ".litsearch_pdf_rejections.json"
@@ -431,19 +451,40 @@ def download_pdfs(
     return events
 
 
-def extract_text_from_pdf(path: Path, max_pages: int = 80) -> str:
-    if path.stat().st_size > 50 * 1024 * 1024:
+_MAX_PDF_READ_BYTES = 50 * 1024 * 1024
+_PDF_READ_CHUNK_BYTES = 128 * 1024
+
+
+def _read_pdf_snapshot(path: Path) -> bytes:
+    chunks: list[bytes] = []
+    remaining = _MAX_PDF_READ_BYTES
+    try:
+        with path.open("rb") as handle:
+            while chunk := handle.read(min(_PDF_READ_CHUNK_BYTES, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    return b""
+                chunks.append(chunk)
+        return b"".join(chunks)
+    except (OSError, MemoryError):
+        return b""
+
+
+def extract_text_from_pdf(path: Path | bytes, max_pages: int = 80) -> str:
+    data = path if isinstance(path, bytes) else _read_pdf_snapshot(path)
+    if not data or len(data) > _MAX_PDF_READ_BYTES:
         return ""
     try:
         from pypdf import PdfReader
     except ImportError:
         return ""
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(io.BytesIO(data))
+        pages = reader.pages[:max_pages]
     except Exception:
         return ""
     chunks: list[str] = []
-    for page_number, page in enumerate(reader.pages[:max_pages], 1):
+    for page_number, page in enumerate(pages, 1):
         try:
             content = page.extract_text() or ""
             if content.strip():
@@ -460,7 +501,10 @@ def _pages_for_excerpt(full_text: str, excerpt: str) -> list[int]:
     start = normalized_full_text.find(excerpt)
     if start < 0:
         return []
-    end = start + len(excerpt)
+    return _pages_for_span(normalized_full_text, start, start + len(excerpt))
+
+
+def _pages_for_span(normalized_full_text: str, start: int, end: int) -> list[int]:
     markers = [
         (match.start(), int(match.group(1)))
         for match in re.finditer(r"\[\[PAGE (\d+)]]", normalized_full_text)
@@ -524,33 +568,122 @@ def pdf_matches_record(record: Record, text: str) -> bool:
     if len(title) < 25 or title not in normalized or normalized.find(title) > 2000:
         return False
     if record.doi:
+        expected = norm_doi(record.doi)
         doi_text = re.sub(r"[‐‑‒–—−]", "-", opening)
-        return bool(re.search(re.escape(record.doi) + r"(?![a-z0-9/])", doi_text, re.I))
+        closing_brackets = {")": "(", "]": "[", "}": "{", ">": "<"}
+        closing_quotes = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+        for match in re.finditer(
+            r"""(?<![\w.])(?P<quote>["'“‘])?(?P<url>https?://(?:dx\.)?doi\.org/)?"""
+            r"(?P<doi>10\.\d{4,9}/[^\s\x00-\x1f]+)",
+            doi_text, re.I,
+        ):
+            candidate = match["doi"]
+            if match["url"]:
+                # URL delimiters are meaningful before percent decoding the path.
+                path_and_tail = re.split(r"[?#]", candidate, maxsplit=1)
+                if len(path_and_tail) == 2:
+                    if expected and norm_doi(path_and_tail[0]) == expected:
+                        return True
+                    continue
+            closing_quote = closing_quotes.get(match["quote"])
+            while candidate:
+                if expected and norm_doi(candidate) == expected:
+                    return True
+                last = candidate[-1]
+                opener = closing_brackets.get(last)
+                # Strip prose punctuation and unmatched wrapping brackets only at the end.
+                if last == closing_quote:
+                    candidate = candidate[:-1]
+                    closing_quote = None
+                elif last in ".,;:!。；，：！？" or (opener and candidate.count(last) > candidate.count(opener)):
+                    candidate = candidate[:-1]
+                else:
+                    break
+        return False
     return bool(record.pmid and re.search(r"(?i)PMID\s*:?\s*" + re.escape(record.pmid) + r"\b", opening))
 
 
-def enrich_from_pdfs(records: list[Record], max_pages: int = 80) -> list[AuditEvent]:
+def _offline_pdf_paths(record: Record, root: Path, index: PdfIndex, events: list[AuditEvent]) -> Iterator[Path]:
+    def inside_library(path: Path) -> Path | None:
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return resolved if resolved.is_relative_to(root) else None
+
+    tried: set[Path] = set()
+    if record.pdf_file:
+        historical = inside_library(Path(record.pdf_file))
+        warning = ""
+        if historical is None:
+            warning = "旧JSON中的PDF路径已失效或不在指定PDF库内，已清除。"
+        else:
+            try:
+                if not historical.is_file():
+                    warning = "旧JSON中的PDF路径不存在或不是普通文件，已清除。"
+            except OSError:
+                # Let extraction audit a file whose existence could not be checked.
+                pass
+        if warning:
+            record.processing_warnings.append(warning)
+            events.append(AuditEvent("pdf_identity", "rejected", warning, source="existing_pdf",
+                                     record_key=key_for(record), url=record.pdf_file))
+            record.pdf_file = ""
+        elif historical is not None:
+            tried.add(historical)
+            yield historical
+    for candidate in index.matching_paths(record):
+        resolved = inside_library(candidate)
+        if resolved is not None and resolved not in tried:
+            tried.add(resolved)
+            yield resolved
+
+
+def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
+                     offline_pdf_dir: Path | None = None) -> list[AuditEvent]:
     events: list[AuditEvent] = []
+    offline_root = offline_pdf_dir.resolve() if offline_pdf_dir is not None else None
+    # An old path/hash rejection is not evidence against a different record.
+    offline_index = PdfIndex.build(offline_root, honor_rejections=False) if offline_root is not None else None
     for record in records:
-        record.results_excerpt, record.results_pages = "", []
-        record.pdf_identity_status, record.pdf_sha256 = "unverified", ""
-        if record.pdf_file:
-            path = Path(record.pdf_file)
-            text = extract_text_from_pdf(path, max_pages=max_pages)
+        if offline_root is not None and offline_index is not None:
+            _clear_pdf_derivatives(record)
+            paths = _offline_pdf_paths(record, offline_root, offline_index, events)
+        else:
+            record.results_excerpt, record.results_pages = "", []
+            record.pdf_identity_status, record.pdf_sha256 = "unverified", ""
+            paths = iter([Path(record.pdf_file)] if record.pdf_file else [])
+        failure_warning = ""
+        for attempt, path in enumerate(paths):
+            data = _read_pdf_snapshot(path)
+            text = extract_text_from_pdf(data, max_pages=max_pages) if data else ""
             if text and pdf_matches_record(record, text):
                 record.pdf_identity_status = "matched"
-                record.pdf_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-                record.results_excerpt = extract_results_like(text)
-                record.results_pages = _pages_for_excerpt(text, record.results_excerpt)
+                record.pdf_sha256 = hashlib.sha256(data).hexdigest()
+                if offline_root is not None:
+                    record.pdf_file = str(path)
+                    events.append(AuditEvent("pdf_identity", "success", "已解析并匹配库内PDF",
+                                             source="existing_pdf", record_key=key_for(record), url=str(path)))
+                normalized = normalize_pdf_text(text)
+                span = _results_span(normalized)
+                if span:
+                    start, end = span
+                    record.results_excerpt = normalized[start:end]
+                    record.results_pages = _pages_for_span(normalized, start, end)
                 parse_corresponding_author(record, text)
                 if not record.results_excerpt:
                     record.processing_warnings.append("PDF可解析，但没有可靠定位 Results 标题。")
+                break
             elif text:
-                record.pdf_identity_status = "mismatch_or_unconfirmed"
-                record.processing_warnings.append("PDF首页未同时匹配题名和DOI/PMID；不提取为该文证据，需人工核对。")
-                events.append(AuditEvent("pdf_identity", "rejected", "PDF身份未确认", record_key=key_for(record)))
+                if attempt == 0:
+                    record.pdf_identity_status = "mismatch_or_unconfirmed"
+                    failure_warning = "PDF首页未同时匹配题名和DOI/PMID；不提取为该文证据，需人工核对。"
+                events.append(AuditEvent("pdf_identity", "rejected", "PDF身份未确认", record_key=key_for(record),
+                                         url=str(path) if offline_root is not None else ""))
             else:
-                record.processing_warnings.append("PDF存在，但文本提取失败；可能需要OCR或PDF已损坏。")
+                if attempt == 0:
+                    failure_warning = ("PDF文本提取失败；可能需要OCR或PDF不可读取。" if offline_root is not None
+                                       else "PDF存在，但文本提取失败；可能需要OCR或PDF已损坏。")
                 events.append(
                     AuditEvent(
                         stage="pdf_extract",
@@ -561,6 +694,9 @@ def enrich_from_pdfs(records: list[Record], max_pages: int = 80) -> list[AuditEv
                         message="未提取到文本",
                     )
                 )
+        else:
+            if failure_warning:
+                record.processing_warnings.append(failure_warning)
         if not record.corresponding_author and record.authors:
             record.corresponding_author = (
                 "未由全文确认通讯作者；作者候选：" + "; ".join(record.authors[:3])

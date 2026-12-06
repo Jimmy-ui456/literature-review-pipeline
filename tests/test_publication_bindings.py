@@ -15,7 +15,7 @@ from litsearch.evidence import (
     write_review_bundle,
 )
 from litsearch.cli import _load_supplement_manifest
-from litsearch.core import key_for
+from litsearch.core import key_for, merge_records, record_fingerprint
 from litsearch.models import Record
 from litsearch.topics import load_topic
 
@@ -80,6 +80,142 @@ def _apply(record: Record, topic, payload: dict) -> list[dict]:
 class PublicationBindingTests(unittest.TestCase):
     def setUp(self):
         self.topic = load_topic()
+
+    def test_duplicate_review_json_fields_are_rejected_before_approval(self):
+        rec = _record()
+        body = json.dumps(_decision_payload(rec, self.topic, "verified_abstract"))
+        payload = json.loads(body)
+        claim = payload["decisions"][0]["claims"][0]
+        claim.update(kind="quantitative", text="The synthetic titer was 12 g/L.", context={
+            field: "not_reported" for field in (
+                "product", "host", "strain", "intervention", "comparator", "cultivation",
+                "medium", "metric", "value", "unit", "time", "scale", "limitations",
+            )
+        })
+        claim["context"].update(metric="titer", value="12", unit="g/L")
+        quantitative = json.dumps(payload)
+        cases = (
+            ("topic_hash", body.replace('"topic_hash":', '"topic_hash": "different", "topic_hash":', 1)),
+            ("decision", body.replace('"decision": "include"', '"decision": "exclude", "decision": "include"', 1)),
+            ("text", body.replace('"text":', r'"t\u0065xt": "Superseded claim.", "text":', 1)),
+            ("value", quantitative.replace('"value": "12"', '"value": "99", "value": "12"', 1)),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            for key, raw in cases:
+                with self.subTest(key=key):
+                    path.write_text(raw, encoding="utf-8-sig")
+                    with self.assertRaisesRegex(ValueError, f"重复字段.*{key}"):
+                        apply_review_decisions([rec], self.topic, path)
+                    self.assertEqual(rec.review_status, "pending")
+            payload["decisions"][0]["claims"].append({**claim, "context": {**claim["context"], "value": "13"}})
+            path.write_text(json.dumps(payload), encoding="utf-8-sig")
+            approved = apply_review_decisions([rec], self.topic, path)
+            self.assertEqual([claim["context"]["value"] for claim in approved[0]["claims"]], ["12", "13"])
+            with path.open("ab") as handle:
+                handle.truncate(10 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(ValueError, "超过10MB"):
+                apply_review_decisions([rec], self.topic, path)
+            self.assertEqual(rec.review_status, "pending")
+
+    def test_review_path_and_snapshot_inputs_distinguish_absence_from_json_null(self):
+        rec = _record()
+        payload = _decision_payload(rec, self.topic, "verified_abstract")
+        self.assertEqual(len(apply_review_decisions([rec], self.topic, payload=payload)), 1)
+        self.assertEqual(apply_review_decisions([rec], self.topic, None), [])
+        self.assertEqual((rec.review_status, rec.review_notes), ("pending", ""))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            path.write_text("null", encoding="utf-8-sig")
+            for use_path in (True, False):
+                rec.review_status, rec.review_notes = "approved", "stale"
+                with self.subTest(use_path=use_path), self.assertRaisesRegex(ValueError, "版本/课题"):
+                    if use_path:
+                        apply_review_decisions([rec], self.topic, path)
+                    else:
+                        apply_review_decisions([rec], self.topic, payload=None)
+                self.assertEqual((rec.review_status, rec.review_notes), ("pending", ""))
+            with self.assertRaisesRegex(ValueError, "仅可提供"):
+                apply_review_decisions([rec], self.topic, path, payload=payload)
+
+    def test_ambiguous_review_identity_never_applies_a_decision_to_one_record(self):
+        records = [_record(), _record()]
+        records[0].pmcid, records[1].pmcid = "PMC1", "PMC2"
+        records = merge_records(records, self.topic)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(key_for(records[0]), key_for(records[1]))
+        self.assertEqual(record_fingerprint(records[0]), record_fingerprint(records[1]))
+        legacy = _decision_payload(records[0], self.topic, "verified_abstract")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            for ordered in (records, records[::-1]):
+                for label in ("include", "exclude", "pending"):
+                    with self.subTest(order=[rec.pmcid for rec in ordered], decision=label):
+                        legacy["decisions"][0]["decision"] = label
+                        path.write_text(json.dumps(legacy), encoding="utf-8")
+                        approved = apply_review_decisions(ordered, self.topic, path)
+                        self.assertEqual(approved, [])
+                        self.assertEqual([rec.review_status for rec in ordered],
+                                         ["blocked_ambiguous_identity", "blocked_ambiguous_identity"])
+            template = review_template(records, self.topic)
+            self.assertEqual(template, review_template(records[::-1], self.topic))
+            self.assertEqual(len(template["decisions"]), 1)
+            self.assertEqual(template["decisions"][0]["decision"], "pending")
+            self.assertIn("2", template["decisions"][0]["review_warning"])
+            path.write_text(json.dumps(template), encoding="utf-8")
+            self.assertEqual(apply_review_decisions(records, self.topic, path), [])
+            write_review_bundle(path.parent, records, self.topic, [])
+            with (path.parent / "identity_audit.csv").open(encoding="utf-8-sig", newline="") as handle:
+                audit = list(csv.DictReader(handle))
+            self.assertEqual([row["review_status"] for row in audit],
+                             ["blocked_ambiguous_identity", "blocked_ambiguous_identity"])
+
+    def test_existing_review_remains_valid_for_distinct_fingerprints_with_one_doi(self):
+        first, second = _record(), _record()
+        second.abstract += " Additional distinct metadata."
+        self.assertEqual(key_for(first), key_for(second))
+        self.assertNotEqual(record_fingerprint(first), record_fingerprint(second))
+        legacy = _decision_payload(first, self.topic, "verified_abstract")
+        self.assertEqual(len(review_template([first, second], self.topic)["decisions"]), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(len(apply_review_decisions([second, first], self.topic, path)), 1)
+            self.assertEqual((first.review_status, second.review_status), ("approved", "pending"))
+            with patch.object(Path, "read_text", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    apply_review_decisions([second, first], self.topic, path)
+            self.assertEqual((first.review_status, second.review_status), ("pending", "pending"))
+
+    def test_legacy_duplicate_placeholders_do_not_block_unambiguous_review(self):
+        first, second, unique = _record(), _record(), _record()
+        first.pmcid, second.pmcid = "PMC1", "PMC2"
+        unique.title += " with distinct metadata"
+        build_evidence_cards(unique, self.topic)
+        pending = review_template([first], self.topic)["decisions"][0]
+        include = _decision_payload(first, self.topic, "verified_abstract")["decisions"][0]
+        exclude = {**include, "decision": "exclude"}
+        payload = _decision_payload(unique, self.topic, "verified_abstract")
+        unique_decision = payload["decisions"][0]
+        records = [first, second, unique]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "decisions.json"
+            for ambiguous in ([pending, pending], [include, exclude]):
+                with self.subTest(labels=[decision["decision"] for decision in ambiguous]):
+                    payload["decisions"] = [*ambiguous, unique_decision]
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    approved = apply_review_decisions(records, self.topic, path)
+                    self.assertEqual([item["title"] for item in approved], [unique.title])
+                    self.assertEqual([rec.review_status for rec in records],
+                                     ["blocked_ambiguous_identity", "blocked_ambiguous_identity", "approved"])
+            payload["decisions"] = [unique_decision, unique_decision]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "重复"):
+                apply_review_decisions(records, self.topic, path)
+            payload["decisions"] = [pending, {**pending, "decision": []}, unique_decision]
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "pending/include/exclude"):
+                apply_review_decisions(records, self.topic, path)
 
     def test_pdf_hash_change_invalidates_old_evidence_decision(self):
         original = _record(BODY_HASH_A)

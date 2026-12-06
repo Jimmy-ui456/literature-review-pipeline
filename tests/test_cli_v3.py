@@ -5,8 +5,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from litsearch.cli import _validate_args, build_parser, run
+from litsearch.evidence import build_evidence_cards, review_template
 from litsearch.models import AuditEvent, Record
 from litsearch.outputs import write_records_json
+from litsearch.topics import load_topic
 
 
 class CliIntegrationTests(unittest.TestCase):
@@ -32,6 +34,86 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "output/review_ready.json").read_text()), [])
             self.assertTrue((root / "output/all_screened_records.json").exists())
             self.assertEqual((root / "output/review_references.ris").read_text(encoding="utf-8"), "")
+
+    def test_review_preselection_rejects_duplicate_json_fields_before_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.json"
+            review = root / "review.json"
+            rec = Record(title="Synthetic low-relevance review preselection", doi="10.1234/preselection")
+            write_records_json(source, [rec])
+            raw = json.dumps(review_template([rec], load_topic()))
+            review.write_text(raw.replace('"decision": "pending"', '"decision": "exclude", "decision": "include"'),
+                              encoding="utf-8-sig")
+            args = self.args(root, ["--from-json", str(source), "--verify-online", "--review-decisions", str(review)])
+            with patch("litsearch.cli.verify_record", return_value=[]) as verify, \
+                 patch("litsearch.net.HttpClient.get_json", side_effect=AssertionError("unexpected network")):
+                with self.assertRaisesRegex(ValueError, "重复字段.*decision"):
+                    run(args)
+            verify.assert_not_called()
+
+    def test_review_uses_one_snapshot_even_when_the_file_changes_during_verification(self):
+        topic = load_topic()
+        for initial_label, replacement_label in (("exclude", "include"), ("include", "exclude")):
+            with self.subTest(initial=initial_label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source, review = root / "input.json", root / "review.json"
+                rec = Record(title="Metabolic engineering for pantothenate production in Escherichia coli",
+                             doi="10.1234/synthetic-review-snapshot",
+                             abstract="Engineered Escherichia coli produced pantothenate under synthetic test conditions.")
+                write_records_json(source, [rec])
+                rec.identity_status, rec.verified_abstract = "verified", rec.abstract
+                build_evidence_cards(rec, topic)
+                payload = review_template([rec], topic)
+                decision = payload["decisions"][0]
+                decision.update(decision=initial_label, reviewer="Synthetic reviewer", reason="Synthetic fixture test",
+                                claims=[{"kind": "qualitative", "text": "The strain produced pantothenate.",
+                                         "evidence_ids": [rec.evidence[0]["id"]]}])
+                review.write_text(json.dumps(payload), encoding="utf-8-sig")
+                original_read = Path.read_text
+                review_reads = []
+
+                def read_text(path, *args, **kwargs):
+                    if path == review:
+                        review_reads.append(path)
+                    return original_read(path, *args, **kwargs)
+
+                def verify(record, _store):
+                    record.identity_status, record.verified_abstract = "verified", record.abstract
+                    decision["decision"] = replacement_label
+                    review.write_text(json.dumps(payload), encoding="utf-8-sig")
+                    return []
+
+                args = self.args(root, ["--from-json", str(source), "--review-decisions", str(review)])
+                with patch.object(Path, "read_text", autospec=True, side_effect=read_text), \
+                     patch("litsearch.cli.verify_record", side_effect=verify) as verification, \
+                     patch("litsearch.net.HttpClient.get_json", side_effect=AssertionError("unexpected network")):
+                    counts = run(args)
+                verification.assert_called_once()
+                self.assertEqual(counts["review_ready"], int(initial_label == "include"))
+                self.assertEqual(review_reads, [review])
+                self.assertEqual(json.loads(review.read_text(encoding="utf-8-sig"))["decisions"][0]["decision"],
+                                 replacement_label)
+
+    def test_invalid_first_review_snapshot_fails_before_verification(self):
+        for invalid in ("null", '{"schema_version":', json.dumps({
+            "schema_version": 1, "topic_hash": load_topic().fingerprint,
+            "decisions": [{"decision": "invalid"}],
+        })):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source, review = root / "input.json", root / "review.json"
+                write_records_json(source, [Record(
+                    title="Metabolic engineering for pantothenate production in Escherichia coli",
+                    doi="10.1234/synthetic-invalid-review",
+                )])
+                review.write_text(invalid, encoding="utf-8")
+                args = self.args(root, ["--from-json", str(source), "--verify-online", "--review-decisions", str(review)])
+                with patch("litsearch.cli.verify_record") as verify, \
+                     patch("litsearch.net.HttpClient.get_json", side_effect=AssertionError("unexpected network")):
+                    with self.assertRaises(ValueError):
+                        run(args)
+                verify.assert_not_called()
 
     def test_failure_preserves_partial_raw_data_and_failed_manifest(self):
         def partial(*args, **kwargs):

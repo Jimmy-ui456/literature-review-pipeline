@@ -211,17 +211,25 @@ def verify_record(rec: Record, store: MetadataStore) -> list[AuditEvent]:
         try:
             data, provenance = store.get("https://api.crossref.org/works?" + urlencode({"filter": f"updates:{doi}", "rows": 100}))
             message = data.get("message")
-            if not isinstance(message, dict) or not isinstance(message.get("items"), list) or "total-results" not in message:
+            if not isinstance(message, dict):
                 raise NetworkError("Crossref 更新查询返回结构无效")
-            updates_checked = True
-            if int(message["total-results"]) > 0:
-                update_warning = True
-                for notice in message["items"]:
-                    for update in notice.get("update-to") or []:
-                        if norm_doi(update.get("DOI")) == doi and "retract" in str(update.get("type", "")).casefold():
-                            retracted = True
+            count, items = message.get("total-results"), message.get("items")
+            if (type(count) is not int or count < 0 or not isinstance(items, list)
+                    or len(items) != min(count, 100) or any(not isinstance(item, dict) for item in items)):
+                raise NetworkError("Crossref 更新查询返回结构无效")
+            notice_retracted = False
+            for notice in items:
+                updates = notice.get("update-to", [])
+                if not isinstance(updates, list) or any(not isinstance(update, dict) for update in updates):
+                    raise NetworkError("Crossref 更新通知返回结构无效")
+                for update in updates:
+                    if norm_doi(update.get("DOI")) == doi and "retract" in str(update.get("type", "")).casefold():
+                        notice_retracted = True
             checks.append({**provenance, "source": "crossref_updates", "status": "checked",
-                           "notice_count": int(message["total-results"])})
+                           "notice_count": count})
+            retracted |= notice_retracted
+            update_warning |= count > 0
+            updates_checked = True
         except (NetworkError, ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
             checks.append({"source": "crossref_updates", "status": "unavailable", "reason": str(exc)})
 

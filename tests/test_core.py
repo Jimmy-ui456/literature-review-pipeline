@@ -9,6 +9,7 @@ from litsearch.core import (
     extract_target_yields,
     merge_records,
     norm_doi,
+    split_sentences,
     subsection_summary_cn,
 )
 from litsearch.models import Record
@@ -16,6 +17,15 @@ from litsearch.pdfs import _pages_for_excerpt
 
 
 class NormalizationTests(unittest.TestCase):
+    def test_sentence_splitting_preserves_abbreviation_whitespace_and_literals(self):
+        for separator in (" ", "   ", "\t", "\n"):
+            with self.subTest(separator=separator):
+                sentence = f"Engineered E.{separator}coli produced pantothenate at 1.2 g/L."
+                text = f"  {sentence}  Did it work?  Yes! 下一句。再一句！末句？ <dot> stays.  "
+                self.assertEqual(split_sentences(text),
+                                 [sentence, "Did it work?", "Yes!", "下一句。", "再一句！", "末句？", "<dot> stays."])
+                self.assertEqual(extract_target_yields(text), [sentence])
+
     def test_normalizes_doi_urls_without_guessing_suffix(self) -> None:
         self.assertEqual(
             norm_doi(" DOI: https://doi.org/10.1000/ABC.123 "),

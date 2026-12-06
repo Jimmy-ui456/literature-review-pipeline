@@ -71,6 +71,7 @@ _IDENTIFIER_NUMBER_RE = re.compile(
     r"K[-‐‑]12|MG1655|ilv2)\b",
     re.I,
 )
+_FULLWIDTH_ASCII = {code: code - 0xFEE0 for code in range(0xFF01, 0xFF5F)} | {0x3000: ord(" ")}
 
 
 def _span_is_covered(span: tuple[int, int], covering_spans: list[tuple[int, int]]) -> bool:
@@ -92,7 +93,7 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     Other text has no detected quantity signal. These lexical rules do not
     assess scientific truth, unit attribution, or comparability.
     """
-    normalized = text
+    normalized = text.translate(_FULLWIDTH_ASCII)
     known_matches = [*_KNOWN_QUANTITY_RE.finditer(normalized), *_FOLD_QUANTITY_RE.finditer(normalized)]
     consumed_spans = [match.span() for match in known_matches]
     if (_has_unconsumed_match(_UNKNOWN_UNIT_RE, normalized, consumed_spans)
@@ -221,41 +222,88 @@ def build_evidence_cards(
             })
 
 
-def review_template(records: list[Record], topic: Topic) -> dict:
-    return {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": [
-        {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "decision": "pending",
-         "role": "primary", "reviewer": "", "reason": "", "claims": []}
-        for rec in records
-    ]}
+_AMBIGUOUS_REVIEW_NOTICE = "此人工审核标识对应 {count} 条候选记录，解决歧义前不能纳入或排除。"
 
 
-def apply_review_decisions(records: list[Record], topic: Topic, path: Path | None) -> list[dict]:
+def _review_identity_groups(records: list[Record]) -> dict[tuple[str, str], list[Record]]:
+    groups: dict[tuple[str, str], list[Record]] = {}
     for rec in records:
-        rec.review_status, rec.review_notes = "pending", ""
-    if path is None:
-        return []
+        groups.setdefault((key_for(rec), record_fingerprint(rec)), []).append(rec)
+    return groups
+
+
+def review_template(records: list[Record], topic: Topic) -> dict:
+    decisions = []
+    for (key, fingerprint), candidates in _review_identity_groups(records).items():
+        decision = {"record_key": key, "record_hash": fingerprint, "decision": "pending",
+                    "role": "primary", "reviewer": "", "reason": "", "claims": []}
+        if len(candidates) > 1:
+            decision["review_warning"] = _AMBIGUOUS_REVIEW_NOTICE.format(count=len(candidates))
+        decisions.append(decision)
+    return {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": decisions}
+
+
+def load_review_payload(path: Path) -> object:
     if path.stat().st_size > 10 * 1024 * 1024:
         raise ValueError("人工审阅文件超过10MB")
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields: dict[str, object] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError(f"人工审阅JSON包含重复字段 {key[:80]!r}")
+            fields[key] = value
+        return fields
+
+    return json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+
+
+def review_decision_items(payload: object, topic: Topic) -> list[dict]:
     if (not isinstance(payload, dict) or payload.get("schema_version") != 1
             or payload.get("topic_hash") != topic.fingerprint or not isinstance(payload.get("decisions"), list)):
         raise ValueError("人工审阅文件版本/课题哈希不匹配，不能跨课题沿用纳入决定")
-    by_id = {(key_for(rec), record_fingerprint(rec)): rec for rec in records}
-    seen: set[tuple[str, str]] = set()
-    approved: list[dict] = []
-    for decision in payload["decisions"]:
+    decisions = payload["decisions"]
+    for decision in decisions:
         if not isinstance(decision, dict):
             raise ValueError("人工审阅 decisions 必须为对象数组")
+        if decision.get("decision") not in ("pending", "include", "exclude"):
+            raise ValueError("decision 只能是 pending/include/exclude")
+    return decisions
+
+
+_NO_REVIEW_PAYLOAD = object()
+
+
+def apply_review_decisions(records: list[Record], topic: Topic, path: Path | None = None, *,
+                           payload: object = _NO_REVIEW_PAYLOAD) -> list[dict]:
+    if path is not None and payload is not _NO_REVIEW_PAYLOAD:
+        raise ValueError("人工审阅仅可提供文件路径或已读取的内容")
+    by_id = _review_identity_groups(records)
+    for candidates in by_id.values():
+        ambiguous = len(candidates) > 1
+        for rec in candidates:
+            rec.review_status = "blocked_ambiguous_identity" if ambiguous else "pending"
+            rec.review_notes = _AMBIGUOUS_REVIEW_NOTICE.format(count=len(candidates)) if ambiguous else ""
+    if path is not None:
+        payload = load_review_payload(path)
+    if payload is _NO_REVIEW_PAYLOAD:
+        return []
+    seen: set[tuple[str, str]] = set()
+    approved: list[dict] = []
+    for decision in review_decision_items(payload, topic):
         identity = (decision.get("record_key", ""), decision.get("record_hash", ""))
-        if any(not isinstance(x, str) for x in identity) or identity in seen or identity not in by_id:
+        if any(not isinstance(x, str) for x in identity) or identity not in by_id:
+            raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
+        label = decision.get("decision")
+        candidates = by_id[identity]
+        if len(candidates) != 1:
+            continue
+        if identity in seen:
             raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
         seen.add(identity)
-        rec = by_id[identity]
-        label = decision.get("decision")
-        if label not in {"pending", "include", "exclude"}:
-            raise ValueError("decision 只能是 pending/include/exclude")
         if label == "pending":
             continue
+        rec = candidates[0]
         for field in ("reviewer", "reason"):
             if not isinstance(decision.get(field), str) or not decision[field].strip():
                 raise ValueError(f"人工决定缺少 {field}")

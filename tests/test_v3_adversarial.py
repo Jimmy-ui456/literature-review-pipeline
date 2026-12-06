@@ -108,6 +108,59 @@ class IdentityTests(unittest.TestCase):
     def test_update_service_failure_does_not_silently_clear_retraction_risk(self):
         self.assertEqual(self.verify(RegistryClient(updates_fail=True)).identity_status, "verified_updates_unknown")
 
+    def test_malformed_reverse_updates_cannot_reach_review_ready(self):
+        class Client(RegistryClient):
+            def __init__(self, response):
+                super().__init__()
+                self.response = response
+
+            def get_json(self, url):
+                if "api.crossref.org/works?" in url:
+                    return self.response
+                return super().get_json(url)
+
+        retraction = {"update-to": [{"DOI": DOI, "type": "retraction"}]}
+        invalid_messages = [
+            {"total-results": "unknown", "items": []},
+            {"total-results": "0", "items": []},
+            {"total-results": True, "items": []},
+            {"total-results": -1, "items": []},
+            {"total-results": 0, "items": [retraction]},
+            {"total-results": 1, "items": []},
+            {"total-results": 1, "items": ["not a notice"]},
+            {"total-results": 1, "items": [{"update-to": "invalid"}]},
+            {"total-results": 1, "items": [{"update-to": ["invalid"]}]},
+        ]
+        topic = load_topic()
+        for message in invalid_messages:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
+                rec = Record(title=TITLE, doi=DOI, year="2025", authors=["A Smith"])
+                events = verify_record(rec, MetadataStore(Path(directory) / "cache", Client({"message": message})))
+                self.assertEqual(rec.identity_status, "verified_updates_unknown")
+                self.assertEqual(events[0].status, "rejected")
+                self.assertEqual(next(c for c in rec.identity_checks if c["source"] == "crossref_updates")["status"], "unavailable")
+                classify_and_score(rec, topic)
+                build_evidence_cards(rec, topic)
+                self.assertTrue(rec.evidence)
+                self.assertTrue(all(not card["eligible"] for card in rec.evidence))
+                review = review_template([rec], topic)
+                review["decisions"][0].update(
+                    decision="include", reviewer="Test reviewer", reason="Synthetic test",
+                    claims=[{"kind": "qualitative", "text": "The study concerns microbial production.",
+                             "evidence_ids": [rec.evidence[0]["id"]]}])
+                path = Path(directory) / "review.json"
+                path.write_text(json.dumps(review), encoding="utf-8")
+                self.assertEqual(apply_review_decisions([rec], topic, path), [])
+                self.assertEqual(rec.review_status, "blocked_identity")
+
+    def test_valid_reverse_updates_preserve_existing_decisions(self):
+        for options, expected in (({}, "verified"), ({"retract": True}, "retracted"),
+                                  ({"correction": True}, "publication_update")):
+            with self.subTest(options=options):
+                rec = self.verify(RegistryClient(**options))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual(next(c for c in rec.identity_checks if c["source"] == "crossref_updates")["status"], "checked")
+
     def test_year_mismatch_is_not_silently_overwritten(self):
         self.assertEqual(self.verify(RegistryClient(), Record(title=TITLE, doi=DOI, year="1995")).identity_status, "metadata_conflict")
 

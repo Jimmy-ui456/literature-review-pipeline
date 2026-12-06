@@ -10,6 +10,7 @@ from litsearch.evidence import (
     apply_review_decisions,
     classify_quantity_signal,
     review_template,
+    write_review_bundle,
 )
 from litsearch.models import Record
 from litsearch.topics import load_topic
@@ -63,6 +64,34 @@ def apply_synthetic_review(topic, record, payload):
 
 
 class PublicationQuantityClassificationTests(unittest.TestCase):
+    def test_fullwidth_and_mixed_quantities_require_quantitative_review(self):
+        for variants in (
+            ("损失降至5%", "损失降至５％", "损失降至5％", "损失降至５%"),
+            ("测得2 g/L", "测得２ ｇ／Ｌ", "测得2　ｇ/L", "测得２　g／Ｌ"),
+            ("产量提高3.5倍。", "产量提高３．５倍。", "产量提高３.５倍。"),
+        ):
+            for text in variants:
+                with self.subTest(text=text):
+                    topic, record, payload = make_review(text)
+                    with self.assertRaisesRegex(ValueError, "必须标为quantitative"):
+                        apply_synthetic_review(topic, record, payload)
+                    self.assertIs(classify_quantity_signal(text), QuantitySignal.QUANTITATIVE)
+                    self.assertEqual(record.review_status, "pending")
+
+    def test_fullwidth_quantitative_review_retains_original_output(self):
+        text = "测得２　ｇ／Ｌ"
+        context = {**COMPLETE_QUANTITATIVE_CONTEXT, "value": "２", "unit": "ｇ／Ｌ"}
+        topic, record, payload = make_review(text, kind="quantitative", context=context)
+        approved = apply_synthetic_review(topic, record, payload)
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(approved[0]["claims"][0]["text"], text)
+        self.assertEqual(approved[0]["claims"][0]["context"], context)
+        self.assertEqual(approved[0]["claims"][0]["evidence"], record.evidence)
+        with tempfile.TemporaryDirectory() as directory:
+            write_review_bundle(Path(directory), [record], topic, approved)
+            result = json.loads((Path(directory) / "review_ready.json").read_text(encoding="utf-8"))
+        self.assertEqual(result, approved)
+
     def test_supported_quantity_forms_are_classified_and_block_qualitative_approval(self):
         examples = (
             "Pantothenate increased 3.5-fold.",
@@ -107,6 +136,8 @@ class PublicationQuantityClassificationTests(unittest.TestCase):
             "Studies in 2024 and 2025 examined yield.",
             "The panB gene and ilv2 pathway were discussed.",
             "The strains were E. coli K-12 and MG1655.",
+            "The strains were E. coli Ｋ－１２ and ＭＧ１６５５.",
+            "The ｉｌｖ２ strain was discussed.",
             "The yield of E. coli K-12 was discussed.",
             "The yield of MG1655 was discussed.",
             "The yield of the panB strain was discussed.",

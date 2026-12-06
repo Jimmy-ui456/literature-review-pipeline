@@ -117,6 +117,67 @@ class DocumentParseTests(unittest.TestCase):
             with self.subTest(content=content), self.assertRaises(ParseError):
                 parse_document(self.html(content))
 
+    def test_html_rowspan_cannot_cross_row_group_instances(self):
+        anchor = "<tr><td rowspan='2'>0.4</td></tr>"
+        next_row = "<tr><td>0.7</td></tr>"
+        cases = (
+            f"<thead>{anchor}</thead><tbody>{next_row}</tbody>",
+            f"<tbody>{anchor}</tbody><tbody>{next_row}</tbody>",
+            f"<tbody>{anchor}</tbody><tfoot>{next_row}</tfoot>",
+            f"<tfoot>{anchor}</tfoot>{next_row}",
+            f"{anchor}<tbody>{next_row}</tbody>",
+            f"<tbody>{anchor}</tbody>{next_row}",
+            f"{anchor}<tbody></tbody>{next_row}",
+        )
+        for groups in cases:
+            with self.subTest(groups=groups), self.assertRaisesRegex(ParseError, "rowspan crosses a row group"):
+                parse_document(self.html(f"<table>{groups}</table>"))
+
+    def test_html_rowspans_stay_within_each_normal_group(self):
+        implicit = "<tr><td rowspan='2'>A</td><td>0.4*</td></tr>\n<!-- comment --><tr><td>0.7</td></tr>"
+        groups = ("<tbody><tr><td rowspan='2'>B</td><td>1.4</td></tr><tr><td>1.7</td></tr></tbody>"
+                  "<tbody><tr><td>C</td><td>2.4</td></tr></tbody>"
+                  "<tfoot><tr><td colspan='2'>* n not reported &amp; pending</td></tr></tfoot>")
+        source = f"<table>{implicit}{groups}</table>"
+        table = parse_document(self.html(source))["tables"][0]
+        self.assertEqual(table["raw_matrix"], [
+            ["A", "0.4*"], [None, "0.7"], ["B", "1.4"], [None, "1.7"],
+            ["C", "2.4"], ["* n not reported & pending", None],
+        ])
+        self.assertEqual(table["grid"][0][0], table["grid"][1][0])
+        self.assertEqual(table["grid"][2][0], table["grid"][3][0])
+        self.assertNotEqual(table["grid"][3][0], table["grid"][4][0])
+        self.assertEqual(table["raw_html"], source)
+        self.assertEqual(table["notes"][0]["association"], "explicit_tfoot")
+        self.assertEqual(table["notes"][0]["raw_text"], "* n not reported & pending")
+
+    def test_html_template_content_is_inert_for_rows_cells_and_text(self):
+        for inactive in (
+            "<template><tbody></tbody></template>",
+            ("<template><tbody></tbody>ignored text<template>"
+             "<table><tr><td>ignored cell</td></tr></table></template></template>"),
+        ):
+            with self.subTest(inactive=inactive):
+                source = (f"<table><tr><td rowspan='2'>A</td><td>0.4</td></tr>{inactive}"
+                          "<tr><td>0.7<template>ignored inline text</template></td></tr></table>")
+                report = parse_document(self.html(source))
+                self.assertEqual(len(report["tables"]), 1)
+                table = report["tables"][0]
+                self.assertEqual(table["raw_matrix"], [["A", "0.4"], [None, "0.7"]])
+                self.assertEqual(table["grid"][0][0], table["grid"][1][0])
+                self.assertNotIn("ignored", report["pages"][0]["native"]["text"])
+                self.assertEqual(table["raw_html"], source)
+
+    def test_html_unresolved_template_boundaries_are_rejected(self):
+        for source in (
+            "<table><template/><tr><td>A</td></tr></table>",
+            "<table><template><template/><tr><td>A</td></tr></template></table>",
+            "<table><template><tr><td>A</td></tr></table>",
+            "<table></template><tr><td>A</td></tr></table>",
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(ParseError, "template"):
+                parse_document(self.html(source))
+
     def test_html_grid_bombs_rejected(self):
         with self.assertRaises(ParseError):
             parse_document(self.html("<table><tr><td colspan='999999'>x</td></tr></table>"))
@@ -350,13 +411,40 @@ class DocumentParseTests(unittest.TestCase):
         image = Image.new("RGB", (200, 100), "white")
         with patch("litsearch.document_parse.shutil.which", return_value="fake-tesseract"), \
              patch("litsearch.document_parse.subprocess.Popen", side_effect=fake_engine) as run:
-            result = _ocr_image(image, 1, Options(ocr="always"), time.monotonic() + 20)
+            result = _ocr_image(image, 7, Options(ocr="always"), time.monotonic() + 20)
         self.assertFalse(run.call_args.kwargs["shell"])
         self.assertEqual(result["words"][3]["confidence"], 52)
         self.assertEqual(result["words"][3]["bbox_pixels"], [100, 30, 130, 40])
         self.assertEqual(result["quality"], "noisy_or_empty")
         self.assertEqual(result["table_candidates"][0]["status"], "unresolved")
+        self.assertEqual(result["table_candidates"][0]["page"], 7)
+        self.assertTrue(all(word["line"][0] == 1 for word in result["words"]))
         self.assertIsNone(result["table_candidates"][0]["cells"][0]["rowspan"])
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow optional")
+    def test_single_image_ocr_rejects_other_tsv_pages_at_all_levels(self):
+        from PIL import Image
+        first = "5\t1\t1\t1\t1\t1\t10\t10\t30\t10\t95\tValid word\n"
+        second = first.replace("5\t1\t", "5\t2\t", 1)
+        structure = "1\t2\t0\t0\t0\t0\t0\t0\t200\t100\t-1\t\n"
+        blank_word = second.replace("Valid word", " ")
+        cases = (second, first + second, structure, first + structure, first + blank_word,
+                 first + second.replace("Valid word", ""), second.replace("5\t2\t", "5\t3\t", 1))
+        image = Image.new("RGB", (200, 100), "white")
+        self.assertEqual([word["line"][0] for word in parse_tsv(TSV + first + second, 200, 100)], [1, 2])
+        for rows in cases:
+            def engine(_command, **kwargs):
+                kwargs["stdout"].write((TSV + rows).encode())
+                kwargs["stdout"].flush()
+                return SimpleNamespace(pid=12345, poll=lambda: 0, wait=lambda timeout: 0)
+
+            with self.subTest(rows=rows), \
+                 patch("litsearch.document_parse.shutil.which", return_value="fake-tesseract"), \
+                 patch("litsearch.document_parse.subprocess.Popen", side_effect=engine), \
+                 patch("litsearch.document_parse._ocr_rows") as rows_to_tables:
+                with self.assertRaisesRegex(ParseError, "TSV input page must be 1"):
+                    _ocr_image(image, 7, Options(ocr="always"), time.monotonic() + 20)
+                rows_to_tables.assert_not_called()
 
     def test_cumulative_ocr_budget_excludes_rejected_page_tables(self):
         def ocr(_source, number, _opts, _deadline):
@@ -785,7 +873,11 @@ class SyntheticPDFTests(unittest.TestCase):
         image.save(path)
         result = parse_document(path, Options(ocr="always"))
         self.assertEqual(result["status"], "extracted_pending_review")
-        self.assertTrue(result["pages"][0]["ocr"]["words"])
+        ocr = result["pages"][0]["ocr"]
+        self.assertEqual(ocr["engine"], "tesseract")
+        self.assertEqual([word["raw_text"] for word in ocr["words"]],
+                         ["SYNTHETIC", "DOSE", "0.4", "g"])
+        self.assertEqual(ocr["text"], "SYNTHETIC DOSE 0.4 g")
 
 
 if __name__ == "__main__":

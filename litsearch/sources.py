@@ -4,6 +4,7 @@ import html
 import json
 import re
 import time
+import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
@@ -112,12 +113,14 @@ def _openalex_batch(data: Any, per_query: int) -> tuple[list[dict[str, Any]], in
         abstract_index = item.get("abstract_inverted_index")
         if abstract_index is not None and not isinstance(abstract_index, dict):
             raise ValueError("OpenAlex response contains an invalid abstract index")
-        if abstract_index is not None and any(
-            not isinstance(word, str) or not isinstance(positions, list)
-            or any(type(position) is not int for position in positions)
-            for word, positions in abstract_index.items()
-        ):
-            raise ValueError("OpenAlex response contains an invalid abstract index")
+        seen_positions: set[int] = set()
+        for word, positions in (abstract_index or {}).items():
+            if not isinstance(word, str) or not isinstance(positions, list):
+                raise ValueError("OpenAlex response contains an invalid abstract index")
+            for position in positions:
+                if type(position) is not int or position in seen_positions:
+                    raise ValueError("OpenAlex response contains an invalid abstract index")
+                seen_positions.add(position)
         title = norm_title(title_value)
         if not title:
             raise ValueError("OpenAlex response contains a result without a title")
@@ -214,6 +217,11 @@ def _pubmed_common_params(email: str, api_key: str) -> dict[str, str]:
     return params
 
 
+def _pubmed_xml_text(node: ET.Element) -> str:
+    text = unicodedata.normalize("NFKC", "".join(node.itertext()))
+    return " ".join(text.split())
+
+
 def fetch_pubmed(
     max_results: int,
     *,
@@ -277,11 +285,7 @@ def fetch_pubmed(
                 if art is None:
                     continue
                 title_node = art.find("./ArticleTitle")
-                title = norm_title(
-                    ET.tostring(title_node, encoding="unicode", method="text")
-                    if title_node is not None
-                    else ""
-                )
+                title = _pubmed_xml_text(title_node) if title_node is not None else ""
                 journal = art.find("./Journal")
                 authors: list[str] = []
                 for author in art.findall("./AuthorList/Author"):
@@ -292,7 +296,7 @@ def fetch_pubmed(
                     if name:
                         authors.append(name)
                 abstract = " ".join(
-                    norm_title(ET.tostring(node, encoding="unicode", method="text"))
+                    _pubmed_xml_text(node)
                     for node in art.findall("./Abstract/AbstractText")
                 )
                 doi = ""
@@ -370,6 +374,8 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
     if not 1 <= max_results <= 100_000:
         raise ValueError("Europe PMC max_results must be 1..100000")
     query, cursor = topic.query("europepmc"), "*"
+    # Keep room for new records when a cursor page repeats the previous tail.
+    page_size = min(100, max_results)
     seen_cursors: set[str] = set()
     seen_ids: set[tuple[str, str]] = set()
     records: list[Record] = []
@@ -379,7 +385,7 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
             raise ValueError("Europe PMC cursor repeated before all requested results were read")
         seen_cursors.add(cursor)
         url = EPMC_SEARCH + urllib.parse.urlencode({"query": query, "format": "json", "resultType": "core",
-                                                   "pageSize": min(100, max_results - len(records)), "cursorMark": cursor})
+                                                   "pageSize": page_size, "cursorMark": cursor})
         data = store.get(url)[0] if store else client.get_json(url)
         items = (data.get("resultList") or {}).get("result")
         if not isinstance(items, list) or "hitCount" not in data:
@@ -394,13 +400,24 @@ def fetch_europepmc(max_results: int, *, client: HttpClient, topic: Topic,
                                      source="europepmc"))
             raise ValueError(message)
         batch = []
+        remaining = max_results - len(records)
         for item in items:
+            if len(batch) == remaining and not isinstance(item, dict):
+                continue
             identity = (str(item.get("source") or ""), str(item.get("id") or ""))
-            if not all(identity) or not item.get("title"):
+            has_identity = all(identity)
+            if len(batch) < remaining and (not has_identity or not item.get("title")):
                 raise ValueError("Europe PMC returned an item without identity/title")
-            if identity not in seen_ids:
+            if has_identity and identity not in seen_ids:
                 seen_ids.add(identity)
-                batch.append(epmc_record(item))
+                if len(batch) < remaining:
+                    batch.append(epmc_record(item))
+        if len(seen_ids) > total:
+            message = (f"Europe PMC returned more unique IDs than hitCount: "
+                       f"hitCount={total}; unique_ids={len(seen_ids)}; retrieved={len(records)}")
+            events.append(AuditEvent("search_coverage", "failed", f"query={query}; {message}",
+                                     source="europepmc"))
+            raise ValueError(message)
         records.extend(batch)
         if on_batch:
             on_batch(batch)
