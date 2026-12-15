@@ -15,8 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from litsearch.document_parse import (Options, ParseError, _continuations, _ocr_image,
-                                      _merge_pdf_wrapped_rows, _pdf_column_gutter,
+from litsearch.document_parse import (DocumentBytes, Options, ParseError, _continuations, _ocr_image,
+                                      _merge_pdf_wrapped_rows, _pdf_column_gutter, _pdf_text_extension,
                                       _stop_tree, main, parse_bounded,
                                       parse_document, parse_tsv, selected_pages)
 
@@ -193,6 +193,13 @@ class DocumentParseTests(unittest.TestCase):
         self.assertEqual(result["tables"][0]["header_rows"], [])
         self.assertTrue(result["tables"][0]["raw_html"].endswith("</table >"))
 
+    def test_changed_local_source_invalidates_extraction(self):
+        for replacement in (b"xyz", b"ab", b"abcd"):
+            path = self.html("abc")
+            with patch("litsearch.document_parse._TablesHTML.finish", side_effect=lambda: path.write_bytes(replacement)):
+                with self.assertRaisesRegex(ParseError, "Source changed"):
+                    parse_document(path)
+
     def test_empty_corrupt_inputs_and_limits(self):
         path = self.html("")
         with self.assertRaises(ParseError):
@@ -276,6 +283,14 @@ class DocumentParseTests(unittest.TestCase):
     def test_bounded_worker_timeout(self):
         with self.assertRaises(ParseError):
             parse_bounded(self.html("text"), Options(max_seconds=.001))
+
+    def test_table_extension_groups_only_in_bounds_before_wrapping(self):
+        words = [dict(x0=x, x1=x+2, top=y, bottom=y+4, text=t)
+                 for x, y, t in [(-5, 100, "out"), (1, 102, "left"), (25, 104, "right"),
+                                 (12, 112, "wrap"), (12, 116, "late")]]
+        page = SimpleNamespace(extract_words=lambda: words)
+        self.assertEqual(_pdf_text_extension(page, (0, 0, 30, 100), [0, 10, 20, 30]),
+                         (["left", "\nwrap", "right"], 116))
 
     def test_continuation_only_candidate_no_header_fill(self):
         first = {"id": "a", "page": 1, "caption": {"raw_text": "Table 2 Results"},
@@ -604,8 +619,11 @@ class SyntheticPDFTests(unittest.TestCase):
         return path
 
     def test_actual_pdf_table_text_footnotes_boxes(self):
+        from pdfplumber.page import Page
         path = self.pdf()
-        result = parse_document(path, Options(pages="1"))
+        with patch.object(Page, "extract_words", autospec=True, side_effect=Page.extract_words) as words:
+            result = parse_document(path, Options(pages="1"))
+        self.assertEqual(sum(not call.kwargs for call in words.call_args_list), 1)
         self.assertEqual(result["status"], "extracted_pending_review")
         table = result["tables"][0]
         self.assertEqual(table["raw_matrix"], [["Dose", "Yield (g/L)"], ["A", "0.4*"]])
@@ -614,6 +632,20 @@ class SyntheticPDFTests(unittest.TestCase):
         self.assertIn("n not reported", table["notes"][0]["raw_text"])
         self.assertEqual(table["header_rows"], [])
         self.assertEqual(table["header_status"], "unresolved")
+
+    def test_memory_pdf_can_skip_character_metadata_without_changing_table_evidence(self):
+        raw = self.pdf().read_bytes()
+        full = parse_document(DocumentBytes(raw, ".pdf"))
+        source = DocumentBytes(raw, ".pdf", keep_pdf_characters=False)
+        lean = parse_document(source)
+        self.assertEqual(full["tables"], lean["tables"])
+        self.assertEqual(full["source"], lean["source"])
+        for a, b in zip(full["pages"], lean["pages"], strict=True):
+            self.assertTrue(a["native"]["characters"])
+            self.assertNotIn("characters", b["native"])
+            self.assertEqual(a["native"]["text"], b["native"]["text"])
+        with self.assertRaisesRegex(ParseError, "max_output_bytes"):
+            parse_document(source, Options(max_output_bytes=1))
 
     def test_pdf_raster_adapter_mapping_and_separate_layer(self):
         path = self.pdf(image=True)

@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
+from functools import cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ class DocumentBytes:
 
     raw: bytes
     suffix: str
+    keep_pdf_characters: bool = True
 
 
 @dataclass
@@ -405,22 +407,35 @@ class _TablesHTML(HTMLParser):
                                            "association": "following_context_candidate"})
 
 
-def _raw_pdf_word_lines(page: Any) -> list[dict]:
-    words = sorted(page.extract_words() or [], key=lambda word: (float(word["top"]), float(word["x0"])))
+class _TablePage:
+    """Reuse word coordinates only for this page's read-only table checks."""
+
+    def __init__(self, page: Any):
+        self._page = page
+        self.extract_words = cache(page.extract_words)
+
+    def __getattr__(self, name: str):
+        return getattr(self._page, name)
+
+
+def _group_pdf_words(words: list[dict]) -> list[dict]:
     lines: list[dict] = []
-    for word in words:
+    for word in sorted(words, key=lambda item: (float(item["top"]), float(item["x0"]))):
         top = float(word["top"])
-        match = next((line for line in reversed(lines) if abs(line["top"] - top) <= 2.5), None)
-        if match is None:
-            match = {"top": top, "words": []}
-            lines.append(match)
-        match["top"] = min(match["top"], top)
-        match["words"].append(word)
+        # Top-sorted input can only join the latest line, anchored at its first word.
+        if not lines or top - lines[-1]["top"] > 2.5:
+            lines.append({"top": top, "words": []})
+        lines[-1]["words"].append(word)
+    return lines
+
+
+def _raw_pdf_word_lines(page: Any) -> list[dict]:
+    lines = _group_pdf_words(page.extract_words() or [])
     for line in lines:
         line["words"].sort(key=lambda word: float(word["x0"]))
-        line["x0"] = min(float(word["x0"]) for word in line["words"])
+        line["x0"] = float(line["words"][0]["x0"])
         line["x1"] = max(float(word["x1"]) for word in line["words"])
-    return sorted(lines, key=lambda line: (line["top"], line["x0"]))
+    return lines
 
 
 def _pdf_word_lines(page: Any) -> list[dict]:
@@ -621,42 +636,29 @@ def _pdf_text_extension(page: Any, bbox: tuple[float, float, float, float],
              if bottom - 1 <= float(word["top"]) <= bottom + 18
              and x_edges[0] - 2 <= float(word["x0"])
              and float(word["x1"]) <= x_edges[-1] + 2]
-    lines: list[dict] = []
-    for word in sorted(words, key=lambda item: (float(item["top"]), float(item["x0"]))):
-        top = float(word["top"])
-        line = next((candidate for candidate in reversed(lines)
-                     if abs(candidate["top"] - top) <= 2.5), None)
-        if line is None:
-            line = {"top": top, "bottom": float(word["bottom"]),
-                    "words": [[] for _ in range(len(x_edges) - 1)]}
-            lines.append(line)
-        line["bottom"] = max(line["bottom"], float(word["bottom"]))
-        center = (float(word["x0"]) + float(word["x1"])) / 2
-        column = next((i for i, (left, right) in enumerate(zip(x_edges, x_edges[1:]))
-                       if left - 1 <= center < right + (1 if i == len(x_edges) - 2 else 0)), None)
-        if column is not None:
-            line["words"][column].append((float(word["x0"]), str(word["text"])))
-    rows = []
-    for line in lines:
-        row = [" ".join(word for _, word in sorted(group)).strip() for group in line["words"]]
-        if sum(bool(value) for value in row) >= 2 and row[0] and row[-1]:
-            rows.append((line["top"], row))
-    if not rows:
-        return None
-    # A continuation line can add wrapped text to a row only when it remains
-    # in the middle cell and is close to the multi-column row above it.
-    top, row = rows[0]
-    anchor = next(line for line in lines if line["top"] == top)
-    extension_bottom = anchor["bottom"]
-    for line in lines:
-        if not top < line["top"] <= top + 10:
-            continue
-        groups = line["words"]
-        if len(groups) > 2 and not groups[0] and not groups[-1] and any(groups[1:-1]):
+    row = None
+    for line in _group_pdf_words(words):
+        if row is not None and line["top"] > top + 10:
+            break
+        groups = [[] for _ in range(len(x_edges) - 1)]
+        for word in line["words"]:
+            center = (float(word["x0"]) + float(word["x1"])) / 2
+            for i, (left, right) in enumerate(zip(x_edges, x_edges[1:])):
+                if left - 1 <= center < right + (1 if i == len(x_edges) - 2 else 0):
+                    groups[i].append((float(word["x0"]), str(word["text"])))
+                    break
+        if row is None:
+            cells = [" ".join(word for _, word in sorted(group)).strip() for group in groups]
+            if not cells[0] or not cells[-1]:
+                continue
+            top, row = line["top"], cells
+            extension_bottom = max(float(w["bottom"]) for w in line["words"])
+        # Only a nearby middle-only line can continue the recovered row.
+        elif not groups[0] and not groups[-1] and any(groups[1:-1]):
             row[len(row) // 2] += "\n" + " ".join(
                 word for group in groups[1:-1] for _, word in sorted(group)).strip()
-            extension_bottom = max(extension_bottom, line["bottom"])
-    return row, extension_bottom
+            extension_bottom = max(extension_bottom, max(float(w["bottom"]) for w in line["words"]))
+    return (row, extension_bottom) if row is not None else None
 
 
 def _pdf_text_structure_failure(page: Any, bbox: tuple[float, float, float, float],
@@ -1218,12 +1220,15 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
             raise ParseError("Input must be nonempty")
     else:
         local_path = Path(os.path.abspath(path))
-        if not local_path.is_file() or local_path.stat().st_size == 0:
+        size = local_path.stat().st_size if local_path.is_file() else 0
+        if not size:
             raise ParseError("Input must be a nonempty file")
-        if local_path.stat().st_size > opts.max_input_bytes:
+        if size > opts.max_input_bytes:
             raise ParseError("Input exceeds max_input_bytes")
         with local_path.open("rb") as source:
-            raw = source.read(opts.max_input_bytes + 1)
+            raw = source.read(size + 1)
+        if len(raw) != size:
+            raise ParseError("Source changed during extraction; output rejected")
         suffix = local_path.suffix.lower()
     if len(raw) > opts.max_input_bytes:
         raise ParseError("Input exceeds max_input_bytes")
@@ -1273,6 +1278,7 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
             report["limitations"].append("OCR applies only to PDF/images; HTML linked images are not fetched")
     elif suffix == ".pdf":
         pdfplumber = _dependency("pdfplumber", "tables")
+        keep_chars = not isinstance(path, DocumentBytes) or path.keep_pdf_characters
         try:
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
                 numbers = selected_pages(opts.pages, len(pdf.pages), opts.max_pages)
@@ -1284,14 +1290,17 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
                     report["pages"].append(page_report)
                     page = None
                     try:
-                        page = pdf.pages[number - 1]
+                        page = _TablePage(pdf.pages[number - 1])
                         text = page.extract_text() or ""
                         page_report["size_pdf_points"] = [page.width, page.height]
                         page_report["rotation"] = page.rotation
-                        page_report["native"] = {"engine": "pdfplumber", "text": text,
-                                                  "characters": page.chars,
-                                                  "coordinates": "pdf_points_top_left",
-                                                  "text_reconstruction": "extractor reading order; original characters retained"}
+                        native = {"engine": "pdfplumber", "text": text}
+                        if keep_chars:
+                            native["characters"] = page.chars
+                        native["coordinates"] = "pdf_points_top_left"
+                        native["text_reconstruction"] = ("extractor reading order; original characters retained"
+                                                         if keep_chars else "extractor reading order; character metadata omitted")
+                        page_report["native"] = native
                         settings = {"vertical_strategy": opts.table_strategy,
                                     "horizontal_strategy": opts.table_strategy}
                         text_strategy = opts.table_strategy == "text"
@@ -1329,6 +1338,7 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
                         report["errors"].append({"page": number, "errors": page_report["errors"]})
                     if page is not None:
                         page.close()
+                        del page
         except ParseError:
             raise
         except Exception as exc:
@@ -1360,12 +1370,9 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
     if sum(len(table["cells"]) for table in report["tables"]) > opts.max_cells:
         raise ParseError("Document total cell count exceeds max_cells")
     if local_path is not None:
-        if local_path.stat().st_size != len(raw):
-            raise ParseError("Source changed during extraction; output rejected")
         with local_path.open("rb") as source:
-            current_bytes = source.read(opts.max_input_bytes + 1)
-        if hashlib.sha256(current_bytes).hexdigest() != source_hash:
-            raise ParseError("Source changed during extraction; output rejected")
+            if source.read(len(raw) + 1) != raw:
+                raise ParseError("Source changed during extraction; output rejected")
     _continuations(report["tables"])
     for table in report["tables"]:
         table["source_sha256"] = source_hash
