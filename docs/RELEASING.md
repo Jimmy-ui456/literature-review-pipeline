@@ -15,9 +15,13 @@
 
 ```powershell
 python -m pip install -e ".[parsing,test,release,citations]"
-python -m unittest discover -s tests -v
+python scripts/run_local_tests.py
 python scripts/build_release.py --out-dir dist/local-release
 ```
+
+严格本地测试要求论文第 3 页的表格回归和真实 Tesseract OCR 两项均通过。将本地已有的原版 PDF 放到 `tmp/test-fixtures/document-table-regression.pdf`，或通过 `--pdf` / `LITSEARCH_DPANTHENOL_PDF` 指定文件。样本出处为 Zheng 等发表于 *Metabolic Engineering* 的论文。[DOI 10.1016/j.ymben.2025.07.013](https://doi.org/10.1016/j.ymben.2025.07.013)
+
+脚本先从 `PATH` 查找 Tesseract，再检查 Windows 的标准安装目录。自定义安装可用 `--tesseract-dir` 指定可执行文件所在目录。运行测试前会检查 PDF、Python 解析依赖和 Tesseract 英文语言数据，路径配置只对测试进程生效。仍可用 `python -m unittest discover -s tests -v` 运行允许跳过可选集成测试的常规套件。
 
 Windows 与 POSIX 使用相同的 Python 命令。`--out-dir` 的相对路径以本仓库为基准；只允许新的 `dist/` 子目录，拒绝已存在的目标、符号链接和 Windows junction/reparse 路径，不删除或覆盖历史产物。省略该参数时使用带 UTC 时间的目录名。
 
