@@ -6,6 +6,11 @@ import json
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Iterable
+
+
+def europepmc_query(terms: Iterable[str]) -> str:
+    return "(" + " OR ".join(f'TITLE_ABS:"{term}"' for term in dict.fromkeys(terms)) + ")"
 
 
 @dataclass(frozen=True)
@@ -30,21 +35,29 @@ class Topic:
     def query(self, source: str) -> str:
         # Retrieve broadly; title/abstract screening comes later. Do not AND hosts:
         # doing so silently loses papers whose organism is only in the full text.
-        terms = tuple(dict.fromkeys((*self.products, *self.pathway_terms)))
+        terms = (*self.products, *self.pathway_terms)
         if source == "pubmed":
-            return "(" + " OR ".join(f'"{term}"[Title/Abstract]' for term in terms) + ")"
+            return "(" + " OR ".join(f'"{term}"[Title/Abstract]' for term in dict.fromkeys(terms)) + ")"
         if source == "europepmc":
-            return "(" + " OR ".join(f'TITLE_ABS:"{term}"' for term in terms) + ")"
+            return europepmc_query(terms)
         return " OR ".join(f'"{term}"' for term in self.products)
 
 
-def load_topic(path_or_name: str = "pantothenate") -> Topic:
+def _topic_path(path_or_name: str, invalid_name: str) -> Path:
     path = Path(path_or_name)
     if not path.is_file():
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", path_or_name):
-            raise ValueError("课题配置文件不存在")
+            raise ValueError(invalid_name)
         path = Path(__file__).with_name("profiles") / f"{path_or_name}.json"
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return path
+
+
+def load_topic(path_or_name: str = "pantothenate") -> Topic:
+    path = _topic_path(path_or_name, "课题配置文件不存在")
+    return _parse_topic(json.loads(path.read_text(encoding="utf-8-sig")))
+
+
+def _parse_topic(data: dict) -> Topic:
     allowed = set(Topic.__dataclass_fields__)
     if not isinstance(data, dict) or set(data) != allowed:
         raise ValueError(f"课题配置必须且只能包含：{', '.join(sorted(allowed))}")

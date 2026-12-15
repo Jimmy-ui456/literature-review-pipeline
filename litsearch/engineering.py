@@ -319,7 +319,7 @@ def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int =
                 data = client.get_json(url)
                 page += 1
                 raw_path = out / f"raw_{facet['id']}_{page:03}.json"
-                _atomic_write_text(raw_path, json.dumps(data, ensure_ascii=False, indent=2))
+                _atomic_write_text(raw_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
                 _atomic_write_text(out / f"provenance_{facet['id']}_{page:03}.json", json.dumps({
                     "url": url, "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
                     "raw_file": raw_path.name, "sha256": digest(raw_path)}, ensure_ascii=False, indent=2))
@@ -366,7 +366,8 @@ def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int =
                         records.append(r)
                 received += len(batch)
                 result.update(received=received, total=total)
-                _atomic_write_text(out / "raw_records.json", json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2))
+                _atomic_write_text(out / "raw_records.json", json.dumps(
+                    [r.to_dict() for r in records], ensure_ascii=False, separators=(",", ":")))
                 if received >= total or len(items) < rows:
                     if received < total:
                         raise ValueError("short Crossref page before total exhausted")

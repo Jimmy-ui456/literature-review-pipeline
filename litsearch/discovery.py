@@ -6,10 +6,11 @@ not all disciplines. API-reported exhaustion never proves exhaustive recall.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -17,7 +18,7 @@ from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from .net import HttpClient
-from .topics import Topic, load_topic
+from .topics import Topic, _parse_topic, _topic_path, europepmc_query
 
 EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 CROSSREF = "https://api.crossref.org/works/"
@@ -25,26 +26,35 @@ MAX_JSON = 4 * 1024 * 1024
 SOURCES = {"MED", "PMC", "AGR", "CBA", "CTX", "ETH", "HIR", "NBK", "PAT", "PPR"}
 
 
-def _json(body: bytes) -> Any:
-    def unique(pairs: list) -> dict:
-        result: dict = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-    if len(body) > MAX_JSON:
-        raise ValueError("JSON input exceeds 4 MiB")
+def _unique_object(pairs: list) -> dict:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def _decode_json(body: bytes) -> Any:
+    """Decode a size-checked API response or local snapshot."""
     try:
-        return json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique,
+        return json.loads(body.decode("utf-8-sig"), object_pairs_hook=_unique_object,
                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("invalid JSON input") from exc
 
 
-def _read_json(path: Path) -> Any:
+def _read_bytes(path: Path, limit: int, *, too_large: str = "JSON input exceeds 4 MiB") -> bytes:
     with path.open("rb") as stream:
-        return _json(stream.read(MAX_JSON + 1))
+        size = os.fstat(stream.fileno()).st_size
+        if size > limit:
+            raise ValueError(too_large)
+        body = stream.read(size + 1)
+        if len(body) != size:
+            raise ValueError("JSON file size changed during read")
+        return body
+
+
+def _read_json(path: Path) -> Any:
+    return _decode_json(_read_bytes(path, MAX_JSON))
 
 
 def _doi(value: Any) -> str:
@@ -103,10 +113,10 @@ def validate_seeds(values: Any) -> list[dict]:
     for value in values:
         if not isinstance(value, dict):
             raise ValueError("each seed must be an object")
-        if set(value) == {"doi"} and _doi(value["doi"]):
-            clean = {"doi": _doi(value["doi"])}
-        elif set(value) == {"source", "id"} and _epmc_id(value["source"], value["id"]):
-            source, identifier = _epmc_id(value["source"], value["id"])  # type: ignore[misc]
+        if set(value) == {"doi"} and (doi := _doi(value["doi"])):
+            clean = {"doi": doi}
+        elif set(value) == {"source", "id"} and (pair := _epmc_id(value["source"], value["id"])):
+            source, identifier = pair
             clean = {"source": source, "id": identifier}
         else:
             raise ValueError("seed needs a valid DOI or Europe PMC source/id")
@@ -147,7 +157,7 @@ class Budgets:
             raise ValueError("depth budget must be 0..5")
 
 
-def _engineering_topic(protocol: dict) -> Topic:
+def _engineering_terms(protocol: dict) -> list[str]:
     expected = {"schema_version", "domain", "id", "name", "facets", "official_queries", "boundaries"}
     if (set(protocol) != expected or type(protocol.get("schema_version")) is not int
             or protocol["schema_version"] != 1 or protocol.get("domain") != "engineering"):
@@ -181,35 +191,25 @@ def _engineering_topic(protocol: dict) -> Topic:
         if not isinstance(item, dict) or set(item) != {"kind", "domain", "query"} or any(
                 not isinstance(value, str) or not value.strip() or len(value) > 1000 for value in item.values()):
             raise ValueError("invalid official query metadata")
-    return Topic(protocol["id"], protocol["name"], protocol["boundaries"], tuple(dict.fromkeys(terms)), (),
-                 ("semiconductor",), tuple(ids), ())
+    return list(dict.fromkeys(terms))
 
 
 def load_discovery_topic(name: str) -> Topic | dict:
-    path = Path(name)
-    if not path.is_file():
-        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
-            raise ValueError("invalid topic name")
-        path = Path(__file__).with_name("profiles") / f"{name}.json"
-    data = _read_json(path)
+    data = _read_json(_topic_path(name, "invalid topic name"))
     if isinstance(data, dict) and data.get("domain") == "engineering":
-        _engineering_topic(data)
+        _engineering_terms(data)
         return data
-    return load_topic(name)
+    return _parse_topic(data)
 
 
 def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budgets: Budgets,
                *, sources: list[str] | None = None) -> dict:
     if isinstance(topic, dict):
-        adapted = _engineering_topic(topic)
-        plan = build_plan(adapted, aliases, seeds, budgets, sources=sources)
-        plan["topic"] = topic
-        plan["topic_fingerprint"] = hashlib.sha256(json.dumps(topic, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        if "crossref" in plan["sources"]:
-            plan["crossref_queries"] = list(dict.fromkeys(
-                plan["crossref_queries"] + [facet["query"] for facet in topic["facets"]]))
-        plan["limits"].append("Official engineering document queries remain a separate workflow; not executed by this tool")
-        return plan
+        base = _engineering_terms(topic)
+        data = topic
+    else:
+        base = [*topic.products, *topic.pathway_terms]
+        data = json.loads(json.dumps(topic.to_dict()))
     budgets.validate()
     aliases = validate_aliases(aliases)
     seeds = validate_seeds(seeds)
@@ -218,11 +218,10 @@ def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budge
             or any(source not in {"europepmc", "crossref"} for source in sources)):
         raise ValueError("sources must contain europepmc and/or crossref")
     sources = list(dict.fromkeys(sources))
-    terms = validate_aliases(list(topic.products) + list(topic.pathway_terms) + aliases)
-    baseline = topic.query("europepmc")
-    broad = "(" + " OR ".join(f'TITLE_ABS:"{term}"' for term in terms) + ")"
-    queries = list(dict.fromkeys([baseline, broad])) if "europepmc" in sources else []
-    return {"schema_version": 1, "topic": json.loads(json.dumps(topic.to_dict())), "topic_fingerprint": topic.fingerprint,
+    terms = validate_aliases(base + aliases)
+    queries = list(dict.fromkeys(map(europepmc_query, (base, terms)))) if "europepmc" in sources else []
+    fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    plan = {"schema_version": 1, "topic": data, "topic_fingerprint": fingerprint,
             "aliases": aliases, "queries": queries, "sources": sources,
             "crossref_queries": terms if "crossref" in sources else [],
             "seeds": seeds, "budgets": asdict(budgets),
@@ -233,25 +232,21 @@ def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budge
                        "No exhaustive recall claim",
                        "Crossref supplies deposited backward references; no forward citation endpoint",
                        "Citation-only metadata without a stable identifier remains unresolved"]}
+    if isinstance(topic, dict):
+        if "crossref" in sources:
+            plan["crossref_queries"] = list(dict.fromkeys(terms + [facet["query"] for facet in topic["facets"]]))
+        plan["limits"].append("Official engineering document queries remain a separate workflow; not executed by this tool")
+    return plan
 
 
 class BudgetStop(Exception):
     pass
 
 
-def validate_plan(plan: Any) -> dict:
-    if not isinstance(plan, dict) or not isinstance(plan.get("topic"), dict):
-        raise ValueError("invalid plan")
-    data = plan["topic"]
+def _plan_topic(data: dict) -> Topic | dict:
     if data.get("domain") == "engineering":
-        _engineering_topic(data)
-        rebuilt = build_plan(data, plan.get("aliases"), plan.get("seeds"), Budgets(**plan["budgets"]),
-                             sources=plan.get("sources"))
-        if plan != rebuilt:
-            raise ValueError("engineering protocol fingerprint or queries were modified")
-        return plan
-    if (set(data) != set(Topic.__dataclass_fields__) or type(data.get("schema_version")) is not int
-            or data.get("schema_version") != 1 or type(plan.get("schema_version")) is not int):
+        return data  # build_plan validates the engineering protocol
+    if set(data) != set(Topic.__dataclass_fields__) or data.get("schema_version") != 1:
         raise ValueError("invalid topic schema")
     for field in ("id", "name", "question"):
         if not isinstance(data[field], str) or not data[field].strip() or len(data[field]) > 10000:
@@ -263,9 +258,23 @@ def validate_plan(plan: Any) -> dict:
         clean[field] = tuple(validate_aliases(data[field]))
         if field in {"products", "hosts", "interventions"} and not clean[field]:
             raise ValueError("missing topic terms")
+    return Topic(**clean)
+
+
+def _check_plan_shape(plan: Any) -> None:
+    if not isinstance(plan, dict) or not isinstance(plan.get("topic"), dict):
+        raise ValueError("invalid plan")
     if not isinstance(plan.get("budgets"), dict) or set(plan["budgets"]) != set(Budgets.__dataclass_fields__):
         raise ValueError("invalid plan budgets")
-    rebuilt = build_plan(Topic(**clean), plan.get("aliases"), plan.get("seeds"), Budgets(**plan["budgets"]),
+    # Dict equality alone treats True, 1 and 1.0 as interchangeable.
+    numbers = (plan.get("schema_version"), plan["topic"].get("schema_version"), *plan["budgets"].values())
+    if any(type(value) is not int for value in numbers):
+        raise ValueError("plan versions and budgets must be integers")
+
+
+def validate_plan(plan: Any) -> dict:
+    _check_plan_shape(plan)
+    rebuilt = build_plan(_plan_topic(plan["topic"]), plan.get("aliases"), plan.get("seeds"), Budgets(**plan["budgets"]),
                          sources=plan.get("sources"))
     if plan != rebuilt:
         raise ValueError("plan fingerprint, queries, or protocol fields were modified")
@@ -286,12 +295,12 @@ class Discovery:
                  replay_dir: Path | None = None) -> None:
         self.plan, self.out_dir, self.client = validate_plan(plan), out_dir, client
         self.budgets = Budgets(**plan["budgets"])
-        self.budgets.validate()
         self.requests: list[dict] = []
         self.coverage: list[dict] = []
         self.errors: list[dict] = []
         self.truncations: list[dict] = []
         self.candidates: list[dict] = []
+        self._by_identifier: dict[str, dict] = {}
         self.unresolved: list[dict] = []
         self.edges: list[dict] = []
         self.identity_redirects: dict[str, str] = {}
@@ -306,6 +315,7 @@ class Discovery:
             if replay_dir.is_symlink():
                 raise ValueError("replay directory cannot be a symlink")
             old_plan = _read_json(replay_dir / "plan.json")
+            _check_plan_shape(old_plan)
             if old_plan != plan:
                 raise ValueError("replay requires exactly the original plan and budgets")
             index = _read_json(replay_dir / "responses.json")
@@ -323,9 +333,8 @@ class Discovery:
                 path = replay_dir / filename
                 if path.is_symlink():
                     raise ValueError("replay snapshot cannot be a symlink")
-                with path.open("rb") as stream:
-                    body = stream.read(MAX_JSON + 1)
-                if len(body) > MAX_JSON or hashlib.sha256(body).hexdigest() != row.get("sha256"):
+                body = _read_bytes(path, MAX_JSON)
+                if hashlib.sha256(body).hexdigest() != row.get("sha256"):
                     raise ValueError("replay snapshot digest/size mismatch")
                 if row["url"] in self.replay:
                     raise ValueError("duplicate replay URL")
@@ -424,10 +433,14 @@ class Discovery:
             with (self.out_dir / name).open("xb") as stream:
                 stream.write(body)
             entry.update(status="received", file=name, sha256=hashlib.sha256(body).hexdigest(), bytes=len(body))
-            value = _json(body)
+            value = _decode_json(body)
             if not isinstance(value, dict) or value.get("error"):
                 raise ValueError("API response is not a success object")
             return value, number
+        except KeyboardInterrupt:
+            if entry["status"] != "received":
+                entry["status"] = "interrupted"
+            raise
         except Exception as exc:
             # No exception text: third-party errors can include tokens or private URLs.
             self.errors.append({"request_id": number, "route": route, "error_type": type(exc).__name__,
@@ -492,38 +505,49 @@ class Discovery:
         if not ids:
             self.unresolved.append(observation)
             return None, False
-        matches = [row for row in self.candidates if set(row["identifiers"]) & set(ids)]
-        fresh = not matches
-        if fresh:
-            candidate = {"candidate_id": ids[0], "identifiers": [], "observations": [],
-                         "status": "unreviewed", "approval": None}
+        owners = {self._by_identifier[key]["candidate_id"] for key in ids if key in self._by_identifier}
+        if not owners:
+            candidate = {"candidate_id": ids[0], "identifiers": ids.copy(), "observations": [observation],
+                         "status": "unreviewed", "approval": None, "conflicts": {}}
             self.candidates.append(candidate)
+            for key in ids:
+                self._by_identifier[key] = candidate
+            return candidate["candidate_id"], True
+        if len(owners) == 1:
+            candidate = self._by_identifier[next(iter(owners))]
         else:
-            candidate = matches[0]
-            for duplicate in matches[1:]:
+            # Only a bridge between existing identities needs the original encounter order.
+            candidate, *duplicates = (c for c in self.candidates if c["candidate_id"] in owners)
+            for duplicate in duplicates:
                 self.identity_redirects[duplicate["candidate_id"]] = candidate["candidate_id"]
-                candidate["identifiers"].extend(x for x in duplicate["identifiers"] if x not in candidate["identifiers"])
+                for key in duplicate["identifiers"]:
+                    self._by_identifier[key] = candidate
+                # Indexed candidates cannot share an identifier before this merge.
+                candidate["identifiers"] = candidate["identifiers"] + duplicate["identifiers"]
                 candidate["observations"].extend(duplicate["observations"])
-                for edge in self.edges:
-                    for field in ("from", "to"):
-                        if edge[field] == duplicate["candidate_id"]:
-                            edge[field] = candidate["candidate_id"]
                 self.candidates.remove(duplicate)
-        candidate["identifiers"].extend(x for x in ids if x not in candidate["identifiers"])
+        for key in ids:
+            if key not in self._by_identifier:
+                candidate["identifiers"].append(key)
+                self._by_identifier[key] = candidate
         candidate["observations"].append(observation)
-        # Nothing chooses a 'winning' title/year/DOI. Disagreement remains inspectable.
-        candidate["conflicts"] = {}
-        for field in ("title", "pubYear", "year", "doi", "DOI", "source", "id"):
-            vals = []
-            for obs in candidate["observations"]:
-                value = obs["payload"].get(field)
-                if value is not None and value not in vals:
-                    vals.append(value)
-            if len(vals) > 1 and not (
-                field == "title" and _title_representation_variants(candidate["observations"])
-            ):
-                candidate["conflicts"][field] = vals
-        return candidate["candidate_id"], fresh
+        return candidate["candidate_id"], False
+
+    def _finalize_candidates(self) -> None:
+        # Conflicts describe the final groups, not intermediate identities.
+        self._by_identifier.clear()
+        for candidate in self.candidates:
+            observations = candidate["observations"]
+            if len(observations) == 1:
+                continue
+            for field in ("title", "pubYear", "year", "doi", "DOI", "source", "id"):
+                vals = []
+                for obs in observations:
+                    value = obs["payload"].get(field)
+                    if value is not None and value not in vals:
+                        vals.append(value)
+                if len(vals) > 1 and not (field == "title" and _title_representation_variants(observations)):
+                    candidate["conflicts"][field] = vals
 
     def _pages(self, kind: str, route: dict, *, query: str | None = None,
                epmc: tuple[str, str] | None = None, one_page: bool = False):
@@ -1200,6 +1224,7 @@ class Discovery:
                         detail["reason"] = coverage["reason"]
                     else:
                         detail.pop("reason", None)
+        self._finalize_candidates()
         # Bridge observations can unify two stable IDs while their work is queued.
         # Resolve every graph/provenance parent only after all unions have settled.
         for edge in self.edges:
@@ -1228,9 +1253,10 @@ class Discovery:
                 "identity_redirects": self.identity_redirects}
 
 
-def _write_json(path: Path, value: Any) -> None:
+def _write_json(path: Path, value: Any, *, compact: bool = False) -> None:
     with path.open("x", encoding="utf-8", newline="\n") as stream:
-        json.dump(value, stream, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+        layout = {"separators": (",", ":")} if compact else {"indent": 2}
+        json.dump(value, stream, ensure_ascii=False, sort_keys=True, allow_nan=False, **layout)
         stream.write("\n")
 
 
@@ -1248,14 +1274,17 @@ def execute(plan: dict, out_dir: Path, *, online: bool = False, client: Any | No
     runner = Discovery(plan, out_dir, client=client if online else None, replay_dir=replay_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     _write_json(out_dir / "plan.json", plan)
-    if not online and replay_dir is None:
-        report = {"schema_version": 2, "status": "offline_plan", "topic_fingerprint": plan["topic_fingerprint"],
-                  "network_requests": 0, "candidate_status": "unreviewed", "approval": None,
-                  "exhaustive_recall": False}
-    else:
-        report = runner.run()
-    _write_json(out_dir / "discovery.json", report)
-    _write_json(out_dir / "responses.json", runner.requests)
+    try:
+        if not online and replay_dir is None:
+            report = {"schema_version": 2, "status": "offline_plan", "topic_fingerprint": plan["topic_fingerprint"],
+                      "network_requests": 0, "candidate_status": "unreviewed", "approval": None,
+                      "exhaustive_recall": False}
+        else:
+            report = runner.run()
+    finally:
+        # A cancelled retrieval can still replay completed responses without publishing a final report.
+        _write_json(out_dir / "responses.json", runner.requests)
+    _write_json(out_dir / "discovery.json", report, compact=True)
     return report
 
 
@@ -1280,18 +1309,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.replay:
-            plan = _read_json(args.replay / "plan.json")
-            validate_plan(plan)
             # Replay uses the saved protocol exactly, not silently changed defaults.
+            plan = _read_json(args.replay / "plan.json")
         else:
             aliases = validate_aliases(_read_json(args.aliases_json)) if args.aliases_json else []
-            seeds = validate_seeds(_read_json(args.seeds_json)) if args.seeds_json else []
+            seeds = _read_json(args.seeds_json) if args.seeds_json else []
             plan = build_plan(load_discovery_topic(args.topic), aliases + args.alias, seeds,
                              Budgets(args.max_requests, args.max_pages, args.max_records, args.max_depth, args.page_size),
                              sources=args.source)
         client = HttpClient(email=args.email, retries=0) if args.online else None
         report = execute(plan, args.out_dir, online=args.online, client=client, replay_dir=args.replay)
-        print(json.dumps({"status": report["status"], "candidate_status": "unreviewed"}))
+        summary = {key: report[key] for key in ("status", "candidate_status")}
+        if "counts" in report:
+            routes = report["coverage"]
+            summary.update(mode="replay" if args.replay else "online", counts=report["counts"],
+                           coverage=Counter(row["status"] for row in routes),
+                           reasons=sorted({row["reason"] for row in routes if row.get("reason")}),
+                           errors=len(report["errors"]))
+        print(json.dumps(summary))
         return 2 if report["status"] == "partial" else 0
     except (ValueError, OSError, KeyError, TypeError):
         print("discovery failed: invalid input, replay, or output directory; existing files were not overwritten", file=sys.stderr)

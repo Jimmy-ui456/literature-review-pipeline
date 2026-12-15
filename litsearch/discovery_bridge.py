@@ -17,21 +17,13 @@ import sys
 import tempfile
 
 from .core import norm_title, title_key
-from .discovery import _doi, _epmc_id, _is_doi_seed_observation, _title_representation_variants
+from .discovery import (_decode_json, _doi, _epmc_id, _is_doi_seed_observation,
+                        _read_bytes, _title_representation_variants)
 from .models import Record
 from .verification import epmc_record
 
 MAX_INPUT_BYTES = 30 * 1024 * 1024
 MAX_OBSERVATIONS = 20_000
-
-
-def _unique(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON key: " + key)
-        result[key] = value
-    return result
 
 
 def _text(item: dict, key: str, default: str = "") -> str:
@@ -161,16 +153,8 @@ def _equivalent_doi_conflict_fields(observations, candidate_links, identifiers, 
 def convert_discovery(path: Path) -> tuple[list[dict], dict]:
     if not path.is_file():
         raise ValueError("Discovery input must be a local JSON file")
-    with path.open("rb") as stream:
-        raw = stream.read(MAX_INPUT_BYTES + 1)
-    if len(raw) > MAX_INPUT_BYTES:
-        raise ValueError("Discovery input exceeds 30 MiB")
-    def nonfinite(value):
-        raise ValueError("Non-finite JSON number: " + value)
-    try:
-        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique, parse_constant=nonfinite)
-    except (UnicodeError, RecursionError) as exc:
-        raise ValueError("Invalid bounded JSON input") from exc
+    raw = _read_bytes(path, MAX_INPUT_BYTES, too_large="Discovery input exceeds 30 MiB")
+    data = _decode_json(raw)
     _bounded_shape(data)
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != 2):
@@ -299,7 +283,7 @@ def bridge(path: Path, out_dir: Path) -> dict:
         raise ValueError("Choose a new, nonredirected output directory")
     records, provenance = convert_discovery(path)
     payloads = {"records.json": records, "provenance.json": provenance}
-    encoded = {name: (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    encoded = {name: (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
                for name, value in payloads.items()}
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix=".discovery-bridge-", dir=out_dir.parent))

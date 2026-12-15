@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from litsearch.discovery import Budgets, build_plan, execute, main, validate_aliases, validate_plan, validate_seeds
@@ -68,6 +69,46 @@ class DiscoveryTests(unittest.TestCase):
         result = execute(plan or self.plan(), out, online=True, client=fake)
         return result, fake, out
 
+    def test_bounded_json_checks_open_file_length_and_limit(self):
+        from litsearch import discovery
+        path = self.root / "test.json"
+        path.write_bytes(b"{}")
+        with patch.object(discovery, "MAX_JSON", 2):
+            self.assertEqual(discovery._read_json(path), {})
+            path.write_bytes(b"{} ")
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                discovery._read_json(path)
+        with patch("litsearch.discovery.os.fstat") as stat:
+            for size in (2, 4):
+                stat.return_value.st_size = size
+                with self.assertRaisesRegex(ValueError, "size changed"):
+                    discovery._read_json(path)
+
+    def test_discovery_uses_the_checked_topic_snapshot(self):
+        from litsearch import discovery
+        expected = load_topic()
+        checked = json.loads(json.dumps(expected.to_dict()))
+        with patch.object(discovery, "_read_json", return_value=checked) as read:
+            self.assertEqual(discovery.load_discovery_topic("other"), expected)
+        read.assert_called_once()
+
+    def test_cancellation_keeps_replayable_pages_without_final_report(self):
+        def handler(url):
+            if len(client.urls) > 1:
+                raise KeyboardInterrupt
+            return page(rows=[article("1"), article("2")], count=3)
+
+        client = FakeClient(handler)
+        plan, out = self.plan(), self.root / "cancelled"
+        with self.assertRaises(KeyboardInterrupt):
+            execute(plan, out, online=True, client=client)
+        self.assertFalse((out / "discovery.json").exists())
+        log = json.loads((out / "responses.json").read_bytes())
+        self.assertEqual([row["status"] for row in log], ["received", "interrupted"])
+        report = execute(plan, self.root / "offline", replay_dir=out)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["counts"]["candidates"], 2)
+
     def test_default_plan_is_offline_and_preserves_protocol(self):
         fake = FakeClient(lambda _: self.fail("offline contacted network"))
         plan = self.plan(aliases=["synthetic additional alias"])
@@ -126,6 +167,13 @@ class DiscoveryTests(unittest.TestCase):
         replay = execute(plan, self.root / "replay", replay_dir=out, client=fake)
         self.assertEqual(report, replay)
         self.assertFalse(fake.urls)
+        with patch("builtins.print") as output:
+            main(["--replay", str(out), "--out-dir", str(self.root / "cli-replay")])
+        summary = json.loads(output.call_args.args[0])
+        self.assertEqual(summary["mode"], "replay")
+        self.assertEqual(summary["counts"], report["counts"])
+        self.assertEqual(sum(summary["coverage"].values()), len(report["coverage"]))
+        self.assertEqual(summary["errors"], len(report["errors"]))
 
     def test_plan_tampering_is_rejected(self):
         plan = self.plan()
@@ -135,6 +183,19 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             execute(plan, self.root / "bad")
         self.assertFalse((self.root / "bad").exists())
+
+    def test_equal_numeric_values_do_not_hide_plan_type_changes(self):
+        from litsearch.discovery import load_discovery_topic
+        plan = build_plan(load_discovery_topic("wet_etch"), [], [], Budgets())
+        for version in (True, 1.0):
+            with self.assertRaises(ValueError):
+                validate_plan(dict(plan, schema_version=version))
+        saved = copy.deepcopy(plan)
+        saved["budgets"]["depth"] = 1.0
+        (self.root / "plan.json").write_text(json.dumps(saved), encoding="utf-8")
+        (self.root / "responses.json").write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "integers"):
+            execute(plan, self.root / "out", replay_dir=self.root)
 
     def test_schema_zero_and_malformed_are_distinct(self):
         for bad in [{}, {"hitCount": False, "resultList": {"result": []}},
@@ -242,6 +303,19 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn(("epmc:MED:5", "epmc:MED:1"), edges)
         self.assertIn(("epmc:MED:2", "epmc:MED:1"), edges)
         self.assertEqual(sum("/MED/1/references?" in url and "page=1" in url for url in fake.urls), 1)
+
+    def test_late_bridge_keeps_first_identity_and_new_aliases_resolve_to_it(self):
+        plan = self.plan(aliases=["new alias"])
+        batches = iter([[article("1"), article("2", doi="10.1234/b")],
+                        [article("2", doi="10.1234/a"), article("1", doi="10.1234/b")],
+                        [article("3", doi="10.1234/a")]])
+        result, _, _ = self.run_discovery(lambda url: page(rows=next(batches)), plan)
+        self.assertFalse(result["errors"])
+        self.assertEqual(len(result["candidates"]), 1)
+        only = result["candidates"][0]
+        self.assertEqual(only["candidate_id"], "epmc:MED:1")
+        self.assertEqual(len(only["observations"]), 5)
+        self.assertEqual(only["conflicts"]["doi"], ["10.1234/b", "10.1234/a"])
 
     def test_identity_dedup_preserves_conflicting_metadata_and_routes(self):
         calls = []
