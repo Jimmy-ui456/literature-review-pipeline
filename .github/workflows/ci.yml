@@ -31,5 +31,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr
-      - name: Validate installed wheel outside checkout
+      - name: Validate installed wheel and require real OCR
+        if: runner.os == 'Linux'
+        run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo --require-ocr
+      - name: Validate installed wheel
+        if: runner.os != 'Linux'
         run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo

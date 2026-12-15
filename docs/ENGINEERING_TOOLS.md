@@ -18,6 +18,8 @@ python -m pip install ".[parsing,test]"
 
 HTML 表格使用标准库，无额外解析依赖。PDF 表格使用 pdfplumber；扫描 PDF 渲染使用 pypdfium2；图片使用 Pillow。OCR 还需要单独安装 Tesseract 可执行程序及所需语言包：Ubuntu 可安装 tesseract-ocr；其他平台按 Tesseract 官方安装说明配置。Python 安装包不会偷偷安装原生引擎。若程序不在 PATH，使用 --tesseract 指定自己的可执行程序。中文需安装 chi_sim 语言数据，再指定 --language eng+chi_sim。
 
+Linux CI 在隔离安装包测试时强制执行真实 Tesseract 合成图片测试，缺少引擎、缺少依赖或测试被跳过均视为失败。真实论文第 3 页的可选本地回归通过环境变量 `LITSEARCH_DPANTHENOL_PDF` 指定已持有的 PDF，不随发行包提供。合成 OCR 验证文字及数字识别，实际扫描表仍需核对单元格、数字和单位。
+
 安装后有三个命令：literature-service-probe、literature-discover、literature-parse；对应的 python -m 调用在下面给出。所有输出应使用新的独立目录。
 
 ## 3：真实服务验证工具

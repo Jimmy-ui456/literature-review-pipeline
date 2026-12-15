@@ -25,6 +25,8 @@ def main() -> int:
     parser.add_argument("--fixture-source", type=Path, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--demo-out", type=Path, required=True)
+    parser.add_argument("--require-ocr", action="store_true",
+                        help="Require the real Tesseract integration test to execute without skips")
     args = parser.parse_args()
 
     source_root = args.source_root.resolve()
@@ -65,6 +67,18 @@ def main() -> int:
         run([sys.executable, "-c", "import lxml.etree"], cwd=fixture, env=env)
 
         run([sys.executable, "-X", "utf8", "-m", "unittest", "discover", "-s", "tests", "-q"], cwd=fixture, env=env)
+        if args.require_ocr:
+            run([
+                sys.executable, "-X", "utf8", "-c",
+                "import sys, unittest; "
+                "suite = unittest.defaultTestLoader.loadTestsFromName("
+                "'tests.test_document_parse.SyntheticPDFTests.test_real_tesseract_on_synthetic_image'); "
+                "result = unittest.TextTestRunner(verbosity=2).run(suite); "
+                "print('Required real OCR test failed or was skipped', file=sys.stderr) "
+                "if result.skipped or result.testsRun != 1 or not result.wasSuccessful() else None; "
+                "sys.exit(0 if result.wasSuccessful() and result.testsRun == 1 and not result.skipped else 1)",
+            ], cwd=fixture, env=env)
+            print("Real Tesseract integration test executed and passed")
         demo_out = args.demo_out.resolve()
         demo_out.parent.mkdir(parents=True, exist_ok=True)
         run(
