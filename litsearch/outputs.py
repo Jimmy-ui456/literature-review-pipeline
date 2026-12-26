@@ -11,8 +11,9 @@ import uuid
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import fields
+from itertools import groupby
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Iterator, TextIO
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, TextIO
 
 from .core import subsection_summary_cn
 from .jsonio import MAX_INPUT_JSON_BYTES, loads, read_bounded
@@ -87,26 +88,93 @@ def _row_batches(rows: Iterable[dict]) -> Iterator[list[dict]]:
         yield batch
 
 
+@contextmanager
+def _array_writer(handle: TextIO, *, newline: bool = False) -> Iterator[Callable[[str], None]]:
+    """Each array owns its separators, even when two files share a block."""
+    handle.write("[")
+    started = False
+
+    def append(block: str) -> None:
+        nonlocal started
+        handle.write(",\n" if started else "\n")
+        handle.write(block)
+        started = True
+
+    yield append
+    handle.write("\n]" if started else "]")
+    if newline:
+        handle.write("\n")
+
+
+def _append_rows(rows: Iterable[dict], *writers: Callable[[str], None]) -> None:
+    for batch in _row_batches(rows):
+        # Omit only the outer "[\n" and "\n]".
+        block = json.dumps(batch, ensure_ascii=False, indent=2, allow_nan=False)[2:-2]
+        for append in writers:
+            append(block)
+        del block
+
+
 def _write_json_array(path: Path, rows: Iterable[dict], *, newline: bool = False) -> None:
-    """Keep original whitespace and atomic replacement without one giant JSON string."""
-    with _atomic_text_writer(path) as handle:
-        handle.write("[")
-        started = False
-        for batch in _row_batches(rows):
-            handle.write(",\n" if started else "\n")
-            block = json.dumps(batch, ensure_ascii=False, indent=2, allow_nan=False)
-            handle.write(block[2:-2])  # Omit only the outer "[\n" and "\n]".
-            started = True
-        handle.write("\n]" if started else "]")
-        if newline:
-            handle.write("\n")
+    with _atomic_text_writer(path) as handle, _array_writer(handle, newline=newline) as append:
+        _append_rows(rows, append)
+
+
+def _record_rows(records: Iterable[Record]) -> Iterator[dict]:
+    for record in records:
+        yield {name: getattr(record, name) for name in _RECORD_FIELDS}
 
 
 def write_records_json(path: Path, records: list[Record]) -> None:
     """Stream bounded blocks in the original pretty-printed JSON format."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = ({name: getattr(record, name) for name in _RECORD_FIELDS} for record in records)
-    _write_json_array(path, rows, newline=True)
+    _write_json_array(path, _record_rows(records), newline=True)
+
+
+def _ordered_subset(kept: list[Record], screened: list[Record]) -> bool:
+    """Use one advancing iterator so repeated objects must match distinct positions."""
+    source = iter(screened)
+    for target in kept:
+        if not any(row is target for row in source):
+            return False
+    return True
+
+
+@contextmanager
+def _record_outputs(out: Path, kept: list[Record], screened: list[Record] | None) -> Iterator[None]:
+    """Publish candidates before their reports, and the full screen only after the reports."""
+    candidates = out / "literature_records.json"
+    full = out / "all_screened_records.json"
+    # Abstract recovery can append a record out of order. Never match by value or DOI.
+    if screened is None or not kept or not _ordered_subset(kept, screened):
+        write_records_json(candidates, kept)
+        yield
+        if screened is not None:
+            write_records_json(full, screened)
+        return
+
+    remaining = iter(kept)
+    target: Record | None = next(remaining)
+
+    def selected(record: Record) -> bool:
+        nonlocal target
+        if record is not target:
+            return False
+        target = next(remaining, None)
+        return True
+
+    with _atomic_text_writer(full) as screen_file:
+        with (_atomic_text_writer(candidates) as kept_file,
+              _array_writer(screen_file, newline=True) as append_all,
+              _array_writer(kept_file, newline=True) as append_kept):
+            for included, group in groupby(screened, selected):
+                if included:
+                    _append_rows(_record_rows(group), append_all, append_kept)
+                else:
+                    _append_rows(_record_rows(group), append_all)
+        # Defer replacement, but release the handle before the spreadsheet is built.
+        screen_file.close()
+        yield
 
 
 def checked_screen_rows(folder: Path, manifest: dict, *, retained: bool = False) -> list[dict]:
@@ -429,7 +497,19 @@ def write_outputs(
 ) -> list[AuditEvent]:
     out_dir.mkdir(parents=True, exist_ok=True)
     output_events = list(events or [])
-    write_records_json(out_dir / "literature_records.json", records)
+    with _record_outputs(out_dir, records, all_screened_records):
+        _write_candidate_reports(records, out_dir, keyword_only, output_events)
+    if all_screened_records is not None:
+        write_screening_log(all_screened_records, records, out_dir)
+    if manifest is not None:
+        write_run_audit(out_dir, output_events, manifest)
+    else:
+        _write_events(out_dir / "events.jsonl", output_events)
+    return output_events
+
+
+def _write_candidate_reports(records: list[Record], out_dir: Path, keyword_only: bool,
+                             output_events: list[AuditEvent]) -> None:
     fieldnames = KEYWORD_TABLE_HEADERS if keyword_only else TABLE_HEADERS
     _write_csv(out_dir / "literature_candidates.csv", _table_rows(records, fieldnames), fieldnames)
     coverage_rows = (
@@ -462,11 +542,3 @@ def write_outputs(
             )
         )
     _atomic_write_text(out_dir / "results_digest.md", _digest(records))
-    if all_screened_records is not None:
-        write_records_json(out_dir / "all_screened_records.json", all_screened_records)
-        write_screening_log(all_screened_records, records, out_dir)
-    if manifest is not None:
-        write_run_audit(out_dir, output_events, manifest)
-    else:
-        _write_events(out_dir / "events.jsonl", output_events)
-    return output_events
