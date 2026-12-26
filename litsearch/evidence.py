@@ -327,11 +327,30 @@ def _write_review_templates(out_dir: Path, records: list[Record], topic: Topic) 
 
 def read_review_file(path: Path) -> tuple[object, int]:
     raw = read_bounded(path, _REVIEW_FILE_BYTES, "人工审阅文件超过10MB")
-    return loads(raw), len(raw)
+    return loads(raw, diagnostic_keys=_REVIEW_DIAGNOSTIC_KEYS), len(raw)
 
 
 def load_review_payload(path: Path) -> object:
     return read_review_file(path)[0]
+
+
+class ReviewDecisionError(ValueError):
+    """Position in the input decisions, independent of the screened record order."""
+
+    def __init__(self, number: int, reason: str, claim: int | None = None, *, hint: str | None = None):
+        super().__init__(reason)
+        self.number = number
+        self.claim = claim
+        self.hint = hint
+
+    def __reduce__(self):
+        # ValueError.args keeps the original message expected by API clients.
+        return type(self), (self.number, str(self), self.claim), self.__dict__
+
+    def in_file(self, part: int, number: int | None = None) -> ValueError:
+        position = self.number if number is None else number
+        claim = "" if self.claim is None else f"第 {self.claim} 条结论，"
+        return ValueError(f"第 {part} 份审阅文件，第 {position} 条决定，{claim}{self.hint or self}")
 
 
 def review_decision_items(payload: object, topic: Topic) -> list[dict]:
@@ -340,11 +359,11 @@ def review_decision_items(payload: object, topic: Topic) -> list[dict]:
             or payload.get("topic_hash") != topic.fingerprint or not isinstance(payload.get("decisions"), list)):
         raise ValueError("人工审阅文件版本/课题哈希不匹配，不能跨课题沿用纳入决定")
     decisions = payload["decisions"]
-    for decision in decisions:
+    for number, decision in enumerate(decisions, 1):
         if not isinstance(decision, dict):
-            raise ValueError("人工审阅 decisions 必须为对象数组")
+            raise ReviewDecisionError(number, "人工审阅 decisions 必须为对象数组")
         if decision.get("decision") not in ("pending", "include", "exclude"):
-            raise ValueError("decision 只能是 pending/include/exclude")
+            raise ReviewDecisionError(number, "decision 只能是 pending/include/exclude")
     return decisions
 
 
@@ -373,23 +392,23 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
     reports = []
     # A malformed later decision must not leave earlier rows approved in memory.
     changes: list[tuple[Record, str, str]] = []
-    for decision in review_decision_items(payload, topic):
+    for number, decision in enumerate(review_decision_items(payload, topic), 1):
         identity = (decision.get("record_key", ""), decision.get("record_hash", ""))
         if any(not isinstance(x, str) for x in identity) or identity not in by_id:
-            raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
+            raise ReviewDecisionError(number, "人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
         label = decision.get("decision")
         candidates = by_id[identity]
         if len(candidates) != 1:
             continue
         if identity in seen:
-            raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
+            raise ReviewDecisionError(number, "人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
         seen.add(identity)
         if label == "pending":
             continue
         rec = candidates[0]
         for field in ("reviewer", "reason"):
             if not isinstance(decision.get(field), str) or not decision[field].strip():
-                raise ValueError(f"人工决定缺少 {field}")
+                raise ReviewDecisionError(number, f"人工决定缺少 {field}")
         notes = f"{decision['reviewer']}: {decision['reason']}"
         if label == "exclude":
             changes.append((rec, "excluded_by_reviewer", notes))
@@ -399,7 +418,7 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
             continue
         role = decision.get("role")
         if role not in ("primary", "background", "method"):
-            raise ValueError("role 必须为 primary/background/method")
+            raise ReviewDecisionError(number, "role 必须为 primary/background/method")
         if (rec.relevance_status in ("excluded_document", "document_type_check")
                 or (role == "primary" and rec.relevance_status == "background_review")):
             changes.append((rec, "blocked_document_type", notes))
@@ -422,9 +441,9 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
             changes.append((rec, "blocked_evidence", notes))
             continue
         checked_claims = []
-        for claim in claims:
+        for index, claim in enumerate(claims, 1):
             if not isinstance(claim, dict) or not isinstance(claim.get("text"), str) or not claim["text"].strip():
-                raise ValueError("每项 claim 必须有人工填写的 text")
+                raise ReviewDecisionError(number, "每项 claim 必须有人工填写的 text", index)
             ids = claim.get("evidence_ids")
             if (not isinstance(ids, list) or not ids
                     or any(not isinstance(i, str) or i in duplicate_ids or i not in cards
@@ -434,27 +453,35 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
                 changes.append((rec, "blocked_evidence", notes))
                 break
             if claim.get("kind") not in ("qualitative", "quantitative"):
-                raise ValueError("claim.kind 必须为 qualitative/quantitative")
+                raise ReviewDecisionError(number, "claim.kind 必须为 qualitative/quantitative", index)
             quantity_signal = classify_quantity_signal(claim["text"])
             if quantity_signal is QuantitySignal.NEEDS_REVIEW:
-                raise ValueError("疑似数量表达需核对后才能批准")
+                raise ReviewDecisionError(number, "疑似数量表达需核对后才能批准", index)
             if claim["kind"] == "qualitative" and (quantity_signal is QuantitySignal.QUANTITATIVE
                                                   or readings(claim["text"])):
-                raise ValueError("含定量信号的结论必须标为quantitative并填写完整context")
+                raise ReviewDecisionError(number, "含定量信号的结论必须标为quantitative并填写完整context", index)
             if claim["kind"] == "qualitative" and "attribution" in claim:
-                raise ValueError("仅定量结论可指定数值归属片段")
+                raise ReviewDecisionError(number, "仅定量结论可指定数值归属片段", index)
             if "attribution" in claim and not isinstance(claim["attribution"], dict):
-                raise ValueError("attribution 必须是包含证据编号、对象和原文片段的对象")
+                raise ReviewDecisionError(number, "attribution 必须是包含证据编号、对象和原文片段的对象", index)
             if claim["kind"] == "quantitative":
                 context = claim.get("context")
-                if not isinstance(context, dict) or any(
-                        not isinstance(context.get(k), str) or not context[k].strip() for k in _REVIEW_CONTEXT_FIELDS):
+                fields = context if isinstance(context, dict) else {}
+                missing = [k for k in _REVIEW_CONTEXT_FIELDS
+                           if not isinstance(fields.get(k), str) or not fields[k].strip()]
+                if missing:
                     if isinstance(topic, KeywordTopic):
-                        raise ValueError("定量结论须填写全部 context 字段。未报告写 not_reported，"
-                                         "不适用写 not_applicable。字段为 " + ", ".join(_REVIEW_CONTEXT_FIELDS))
-                    raise ValueError("定量 claim 必须填写产物、宿主、菌株、改造、对照、培养、培养基、指标、数值、单位、时间、规模和局限；缺失写 not_reported")
+                        reason = ("定量结论须填写全部 context 字段。未报告写 not_reported，"
+                                  "不适用写 not_applicable。字段为 " + ", ".join(_REVIEW_CONTEXT_FIELDS))
+                        hint = "未报告写 not_reported，不适用写 not_applicable。"
+                    else:
+                        reason = ("定量 claim 必须填写产物、宿主、菌株、改造、对照、培养、培养基、指标、数值、"
+                                  "单位、时间、规模和局限；缺失写 not_reported")
+                        hint = "缺失写 not_reported。"
+                    raise ReviewDecisionError(number, reason, index, hint=(
+                        "定量结论须填写全部 context 字段。" + hint + "请补齐非空文本字段 " + ", ".join(missing)))
                 if context["metric"] not in {"titer", "yield", "productivity", "conversion", "other"}:
-                    raise ValueError("metric 必须区分 titer/yield/productivity/conversion/other")
+                    raise ReviewDecisionError(number, "metric 必须区分 titer/yield/productivity/conversion/other", index)
             # Generated results can never be supplied by a decision file.
             checked = {k: v for k, v in claim.items() if k not in {"claim_id", "quantity_check", "evidence"}}
             checked.update(claim_id=claim_id(identity[1], claim), evidence=[cards[i] for i in ids])
@@ -466,8 +493,7 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
             # Re-read only current, eligible cards. Keep the original review
             # atomic: an unresolved claim withholds the entire reference.
             check_record_quantities(checked_claims)
-            if len({c["claim_id"] for c in checked_claims}) != len(checked_claims):
-                raise ValueError("同一篇内重复提交了相同的结论和证据")
+            _check_distinct_claims(checked_claims, number)
             blocked = any(c.get("quantity_check", {}).get("issues") for c in checked_claims)
             status = "blocked_quantity" if blocked else "approved"
             changes.append((rec, status, notes))
@@ -486,10 +512,24 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
     return deepcopy(approved)
 
 
+def _check_distinct_claims(claims: list[dict], number: int) -> None:
+    submitted = set()
+    for index, claim in enumerate(claims, 1):
+        if claim["claim_id"] in submitted:
+            raise ReviewDecisionError(number, "同一篇内重复提交了相同的结论和证据", index)
+        submitted.add(claim["claim_id"])
+
+
 _REVIEW_CONTEXT_FIELDS = (
     "product", "host", "strain", "intervention", "comparator", "cultivation",
     "medium", "metric", "value", "unit", "time", "scale", "limitations",
 )
+# Review events may quote schema names, never arbitrary user-entered keys.
+_REVIEW_DIAGNOSTIC_KEYS = frozenset({
+    "schema_version", "topic_hash", "decisions", "record_key", "record_hash", "reference_sha256",
+    "decision", "role", "reviewer", "reason", "review_warning", "claims", "text", "kind", "evidence_ids",
+    "context", "attribution", "evidence_id", *_REVIEW_CONTEXT_FIELDS,
+})
 _REVIEW_CLAIM_CSV_FIELDS = [
     "record_key", "title", "doi", "claim_index", "claim_id", "kind", "text", "role",
     *_REVIEW_CONTEXT_FIELDS, "context_json", "evidence_ids_json", "source_kinds_json", "evidence_json",

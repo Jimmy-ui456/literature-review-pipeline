@@ -20,7 +20,8 @@ from .core import (
     merge_records, passes_final_scope, record_fingerprint,
 )
 from .evidence import (
-    apply_review_decisions, build_evidence_cards, read_review_file, review_decision_items, write_review_bundle,
+    ReviewDecisionError, apply_review_decisions, build_evidence_cards, read_review_file,
+    review_decision_items, write_review_bundle,
 )
 from .jsonio import MAX_INPUT_JSON_BYTES, loads
 from .models import SOURCE_QUARANTINE, AuditEvent, Record
@@ -154,30 +155,50 @@ def _load_reviews(paths: list[str], topic: Topic) -> tuple[dict, dict]:
         return {"decisions": len(payload["decisions"]),
                 "canonical_json_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
 
-    combined = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": []}
+    decisions = []
     prior: set[tuple[str, str]] = set()
     parts = []
     total = 0
-    for path in paths:
-        payload, size = read_review_file(Path(path))
-        total += size
-        if total > MAX_INPUT_JSON_BYTES:
-            raise ValueError("人工审阅分卷合计超过 200 MiB")
-        rows = review_decision_items(payload, topic)
+    for part, path in enumerate(paths, 1):
+        try:
+            payload, size = read_review_file(Path(path))
+            total += size
+            if total > MAX_INPUT_JSON_BYTES:
+                raise ValueError("人工审阅分卷合计超过 200 MiB")
+            rows = review_decision_items(payload, topic)
+        except ReviewDecisionError as exc:
+            raise exc.in_file(part) from exc
+        except ValueError as exc:
+            raise ValueError(f"第 {part} 份审阅文件，{exc}") from exc
         if len(paths) == 1:
             return payload, audit(payload)
         current = set()
-        for row in rows:
+        for number, row in enumerate(rows, 1):
             key, fingerprint = row.get("record_key"), row.get("record_hash")
             if not isinstance(key, str) or not isinstance(fingerprint, str):
-                raise ValueError("人工审阅分卷缺少记录标识")
+                raise ValueError(f"第 {part} 份审阅文件，第 {number} 条决定，人工审阅分卷缺少记录标识")
             if (key, fingerprint) in prior:
-                raise ValueError("人工审阅分卷中有重复记录，请为每个记录只保留一个决定")
+                raise ValueError(f"第 {part} 份审阅文件，第 {number} 条决定，人工审阅分卷中有重复记录，请为每个记录只保留一个决定")
             current.add((key, fingerprint))
         prior.update(current)
         parts.append(audit(payload))
-        combined["decisions"].extend(rows)
+        decisions.extend(rows)
+    combined = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": decisions}
     return combined, {**audit(combined), "parts": parts}
+
+
+def _apply_reviews(records: list[Record], topic: Topic, payload: dict, audit: dict, checks: list[dict]) -> list[dict]:
+    try:
+        return apply_review_decisions(records, topic, payload=payload, checks=checks)
+    except ReviewDecisionError as exc:
+        # The manifest already counts each file, including empty ones. Resolve
+        # the local position only on error, without changing the audited inputs.
+        number = exc.number
+        for part, info in enumerate(audit.get("parts", (audit,)), 1):
+            if number <= info["decisions"]:
+                raise exc.in_file(part, number) from exc
+            number -= info["decisions"]
+        raise
 
 
 def _load_records(path: Path, *, manifest: dict[str, Any] | None = None,
@@ -668,8 +689,8 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         # Use all screened rows so human reviewers can rescue relevant rule false-negatives.
         # Rescued rows still need identity and evidence verification on a subsequent run.
         checks: list[dict] = []
-        approved = (apply_review_decisions(merged, topic, payload=review, checks=checks) if args.review_decisions
-                    else apply_review_decisions(merged, topic, None))
+        approved = (_apply_reviews(merged, topic, review, manifest["review_input"], checks)
+                    if args.review_decisions else apply_review_decisions(merged, topic, None))
         for rec in merged:
             extract_evidence(rec, topic)
         manifest["review_templates"] = write_review_bundle(out_dir, merged, topic, approved, checks=checks)
