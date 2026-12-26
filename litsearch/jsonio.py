@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 MAX_INPUT_JSON_BYTES = 200 * 1024 * 1024
+_MAX_DEPTH = 128
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def read_bounded(path: Path, limit: int, too_large: str, *,
@@ -43,32 +45,47 @@ def _finite(token: str) -> float:
     return number
 
 
+def _check_surrogates(value: str) -> None:
+    # Do not allocate a second, encoded copy of a large string.
+    if _SURROGATE.search(value):
+        raise ValueError("invalid JSON input")
+
+
 def _validate_tree(value: Any, check_text: bool, depth: int = 0) -> None:
     """Limit nesting and reject strings that cannot be serialized to UTF-8."""
-    if isinstance(value, dict):
+    if type(value) is dict:
         if check_text:
             for key in value:
-                key.encode("utf-8")
+                if not key.isascii():
+                    _check_surrogates(key)
         children = value.values()
-    elif isinstance(value, list):
+    elif type(value) is list:
         children = value
     else:
-        if check_text and isinstance(value, str):
-            value.encode("utf-8")
+        if check_text and type(value) is str and not value.isascii():
+            _check_surrogates(value)
         return
-    if depth >= 128:
-        raise ValueError("JSON nesting exceeds 128 levels")
+    if depth >= _MAX_DEPTH:
+        raise ValueError(f"JSON nesting exceeds {_MAX_DEPTH} levels")
     for child in children:
-        if check_text or isinstance(child, (list, dict)):
-            _validate_tree(child, check_text, depth + 1)
+        # The decoder and _unique_object produce only built-in types.
+        kind = type(child)
+        if kind is list or kind is dict:
+            # Even an empty container counts at the nesting boundary.
+            if child or depth + 1 == _MAX_DEPTH:
+                _validate_tree(child, check_text, depth + 1)
+        elif check_text and kind is str and not child.isascii():
+            _check_surrogates(child)
 
 
 def loads(source: bytes | str) -> Any:
     try:
         text = source.decode("utf-8-sig") if isinstance(source, bytes) else source
         value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_finite, parse_float=_finite)
-        check_text = bool(re.search(r"\\u[dD][89a-fA-F]", text))
-        if check_text or text.count("{") + text.count("[") > 128:
+        # UTF-8 decoding excludes literal surrogates, direct str input does not.
+        check_text = ((isinstance(source, str) and not text.isascii())
+                      or bool(re.search(r"\\u[dD][89a-fA-F]", text)))
+        if check_text or text.count("{") + text.count("[") > _MAX_DEPTH:
             _validate_tree(value, check_text)
         return value
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
