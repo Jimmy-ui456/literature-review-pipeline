@@ -16,6 +16,8 @@ python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-
 
 正文方括号内的 DOI 按字段原值核对，行文句号请放在括号外。文末 DOI 若带句点和不带句点各自对应一篇已知文献，会提示 `ambiguous_reference`，请查原文核实标识符。
 
+一条书目同时给出 DOI 和 PMID 时，两者都应指向同一篇论文。遇到 `PMID: 12345678X` 等不完整标识会提示 `invalid_pmid`，请核实后重跑。普通链接查询参数或锚点里的编号不作为书目标识。
+
 普通链接如 `[1](https://example.org)` 不能充当编号引文。Markdown 的围栏代码块及其中的参考文献示例不参与计数或匹配。`excluded_markdown_lines` 记录略过的行数，围栏未闭合时需检查文稿。
 
 该检查只覆盖正文可读文字及所支持的标记。未识别到引用、定量信号或已审原句的文字计入 `unassessed`。作者年份引文、脚注、文本框、图像、公式、复杂 Markdown 和跨句论证需另查。检查不会联网刷新出版状态、修改稿件或批准科学结论。

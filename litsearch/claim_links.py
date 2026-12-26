@@ -9,8 +9,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
-from .citation_numbers import BRACKETS, DOI_RE, bibliography_dois, bracket_matches, rendered_numbers
+from .citation_numbers import BRACKETS, DOI_RE, URL_RE, bibliography_dois, bracket_matches, rendered_numbers
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
@@ -18,7 +19,9 @@ from .outputs import _write_csv
 from .quantities import QuantitySignal, classify_quantity_signal, readings
 from .synthesis_sources import Catalog, load_catalog
 
-_PMID = re.compile(r"(?i)(?<![A-Za-z])PMID\s*[:：]?\s*([1-9][0-9]{0,9})(?!\d)")
+_PMID_LABEL = r"(?<![A-Za-z0-9_])(?ai:PMID)"
+_PMID = re.compile(_PMID_LABEL + r"(?:\s*[:：])?\s*([1-9][0-9]{0,9})(?=$|[\s;；，。！？)\]）】]|[.,](?!\d))")
+_BIB_TOKEN = re.compile(rf"{URL_RE.pattern}|{DOI_RE.pattern}|(?P<pmid>{_PMID_LABEL})(?=\s*[:：\d])")
 _BOUNDARY = re.compile(r"[。！？]|[.!?](?=\s|\[|$)")
 _SPACE = re.compile(r"\s*")
 _TERMINAL = re.compile(r"[。.]$")
@@ -29,6 +32,7 @@ _HINTS = {
     "invalid_citation_group": "编号组合无效，未采用部分编号",
     "undefined_citation": "参考文献表中缺少此编号",
     "identifier_missing": "请补充可核对的 DOI 或 PMID",
+    "invalid_pmid": "文末 PMID 不完整或含有其他字符，请核实整条书目",
     "ambiguous_reference": "同一编号存在多个来源或同一来源重复编号",
     "unapproved_source": "所引来源未在当前已审核材料中找到",
     "source_mismatch": "已审原句与本句引用的文献不对应",
@@ -83,14 +87,34 @@ def _sentences(paragraph: str):
         yield text
 
 
-def _identifiers(entry: str, known_dois: set[str]) -> set[str]:
-    result = {"pmid:" + match[1] for match in _PMID.finditer(entry)}
-    for raw in DOI_RE.findall(entry):
+class _Reference(NamedTuple):
+    identifiers: set[str]
+    invalid_pmid: bool
+
+
+def _identifiers(entry: str, known_dois: set[str]) -> _Reference:
+    result = set()
+    invalid = False
+    for token in _BIB_TOKEN.finditer(entry):
+        if token.lastgroup == "pmid":
+            if match := _PMID.match(entry, token.start()):
+                result.add("pmid:" + match[1])
+            else:
+                invalid = True
+            continue
+        raw = token[0]
+        # A publisher may put the DOI in the path. Query parameters and
+        # fragments can contain unrelated identifiers, including other URLs.
+        if URL_RE.match(raw) and not DOI_RE.fullmatch(raw):
+            match = DOI_RE.search(raw.partition("#")[0].partition("?")[0])
+            if not match:
+                continue
+            raw = match[0]
         result.update("doi:" + doi for doi in bibliography_dois(raw, known_dois) if doi)
-    return result
+    return _Reference(result, invalid)
 
 
-def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[str]) -> tuple:
+def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[str]) -> tuple:
     """Remove only recognizable markers. Never borrow a citation from another sentence."""
     cited, markers, issues = [], [], []
     end = 0
@@ -110,12 +134,14 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
             for n in numbers:
                 if n not in references:
                     issues.append("undefined_citation")
+                elif references[n].invalid_pmid:
+                    issues.append("invalid_pmid")
                 elif n in duplicate:
                     issues.append("ambiguous_reference")
-                elif not references[n]:
+                elif not references[n].identifiers:
                     issues.append("identifier_missing")
                 else:
-                    cited.append(references[n])
+                    cited.append(references[n].identifiers)
         else:
             parts = [s.strip() for s in re.split("[;；]", display[1:-1])]
             keys = [norm_doi(s) or ("pmid:" + m[1] if (m := _PMID.fullmatch(s)) else "") for s in parts]
@@ -266,8 +292,8 @@ def audit(document: Path, catalog: Catalog) -> dict:
     index = _Index(catalog)
     known_dois = {k[4:] for k in index.by_source if k.startswith("doi:")}
     references = {n: _identifiers(entry, known_dois) for n, entry in refs.items()}
-    uses = Counter(k for keys in references.values() for k in keys)
-    duplicate = {n for n, ids in references.items() if any(uses[k] > 1 for k in ids)}
+    uses = Counter(k for ref in references.values() for k in ref.identifiers)
+    duplicate = {n for n, ref in references.items() if any(uses[k] > 1 for k in ref.identifiers)}
     duplicate.update(e.partition(":")[2] for e in errors if e.startswith("duplicate_reference_number:"))
     rows, unassessed = [], 0
     for p, paragraph in enumerate(body, 1):
