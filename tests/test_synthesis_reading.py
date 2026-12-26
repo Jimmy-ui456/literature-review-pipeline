@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from litsearch.core import keyword_hits
 from litsearch.synthesis_plan import assign, find_leads, normalize_outline
 from litsearch.synthesis_sources import Catalog, Lead, load_catalog
 from tests.synthesis_fixture import fixture, outline, read
@@ -58,6 +59,29 @@ class ReadingTests(unittest.TestCase):
         self.assertFalse(points[0].next_steps)
         points[1].gaps.clear()
         self.assertEqual(find_leads(points, Catalog(leads=[item])), [])
+
+    def test_equal_text_reuses_only_term_hits_inside_one_outline(self):
+        source = [
+            pointer(2, "verify"), pointer(2, "review_pdf", run=2, doi="10.1234/required"),
+            pointer(3, "excluded"), pointer(4, "verify"), pointer(5, "verify", title="Machine", abstract="learning"),
+            pointer(6, "verify", abstract="Validation"),
+        ]
+        source[3].caution = "另一批次有更新通知"
+        with patch("litsearch.synthesis_plan.keyword_hits", wraps=keyword_hits) as match:
+            points, rows = self.rows(*source)
+            self.assertEqual(match.call_count, 3)
+            self.assertEqual([sum(item.next_steps.values()) for item in points], [5, 5])
+            self.assertEqual([(r["来源组"], r["总表序号"]) for r in rows],
+                             [(1, 4), (2, 2), (1, 2), (1, 6), (1, 3)])
+            self.assertEqual(rows[0]["复核分组"], "先核对风险")
+            self.assertIn("更新通知", rows[0]["按问题核对"])
+            self.assertEqual([r["指定 DOI 的问题"] for r in rows], ["", "results", "", "", ""])
+            self.assertEqual(rows[3]["命中词"], "machine learning、validation")
+            for spec in self.spec["points"]:
+                spec.update(terms=["validation"])
+            _, revised = self.rows(*source)
+            self.assertEqual(match.call_count, 6)
+            self.assertEqual([(r["总表序号"], r["命中词"]) for r in revised], [(2, ""), (6, "validation")])
 
     def test_doi_only_match_and_cross_run_hold(self):
         item = pointer(3, "review_pdf", title="Unknown title", doi="10.1234/required")

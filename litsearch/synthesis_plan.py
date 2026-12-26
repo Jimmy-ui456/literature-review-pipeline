@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from .core import keyword_hits, norm_doi
 from .discovery import Budgets, _KEYWORD_SOURCES, build_plan, validate_seeds
@@ -201,9 +202,16 @@ def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
     if not terms and not dois:
         return []
     words = tuple(terms)
+
+    # Identical text can recur in several batches. Cache only literal hits for
+    # this outline, bounded by both text pairs and worst-case hit references.
+    @lru_cache(maxsize=min(512, 65536 // max(1, len(words))))
+    def hits_for(title: str, abstract: str) -> list[str]:
+        return keyword_hits(words, title, abstract)
+
     results = []
     for row in catalog.leads:
-        hits = keyword_hits(words, row.title, row.abstract) if words else []
+        hits = hits_for(row.title, row.abstract) if words else []
         targeted = dois.get(row.doi, set())
         if not (hits or targeted):
             continue
