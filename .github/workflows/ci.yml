@@ -22,8 +22,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install package and build tools
         run: python -m pip install --upgrade pip build "setuptools>=77" "wheel>=0.45,<1"
-      - name: Validate the DSH plugin host and update controls
-        run: node --test tests/test_dsh_plugin.mjs
+      - name: Validate the DSH plugin host, update controls and outline editor
+        run: node --test tests/test_dsh_plugin.mjs tests/test_synthesis_editor.mjs
       - name: Generate and gate release from the source checkout
         run: python scripts/build_release.py --out-dir dist/ci-release
       - name: Install built wheel
