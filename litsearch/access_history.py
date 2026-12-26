@@ -206,7 +206,7 @@ def _alternate_files(paper: Path, data: dict, row: dict, manifest: dict) -> tupl
     return tuple(files)
 
 
-def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Checked:
+def _status(directory: Path, row: dict, choice: Choice, manifest: dict, *, include_text: bool = True) -> Checked:
     """Use only fixed filenames derived from the current screen. Never follow report links."""
     number = choice.number
     failed = Checked(number, "unchecked")
@@ -219,6 +219,8 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
     files = data.get("files")
     if (data.get("doi") != choice.doi or data.get("title") != choice.title or not isinstance(files, dict)
             or choice.pmcid and data.get("pmcid") not in ("", choice.pmcid)
+            or any(data.get(key) and (data[key] != row.get(key) or current and data[key] != current)
+                   for key, current in (("pmid", choice.pmid), ("pmcid", choice.pmcid)))
             or row.get("status") != data.get("status") or list(files) != row.get("files")
             or row.get("reason") != data.get("reason", "")):
         return failed
@@ -237,7 +239,7 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
                     state = "attention"
                 confirmed = ["article.xml"]
                 text = files.get("reading.txt")
-                if isinstance(text, dict):
+                if include_text and isinstance(text, dict):
                     try:
                         if _complete(paper / "reading.txt", text, data.get("text_sha256")):
                             confirmed.append("reading.txt")
@@ -308,15 +310,14 @@ def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
     return tuple(checked.values())
 
 
-def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = History()) -> History:
-    """Exclude exact matches for suggestions only. Never import another run's numbers or outcomes."""
+def matching_items(choices: dict[str, Choice], folder: Path, *, pdf_only: bool = False) -> dict[str, Checked]:
+    """Check originals for selected DOIs in another run. Returned numbers belong to that list only."""
     from .access_batch import MAX_SELECTED
 
     directory = Path(folder).absolute()
-    choices = {c.doi: c for c in catalog.choices}
     seen = set()
     numbers = set()
-    matches = set()
+    matches = {}
     try:
         if (directory.drive.startswith("\\\\") or any(_redirected(p) for p in (*reversed(directory.parents), directory))
                 or not directory.is_dir()):
@@ -336,22 +337,36 @@ def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = Histo
             numbers.add(number)
             seen.add(doi)
             choice = choices.get(doi)
-            if (not choice or not manifest["with_pdf"] or row.get("status") != _MATCH
-                    or choice.number in previous.other_pdf or choice.number in previous.alerts
-                    or (row.get("title"), row.get("year")) != (choice.title, choice.year)
+            if not choice:
+                continue
+            if pdf_only and (not manifest["with_pdf"] or row.get("status") != _MATCH
+                             or not isinstance(row.get("files"), list) or "article.pdf" not in row["files"]):
+                continue
+            if (choice.doi != doi or (row.get("title"), row.get("year")) != (choice.title, choice.year)
                     or any(old and new and old != new for old, new in
                            ((row.get("pmid"), choice.pmid), (row.get("pmcid"), choice.pmcid)))):
+                matches[doi] = Checked(number, "unchecked")
+                continue
+            if row.get("status") == "not_started":
+                matches[doi] = Checked(number, "pending")
                 continue
             # Only the original number may name a file. Never trust a path in a report.
             try:
-                item = _status(directory, row, replace(choice, number=number), manifest)
+                matches[doi] = _status(directory, row, replace(choice, number=number), manifest, include_text=False)
             except (OSError, ValueError, TypeError, KeyError, RecursionError):
-                continue
-            if item.state == "pdf":
-                matches.add(choice.number)
+                matches[doi] = Checked(number, "unchecked")
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise ValueError("无法核对跨批阅读清单，请选择含 summary.json 的原阅读目录。") from exc
-    return replace(previous, other_pdf=previous.other_pdf | frozenset(matches))
+    return matches
+
+
+def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = History()) -> History:
+    """Exclude exact matches for suggestions only. Never import another run's numbers or outcomes."""
+    choices = {c.doi: c for c in catalog.choices
+               if c.number not in previous.other_pdf and c.number not in previous.alerts}
+    found = matching_items(choices, folder, pdf_only=True)
+    matches = frozenset(choices[doi].number for doi, item in found.items() if item.state == "pdf")
+    return replace(previous, other_pdf=previous.other_pdf | matches)
 
 
 def inspect(catalog: Catalog, folder: Path, previous: History = History()) -> History:

@@ -310,6 +310,71 @@ class HistoryTests(ReadingLists):
         (past / "paper-0002/article.pdf").write_bytes(b"%PDF-edited!")
         self.assertFalse(access_history.skip_existing_pdfs(catalog, past).skip)
 
+    def test_match_a_required_subset_without_rechecking_derivatives_or_other_papers(self):
+        choice = next(c for c in self.catalog.choices if c.number == 2)
+        required = {choice.doi: replace(choice, number=901)}
+        checked = []
+        original = access_history._complete
+
+        def observe(path, entry, expected):
+            checked.append(path.name)
+            return original(path, entry, expected)
+
+        with patch.object(access_history, "_complete", side_effect=observe):
+            result = access_history.matching_items(required, self.directory)
+        self.assertEqual(list(result), [choice.doi])
+        self.assertEqual(checked, ["article.xml"])
+        self.assertEqual(result[choice.doi].number, 2)
+        self.assertEqual(result[choice.doi].files, ("article.xml",))
+        self.assertEqual(result[choice.doi].state, "missing")
+        # The reading shelf still validates and supplies its text download.
+        self.assertIn("reading.txt", access_history.checked_items(self.catalog, self.directory)[0].files)
+        self.assertEqual(self.index.read_bytes(), self.original)
+
+    def test_cross_batch_skip_checks_the_original_files_only(self):
+        past = self._pdf_variant("past", {"status": "matched_pending_review"}, raw=b"%PDF-checked")
+        with patch.object(access_history, "_complete", wraps=access_history._complete) as check:
+            old = access_history.skip_existing_pdfs(self.catalog, past)
+        self.assertEqual(old.other_pdf, {2})
+        self.assertEqual([call.args[0].name for call in check.call_args_list], ["article.xml", "article.pdf"])
+        body_only = self._pdf_variant("body", {"status": "unavailable", "reason": "timeout"}, reason="timeout")
+        with patch.object(access_history, "_complete", side_effect=AssertionError("no PDF to check")):
+            self.assertFalse(access_history.skip_existing_pdfs(self.catalog, body_only).skip)
+
+    def test_conflicting_receipt_identifier_cannot_supply_a_cross_batch_copy(self):
+        past = self._pdf_variant("past", {"status": "matched_pending_review"}, raw=b"%PDF-checked")
+        receipt = past / "paper-0002" / "access.json"
+        index = past / "summary.json"
+        info = json.loads(receipt.read_bytes())
+        summary = json.loads(index.read_bytes())
+        info["pmid"] = "12345"
+        summary["items"][0]["pmid"] = "54321"
+        receipt.write_text(json.dumps(info), encoding="utf-8")
+        summary["items"][0]["receipt_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        index.write_text(json.dumps(summary), encoding="utf-8")
+        choice = next(c for c in self.catalog.choices if c.number == 2)
+        found = access_history.matching_items({choice.doi: replace(choice, pmid="54321")}, past)
+        self.assertEqual(found[choice.doi], access_history.Checked(2, "unchecked"))
+
+    def test_cross_batch_mismatches_stay_visible_as_unchecked(self):
+        choice = next(c for c in self.catalog.choices if c.number == 2)
+        with patch.object(access_history, "_complete", side_effect=AssertionError("irrelevant file")):
+            for change in (dict(year="1801"), dict(title="New title"), dict(doi="10.5555/unrelated")):
+                found = access_history.matching_items({choice.doi: replace(choice, **change)}, self.directory)
+                self.assertEqual(found[choice.doi], access_history.Checked(2, "unchecked"))
+        (self.paper / "article.xml").write_bytes(b"changed")
+        matches = access_history.matching_items({choice.doi: choice}, self.directory)
+        self.assertEqual(matches[choice.doi].state, "unchecked")
+
+    def test_cross_batch_pause_and_publication_alerts_are_separate_from_files(self):
+        choice = next(c for c in self.catalog.choices if c.number == 3)
+        receipt = self.directory / "paper-0003" / "access.json"
+        for reason, state in (("provider_paused", "interrupted"), ("retracted", "attempted")):
+            self._set_reason(receipt, reason)
+            matched = access_history.matching_items({choice.doi: choice}, self.directory)[choice.doi]
+            self.assertEqual((matched.state, matched.reason, matched.files), (state, reason, ()))
+        self.assertFalse(access_history.skip_existing_pdfs(self.catalog, self.directory).skip)
+
     def test_cross_batch_never_imports_files_into_history_or_follows_links(self):
         past = self._pdf_variant("past", {"status": "matched_pending_review"}, raw=b"%PDF-checked")
         cross = access_history.skip_existing_pdfs(self.catalog, past)
