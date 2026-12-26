@@ -315,6 +315,39 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("预印本", rows[-1]["版本提示"])
         self.assertEqual([r["建议操作"] for r in rows], ["暂停引用"] + ["查阅更新通知"] * 3)
 
+    def test_reference_fields_are_lookup_hints_only_for_their_own_backward_route(self):
+        route = {"provider": "crossref", "kind": "references", "direction": "backward"}
+        article = {"article-title": "=Title", "year": "2021", "journal-title": "Journal"}
+        index = dict(route, provider="europepmc")
+        med = {"source": "MED", "pubYear": 2022, "journalAbbreviation": "J Abbr"}
+        blank = ("", "", "")
+        official = {"title": ["Official"], "issued": {"date-parts": [[2025]]}, "container-title": ["Full"]}
+        cases = [
+            (route, article, ("'=Title", "2021", "Journal"), True),
+            (index, med, ("", "2022", "J Abbr"), True),
+            (dict(route, kind="search"), article, blank, False),
+            (dict(index, direction="forward"), med, blank, False),
+            (index, article, blank, False), (route, med, blank, False),
+            (route, article | {"year": "0000", "article-title": {}}, ("", "", "Journal"), True),
+            (index, dict(med, pubYear=True, journalAbbreviation=[]), blank, False),
+            (route, {"openalex_work": "other", "article-title": "Wrong", "journal-title": "Wrong"}, blank, False),
+            (route, {"article-title": ["Wrong"], "journal-title": {}, "year": "２０２０"}, blank, False),
+            (route, article | official, ("Official", "2025", "Full"), False),
+        ]
+        data = {"candidates": [], "observations": [], "original_unresolved_references": [
+            {"payload": payload, "route": source} for source, payload, *_ in cases]}
+        original = copy.deepcopy(data)
+        with tempfile.TemporaryDirectory() as folder:
+            report = write_import_issues(Path(folder), data)
+            with (Path(folder) / report["file"]).open(encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual(data, original)
+        self.assertEqual(report["by_issue"], {"未能导入": len(cases)})
+        for row, (_, payload, expected, hinted) in zip(rows, cases, strict=True):
+            with self.subTest(payload=payload):
+                self.assertEqual((row["题名"], row["年份"], row["刊名"]), expected)
+                self.assertEqual("引文信息尚未核实" in row["下一步"], hinted)
+
     def test_import_citation_hints_handle_malformed_data_and_escape_spreadsheet_values(self):
         payloads = [
             {"source": "MED", "journalInfo": {"journal": {"title": "=2+3", "issn": "+123"}, "volume": 8},
