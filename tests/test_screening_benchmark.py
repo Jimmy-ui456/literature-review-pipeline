@@ -593,6 +593,52 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         self.assertNotIn("recall", narrow)
         self.assertNotIn("prototype", self.output.read_text())
 
+    def test_known_input_conflict_guidance_is_batch_only_and_preserves_every_hit(self):
+        folder = self.known_run("partial", [])
+        known = self.root / "known.csv"
+        known.write_text("DOI\n10.1234/alpha\n10.1234/absent\n", encoding="utf8")
+        path = folder / "run_manifest.json"
+        report = json.loads(path.read_bytes())
+        report["input"] = {"status": "partial", "counts": {"withheld_conflicting_candidates": 9}}
+        report["import_issues"] = {"file": "import_issues.csv", "rows": 18}
+        report["page_changes"] = {"file": "page_changes.csv", "counts": {"仅第一轮": 3}}
+        path.write_text(json.dumps(report), encoding="utf8")
+        with network_blocked(), redirect_stdout(StringIO()) as messages:
+            self.assertEqual(main(["--run", str(folder), "--known-dois", str(known),
+                                   "--output", str(self.output)]), 0)
+        run, = json.loads(self.output.read_bytes())["runs"]
+        self.assertEqual(run["input_check_files"], ["page_changes.csv", "import_issues.csv"])
+        self.assertEqual(run["not_in_input"], ["10.1234/absent"])
+        self.assertEqual(run["hits"], {"raw": 1, "deduplicated": 1, "retained": 1})
+        self.assertIn("不一定涉及", messages.getvalue())
+        self.assertIn("import_issues.csv", messages.getvalue())
+
+    def test_known_input_hints_reject_untrusted_paths_counts_and_unrelated_cases(self):
+        from litsearch.screening_benchmark import known_coverage
+
+        folder = self.known_run("first", [])
+        known = self.root / "known.csv"
+        path = folder / "run_manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["source_changes"] = {"file": "../private.csv", "counts": {"仅第一轮": 2}}
+        for count, name, doi, expected in [
+            (1, "import_issues.csv", "absent", ["import_issues.csv"]),
+            (1, "import_issues.csv", "alpha", []),
+            (1, "import_issues.csv", "gamma", []),
+            (1, "../private.csv", "absent", []),
+            (True, "import_issues.csv", "absent", []),
+            (0, "import_issues.csv", "absent", []),
+            ("1", "import_issues.csv", "absent", []),
+        ]:
+            with self.subTest(count=count, name=name, doi=doi):
+                manifest["input"] = {"counts": {"withheld_conflicting_candidates": count}}
+                manifest["import_issues"] = {"file": name, "rows": 2}
+                path.write_text(json.dumps(manifest), encoding="utf8")
+                known.write_text("DOI\n10.1234/" + doi + "\n", encoding="utf8")
+                result = known_coverage(known, [folder])
+                self.assertEqual(result["runs"][0].get("input_check_files", []), expected)
+                self.assertNotIn("private.csv", json.dumps(result))
+
     def test_compare_actual_candidate_lists_keeps_old_files_and_marks_topic_change(self):
         first = self.known_run("first", [])
         second = self.known_run("second", ["--keyword", "waveguide"])

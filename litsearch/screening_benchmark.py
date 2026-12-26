@@ -159,6 +159,28 @@ def _version_hint(row: Record | BibliographyRow) -> bool:
                 or title_notice(row.title))
 
 
+def _input_check_files(manifest: dict) -> list[str]:
+    """Suggest existing batch reports only. No per-DOI inference or manifest path access."""
+    source = manifest.get("input")
+    counts = source.get("counts") if isinstance(source, dict) else None
+    held = counts.get("withheld_conflicting_candidates") if isinstance(counts, dict) else None
+    issues = manifest.get("import_issues")
+    if (type(held) is not int or held <= 0 or not isinstance(issues, dict)
+            or issues.get("file") != "import_issues.csv"
+            or type(issues.get("rows")) is not int or issues["rows"] < held):
+        return []
+    files = []
+    for key in ("page_changes", "source_changes"):
+        change = manifest.get(key)
+        if not isinstance(change, dict) or change.get("file") != key + ".csv":
+            continue
+        counts = change.get("counts")
+        lost = counts.get("仅第一轮") if isinstance(counts, dict) else None
+        if type(lost) is int and lost > 0:
+            files.append(key + ".csv")
+    return [*files, "import_issues.csv"]
+
+
 def _doi_trace(folder: Path, known: set[str]) -> dict:
     topic, manifest = _run_info(folder)
     hits = {}
@@ -169,11 +191,13 @@ def _doi_trace(folder: Path, known: set[str]) -> dict:
             doi = norm_doi(row.doi)
             if doi in known:
                 hits[stage].add(doi)
-                if _version_hint(row):
+                if doi not in versions and _version_hint(row):
                     versions.add(doi)
     raw, screened, kept = hits["raw"], hits["deduplicated"], hits["retained"]
     if not kept <= screened <= raw:
         raise ValueError("后续阶段出现了前一阶段没有的已知 DOI，请检查是否混用了不同批次的文件")
+    missing = sorted(known - raw)
+    checks = _input_check_files(manifest) if missing else []
     return {
         **_input_summary(topic, manifest), "topic": topic.name,
         "input_records_sha256": manifest.get("record_files_sha256", {}).get(_STAGES["raw"]),
@@ -181,7 +205,8 @@ def _doi_trace(folder: Path, known: set[str]) -> dict:
         "version_check_dois": sorted(versions),
         "hits": {k: len(v) for k, v in hits.items()},
         "coverage": {k: len(v) / len(known) for k, v in hits.items()},
-        "not_in_input": sorted(known - raw), "not_screened": sorted(raw - screened),
+        "not_in_input": missing, "not_screened": sorted(raw - screened),
+        **({"input_check_files": checks} if checks else {}),
         "not_retained": sorted(screened - kept), "retained": sorted(kept),
     }
 
@@ -522,6 +547,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             for i, run in enumerate(report["runs"], 1):
                 print(f"第 {i} 次运行，输入命中 {run['hits']['raw']}，进入筛选 {run['hits']['deduplicated']}，"
                       f"最终保留 {run['hits']['retained']}。运行状态 {run['status']}。")
+                if run.get("input_check_files"):
+                    from .known_papers import input_check_note
+                    print(input_check_note(run))
             print("仅反映这份清单的覆盖情况，无法据此推算全部相关论文的召回率。")
         elif args.try_keyword:
             counts = report["counts"]

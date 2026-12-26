@@ -94,6 +94,28 @@ class LocalLibraryActions(unittest.TestCase):
                 self.assertNotIn(token, text)
         self.assertTrue(all(p.read_bytes() == content for p, content in before.items()))
 
+    def test_coverage_points_to_existing_issue_tables_only_for_the_affected_run(self):
+        folders = [screen((str(self.ris),), "sensor", self.parent).report.parent for _ in range(2)]
+        known = self.root / "known.csv"
+        known.write_text("DOI\n10.1234/one\n10.1234/not-found\n", encoding="utf8")
+        baseline = coverage(str(known), str(folders[0]), self.parent, second=str(folders[1]))
+        path = folders[0] / "run_manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["input"]["counts"] = {"withheld_conflicting_candidates": 2}
+        manifest["import_issues"] = {"file": "import_issues.csv", "rows": 4}
+        manifest["source_changes"] = {"file": "source_changes.csv", "counts": {"仅第一轮": 1}}
+        path.write_text(json.dumps(manifest), encoding="utf8")
+        result = coverage(str(known), str(folders[0]), self.parent, second=str(folders[1]))
+        html = result.report.read_text(encoding="utf8")
+        self.assertIn("第一次", html)
+        self.assertEqual(html.count("import_issues.csv"), 1)
+        self.assertIn("source_changes.csv", html)
+        self.assertNotIn("page_changes.csv", html)
+        self.assertNotIn(str(folders[0]), html)
+        self.assertEqual(result.attention, baseline.attention)
+        self.assertEqual((baseline.report.parent / "known_coverage.csv").read_bytes(),
+                         (result.report.parent / "known_coverage.csv").read_bytes())
+
     def test_coverage_keeps_version_hints_when_a_manager_loses_them(self):
         source = self.root / "original.nbib"
         source.write_text("PMID- 12345678\nTI  - Optical sensor\nAID - 10.1234/one [doi]\n"
