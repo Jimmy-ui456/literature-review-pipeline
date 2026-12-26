@@ -19,9 +19,10 @@ from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
-from .citation_numbers import NUMERIC_GROUPS, REFERENCE_LABEL, rendered_numbers, trim_doi_punctuation
+from .citation_numbers import (DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE, bibliography_dois,
+                               bracket_matches, rendered_numbers)
 from .claim_checks import ISSUE_TEXT, check_quantities
-from .core import DOI_CONTRIBUTION, doi_url, norm_doi, norm_title, title_key
+from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
 from .models import Record
 from .net import HttpClient, NetworkError
@@ -34,9 +35,6 @@ KINDS = {"research", "review", "facility", "vendor", "institution", "hazard", "b
 LEVELS = {"full_text", "official_document", "abstract", "excerpt", "bibliographic", "unconfirmed"}
 CONTEXT = ("target_material", "protected_material", "composition", "chemistry", "temperature",
            "duration", "geometry", "metric", "value", "unit", "measurement", "uncertainty", "limitations")
-_LINK_BODY = rf"(?:[^\s<>]|{DOI_CONTRIBUTION})+(?=\s|>|$)"
-URL_RE = re.compile(r"(?i:https?://)" + _LINK_BODY)
-DOI_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
 
@@ -220,8 +218,7 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
 
 def _citations(text: str, errors: list[str] | None = None, paragraph: int = 0) -> set[str]:
     ids: set[str] = set()
-    clean = DOI_RE.sub(" ", URL_RE.sub(" ", text))
-    for match in NUMERIC_GROUPS.finditer(clean):
+    for match in bracket_matches(text):
         try:
             ids.update(rendered_numbers(match[0]))
         except ValueError:
@@ -277,14 +274,21 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
     identity_groups: dict[str, list[str]] = {}
+    known_dois = {norm_doi(s["doi"]) for s in sources if s.get("doi")}
     for n, entry in refs.items():
-        dois = {norm_doi(trim_doi_punctuation(x)) for x in DOI_RE.findall(entry)}
+        tokens = [bibliography_dois(x, known_dois) for x in DOI_RE.findall(entry)]
+        ambiguous = any(len(ids) > 1 for ids in tokens)
+        dois = {doi for ids in tokens for doi in ids if doi} if not ambiguous else set()
         urls = {canonical_url(x) for x in URL_RE.findall(entry)}
-        matched = [s for s in sources if (s.get("doi") and norm_doi(s["doi"]) in dois)
-                   or urls.intersection(canonical_url(u) for u in s["urls"])]
+        matched = [] if ambiguous else [
+            s for s in sources if (s.get("doi") and norm_doi(s["doi"]) in dois)
+            or urls.intersection(canonical_url(u) for u in s["urls"])]
         map_ids[n] = {s["id"] for s in matched}
         notes = []
-        if not matched:
+        if ambiguous:
+            notes.append("ambiguous_doi_punctuation")
+            hard.append("reference_" + n + ":ambiguous_doi_punctuation")
+        elif not matched:
             notes.append("catalog_match_missing")
         for s in matched:
             if s.get("journal") and title_key(s["journal"]) not in title_key(entry):

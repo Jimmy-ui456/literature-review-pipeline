@@ -6,6 +6,9 @@ the source. Callers still need a bibliography, DOI map or field metadata.
 from __future__ import annotations
 
 import re
+from collections.abc import Container
+
+from .core import DOI_CONTRIBUTION, norm_doi
 
 _SPACE = r"[^\S\r\n]*"
 _DASH = r"[-–—]"
@@ -14,17 +17,22 @@ _OTHER = rf"{_SEPARATORS}–—\- \t\u00a0\u202f\u3000"
 _BODY = rf"(?=[{_OTHER}]*\d)[\d{_OTHER}]+"
 # Include visibly unfinished groups at the end of a line so the caller can
 # report them instead of silently converting a valid subset of the document.
-_GROUP = rf"(?:\[{_BODY}\]|［{_BODY}］|[\[［]{_BODY}(?=[.。!?！？]?(?:\r?\n|$)))"
+_GROUP = rf"[\[［]{_BODY}(?:[\]］]|(?=[.。!?！？]?(?:\r?\n|$)))"
+_MISMATCHED = re.compile(rf"\[{_BODY}］|［{_BODY}\]")
+_BARE_END = rf"{_SPACE}{_DASH}{_SPACE}\d+[\]］]?(?![\dA-Za-z_%％]|\.\d)"
 # Preserve the whole span, including separators, when replacing a Word
 # citation. Never join runs across a field/paragraph boundary (a newline).
-NUMERIC_GROUPS = re.compile(rf"{_GROUP}(?:{_SPACE}(?:[,，]|{_DASH}){_SPACE}{_GROUP})*")
+NUMERIC_GROUPS = re.compile(rf"{_GROUP}(?:{_SPACE}(?:[,，]|{_DASH}){_SPACE}{_GROUP})*(?:{_BARE_END})?")
 BRACKETS = re.compile(rf"{NUMERIC_GROUPS.pattern}|\[[^\[\]\r\n\x00]+\]")
-_INLINE = re.compile(
-    rf"(?:(?i:https?://)|(?<![a-zA-Z\d])10\.[0-9]{{4,9}}/)[^\s<>\x00]*|(?P<bracket>{BRACKETS.pattern})")
+_LINK_BODY = rf"(?:[^\s<>。！？\x00]|{DOI_CONTRIBUTION})+(?=\s|[>。！？\x00]|$)"
+URL_RE = re.compile(r"(?i:https?://)" + _LINK_BODY)
+DOI_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
+_INLINE = re.compile(rf"{URL_RE.pattern}|{DOI_RE.pattern}|(?P<bracket>{BRACKETS.pattern})")
 _PART = re.compile(rf"\s*(\d{{1,9}})(?:\s*{_DASH}\s*(\d{{1,9}}))?\s*")
 _NEXT = re.compile(rf"(?<=\]){_SPACE}[,，]{_SPACE}(?=\[)")
 _PAIR = re.compile(rf"\[\s*(\d{{1,9}})\s*\]{_SPACE}{_DASH}{_SPACE}\[\s*(\d{{1,9}})\s*\]")
-REFERENCE_LABEL = re.compile(rf"[\[［]{_SPACE}(\d{{1,9}}){_SPACE}[\]］]")
+_LABEL_BODY = rf"{_SPACE}\d{{1,9}}{_SPACE}"
+REFERENCE_LABEL = re.compile(rf"(?:\[(?={_LABEL_BODY}\])|［(?={_LABEL_BODY}］)){_SPACE}(\d{{1,9}}){_SPACE}[\]］]")
 _MAX_SPAN = 500
 _MAX_ITEMS = 4096
 
@@ -48,10 +56,22 @@ def trim_doi_punctuation(value: str) -> str:
     return text
 
 
+def bibliography_dois(token: str, known: Container[str]) -> set[str]:
+    """Resolve prose punctuation only if it does not create two known identities."""
+    prose = norm_doi(trim_doi_punctuation(token))
+    possibilities = {norm_doi(token), prose}
+    if token.endswith((".", "。")):
+        # A real trailing dot may be followed by the bibliography's full stop.
+        possibilities.add(norm_doi(token[:-1]))
+    return {doi for doi in possibilities if doi and doi in known} or {prose}
+
+
 def numeric_refs(text: str) -> list[str]:
     """Parse a single bracket. Reject malformed groups before using any IDs."""
     if not re.fullmatch(_GROUP, text):
         return []
+    if _MISMATCHED.search(text):
+        raise ValueError("Mismatched numeric citation brackets")
     if text[-1] not in "]］":
         raise ValueError("Unclosed numeric citation")
     if sum(text.count(s) for s in _SEPARATORS) >= _MAX_ITEMS:
@@ -76,6 +96,8 @@ def rendered_numbers(text: str) -> list[str]:
     text = text.strip()
     if not NUMERIC_GROUPS.fullmatch(text):
         return []
+    if _MISMATCHED.search(text):
+        raise ValueError("Mismatched numeric citation brackets")
     if text[-1] not in "]］":
         raise ValueError("Unclosed numeric citation")
     text = text.replace("［", "[").replace("］", "]")
