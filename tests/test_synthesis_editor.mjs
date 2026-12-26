@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm'
 const source = readFileSync(new URL('../litsearch/synthesis_editor.py', import.meta.url), 'utf8')
 const script = /_SCRIPT = r"""([\s\S]*?)"""/.exec(source)[1]
 
-function editor(ids, locked = [], choices = [], assigned = []) {
+function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
   const points = ids.map(id => ({
     id, question: '问题 ' + id, section: '验证', role: 'any', min_papers: 1, claims: [], terms: [], dois: [],
   }))
@@ -26,7 +26,7 @@ function editor(ids, locked = [], choices = [], assigned = []) {
     return elements.get(id)
   }
   get('data').textContent = JSON.stringify({
-    outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested: {},
+    outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested,
   })
   const buttons = ids.map(edit => ({ dataset: { edit } }))
   const downloads = []
@@ -149,6 +149,27 @@ function sameTitleChoices(n) {
     doi: '10.1234/example', where: '第 ' + (i + 1) + ' 页', role: 'primary', runs: [1], pdf: i % 2 === 0,
   }))
 }
+
+test('editing search criteria keeps report suggestions distinct from explicit links', async () => {
+  const choices = sameTitleChoices(3)
+  choices[2].text = '原测试集'
+  const e = editor(['q1'], [], choices, [choices[0].id], { q1: [choices[2].id] })
+  e.open('q1')
+  for (const [key, value] of [['terms', 'external evaluation'], ['dois', '10.1234/new']]) {
+    const field = e.get(key)
+    field.tagName = 'TEXTAREA'
+    field.value = value
+    e.get('fields').oninput({ target: field })
+  }
+  e.get('filter').oninput()
+  const rows = e.get('candidates').children
+  assert.equal(rows[1].children[1].textContent, '【原报告建议】原测试集')
+  assert.equal(rows[1].children[0].checked, false)
+  const [point] = await e.download()
+  assert.deepEqual(point.terms, ['external evaluation'])
+  assert.deepEqual(point.dois, ['10.1234/new'])
+  assert.deepEqual(point.claims, [choices[0].id])
+})
 
 test('browse past 60 matching claims without changing links or forgetting the expanded view', async () => {
   const choices = sameTitleChoices(121)

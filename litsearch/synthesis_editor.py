@@ -27,7 +27,7 @@ _FORM = """
 <form id="planner">
 <div class="spread"><h2 id="editor-label">编辑下一版大纲</h2>
 <button type="button" id="close">返回报告</button></div>
-<p class="hint">改动只写入下载的大纲。下载后在文献库助手中重新生成报告。本页可含已审原句，分享前请检查授权。</p>
+<p class="hint">改动只写入下载的大纲。请在文献库助手中重新生成报告，更新建议和缺口。本页可含已审原句，分享前请检查授权。</p>
 <label>综述题目<input id="title" required maxlength="500" aria-describedby="title-impact"></label>
 <div id="title-warning" hidden>
 <p class="wip" id="title-impact" role="status"></p>
@@ -120,7 +120,7 @@ function redrawChoices(){
     const wrap=document.createElement('span'), meta=document.createElement('small');
     if(!c||!allowed(c)) el.className='warning';
     const label=!c?'关联已失效，请取消选择':!allowed(c)?(c.caution||'不满足当前条件，需重新选择'):
-      hints.has(id)?'建议核对':'';
+      hints.has(id)?'原报告建议':'';
     wrap.textContent=(label?'【'+label+'】':'')+(c?c.text:id);
     meta.textContent=c?roles[c.role]+' · 来源 '+c.runs.join(', ')+' · '+c.title+' · '+c.doi+' · '+c.where:'';
     wrap.append(meta); el.append(cb,wrap); box.append(el);
