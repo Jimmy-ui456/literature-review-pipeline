@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from math import isfinite
 from pathlib import Path
@@ -115,7 +116,58 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
     }
 
 
-def verify_round(round_dir: Path) -> dict[str, Any]:
+def _review_digest(relative: Path, declared: str, additional: dict, *, legacy_role=False) -> str | None:
+    if not additional:
+        return None
+    names = {relative, Path(declared)}
+    if legacy_role:
+        names.add(Path("source_review"))  # Early manifests used a role name.
+    # Match only the review being read. Do not open paths supplied in the hash map.
+    digest = None
+    for name, value in additional.items():
+        if Path(name.rstrip(" .")) not in names:
+            continue
+        if name != name.rstrip(" .") or not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+            raise ValueError(f"Invalid review SHA256 entry: {relative}")
+        if digest is not None:
+            raise ValueError(f"Duplicate review SHA256: {relative}")
+        digest = value.lower()
+    return digest
+
+
+def _check_verdict(root: Path, path: Path, expected: str, digest: str | None, checks: dict) -> None:
+    relative = path.relative_to(root)
+    raw = path.read_bytes()
+    if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f"SHA256 mismatch: {relative}")
+    text = raw.decode("utf-8-sig")
+    del raw
+    opening = next(
+        (line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "",
+    )
+    if not re.match(rf"(?:\*\*)?{expected}(?=\s|[。.,，:：!*]|$)", opening):
+        raise ValueError(f"Opening verdict must be {expected}: {relative}")
+    checks[relative.as_posix()] = "sha256_and_verdict" if digest is not None else "verdict_only"
+
+
+def _check_reader_copy(path: Path, expected: str) -> None:
+    """Read just the caller's file, once, bounded by the size at open."""
+    if not path.is_file():
+        raise ValueError("Expected a regular file for the review.md copy")
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        remaining = os.fstat(source.fileno()).st_size
+        while remaining:
+            block = source.read(min(remaining, 8192))
+            if not block:
+                raise ValueError("review.md copy changed while reading")
+            digest.update(block)
+            remaining -= len(block)
+        if source.read(1) or digest.hexdigest() != expected:
+            raise ValueError("SHA256 mismatch: review.md copy")
+
+
+def verify_round(round_dir: Path, *, reader_copy: Path | None = None) -> dict[str, Any]:
     """Recheck a saved review package and its optional correction."""
     root = round_dir.resolve()
     review_checks = {}
@@ -141,39 +193,6 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError(f"Expected a JSON object: {path.name}")
         return data
-
-    def review_digest(path, declared, additional, *, legacy_role=False):
-        if not additional:
-            return None
-        relative = path.relative_to(root)
-        names = {relative, Path(declared)}
-        if legacy_role:
-            names.add(Path("source_review"))  # Early manifests used a role name.
-        # Match only the review being read. Do not open paths supplied in the hash map.
-        digest = None
-        for name, value in additional.items():
-            if Path(name.rstrip(" .")) not in names:
-                continue
-            if name != name.rstrip(" .") or not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
-                raise ValueError(f"Invalid review SHA256 entry: {relative}")
-            if digest is not None:
-                raise ValueError(f"Duplicate review SHA256: {relative}")
-            digest = value.lower()
-        return digest
-
-    def check_verdict(path, expected, digest):
-        relative = path.relative_to(root)
-        raw = path.read_bytes()
-        if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
-            raise ValueError(f"SHA256 mismatch: {relative}")
-        text = raw.decode("utf-8-sig")
-        del raw
-        opening = next(
-            (line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "",
-        )
-        if not re.match(rf"(?:\*\*)?{expected}(?=\s|[。.,，:：!*]|$)", opening):
-            raise ValueError(f"Opening verdict must be {expected}: {relative}")
-        review_checks[relative.as_posix()] = "sha256_and_verdict" if digest is not None else "verdict_only"
 
     def check_receipts(directory, draft, computed):
         names = (f"{draft}-gate.json", f"gate-{draft}.json")
@@ -227,7 +246,8 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
         if not isinstance(additional, dict):
             raise ValueError("Expected an additional SHA256 map")
         review = confined(root, run.get("independent_review"))
-        check_verdict(review, "PASS", review_digest(review, run["independent_review"], additional, legacy_role=True))
+        digest = _review_digest(review.relative_to(root), run["independent_review"], additional, legacy_role=True)
+        _check_verdict(root, review, "PASS", digest, review_checks)
         hashes = run.get("sha256")
         correction = run.get("correction")
         if correction is not None or review.parent != root:
@@ -240,15 +260,25 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
             initial_review = confined(root, original)
             if initial_review.parent != root:
                 raise ValueError("Original REWORK review must be in the round root")
-            initial_digest = review_digest(initial_review, original, additional)
+            initial_digest = _review_digest(initial_review.relative_to(root), original, additional)
+        # The manifest identifies the archived role, never the file to open.
+        if reader_copy is not None:
+            name = Path("review.md")
+            if (name in (review.relative_to(root), Path(run["independent_review"]))
+                    or (correction is not None and name in (initial_review.relative_to(root), Path(original)))):
+                raise ValueError("review.md is already used as a verdict")
+            reader_digest = _review_digest(name, "review.md", additional)
+            if "review.md" not in additional or reader_digest is None:
+                raise ValueError("Missing reader copy SHA256 in additional: review.md")
+            del name
         for field in ("original_fulltext_files", "original_pdf_files_retained", "pdf_originals_archived"):
             if field in run and (type(run[field]) is not int or run[field] != 0):
                 raise ValueError(f"Reported original archive count is not zero: {field}")
         # Do not keep unrelated attachment entries alive while decoding the evidence.
-        del run, additional
+        del run, additional, digest
         check_version(root, hashes)
         if correction is not None:
-            check_verdict(initial_review, "REWORK", initial_digest)
+            _check_verdict(root, initial_review, "REWORK", initial_digest, review_checks)
             corrected_hashes = correction.get("sha256")
             corrected_files = check_version(review.parent, corrected_hashes)
             for key, expected in corrected_files.items():
@@ -264,10 +294,13 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
                 if path.suffix.lower() == ".pdf" and (path.is_file() or path.is_symlink())]
         if pdfs:
             raise ValueError("PDF files are present: " + ", ".join(sorted(pdfs)))
+        if reader_copy is not None:
+            _check_reader_copy(reader_copy, reader_digest)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         return {"status": "fail", "issues": [str(exc)]}
     return {"status": "verified", "independent_review": review.relative_to(root).as_posix(),
-            "review_checks": review_checks, "issues": []}
+            "review_checks": review_checks,
+            "reader_copy": "not_checked" if reader_copy is None else "sha256_matched", "issues": []}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -278,12 +311,14 @@ def main(argv: list[str] | None = None) -> int:
     gate_command.add_argument("--draft", type=Path, required=True)
     verify_command = commands.add_parser("verify-round", help="Recheck a saved evidence audit package")
     verify_command.add_argument("--round-dir", type=Path, required=True)
+    verify_command.add_argument("--reader-copy", type=Path, metavar="FILE",
+                                help="Compare these exact bytes with the archived additional['review.md'] SHA256")
     args = parser.parse_args(argv)
     try:
         if args.command == "gate":
             result = gate(args.evidence, args.draft)
         else:
-            result = verify_round(args.round_dir)
+            result = verify_round(args.round_dir, reader_copy=args.reader_copy)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = {"status": "fail", "issues": [str(exc)]}
     print(json.dumps(result, indent=2))

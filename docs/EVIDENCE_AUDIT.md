@@ -49,4 +49,14 @@ literature-evidence-audit verify-round --round-dir audit-package
 
 如需确认审核意见有没有变动，请在留档时把审核文件相对包根目录的路径及其原始字节的 SHA-256 写入 `run.json` 的 `additional` 对象。修订前后的审核意见各用自己的路径，例如 `independent-review.md` 和 `correction/independent-review.md`。旧包中的 `source_review` 仅指最终审核意见。同一文件只能登记一次。重复字段、等价路径重复登记、摘要格式错误或不匹配都会导致核验失败。即使正文看起来相同，换行或 BOM 变化也会影响摘要。
 
-成功报告的 `review_checks` 按路径列出审核范围。标为 `sha256_and_verdict` 时，文件摘要与开头的结论均已核对。标为 `verdict_only` 时，原包未登记该审核文件的摘要，只核对了开头的结论。请保留旧记录并另外确认审核意见的版本。校验器不会根据 `additional` 遍历读取其余附件。`verified` 无法证明留档清单的来源、读者稿版本或结论的科学正确性。
+成功报告的 `review_checks` 按路径列出审核范围。标为 `sha256_and_verdict` 时，文件摘要与开头的结论均已核对。标为 `verdict_only` 时，原包未登记该审核文件的摘要，只核对了开头的结论。请保留旧记录并另外确认审核意见的版本。校验器不会根据 `additional` 遍历读取其余附件。`verified` 无法证明留档清单的来源或结论的科学正确性。
+
+### 核对手中的读者稿
+
+如果最终给读者的稿件另存为 `review.md`，请在留档时将它的原始字节 SHA-256 记在 `run.json` 的 `additional["review.md"]`。核对时可以指定另一目录中已改名的副本。
+
+~~~sh
+literature-evidence-audit verify-round --round-dir audit-package --reader-copy copies/final.md
+~~~
+
+默认不读取读者稿，成功报告中 `reader_copy` 为 `not_checked`。指定副本时，校验器先核验原包及修订记录，再读取指定文件一次。`sha256_matched` 仅表示文件字节与登记的读者稿一致。请另行复核读者稿中的表述及引文。缺少登记、摘要不符、根目录的 `review.md` 已用作审核意见或原包核验失败时，命令返回 2。不会用 `revised.md` 代替读者稿。
