@@ -29,6 +29,36 @@ class OutlineTests(unittest.TestCase):
             discovery.validate_plan(row["plan"])
         self.assertEqual(plans[0]["terms"]["phrase 5"], ["design", "results"])
 
+    def test_error_names_the_question_and_original_entry_without_echoing_search_text(self):
+        for key, values, label in (
+            ("terms", ["model", "Model", "private study (ML)"], "补检索词第 3 项"),
+            ("terms", ["validation", "OR"], "补检索词第 2 项"),
+            ("terms", ["site", "x" * 121], "补检索词第 2 项"),
+            ("dois", ["10.1234/a", "10.1234/A", "private study"], "必读 DOI 第 3 项"),
+            ("dois", ["10.1234/a", None], "必读 DOI 第 2 项"),
+        ):
+            value = outline()
+            value["points"][1][key] = values
+            with self.subTest(key=key, label=label), self.assertRaises(ValueError) as error:
+                normalize_outline(value)
+            self.assertIn("第 2 个问题（results）", str(error.exception))
+            self.assertIn(label, str(error.exception))
+            self.assertNotIn("private study", str(error.exception))
+
+    def test_entry_limits_and_normalization_still_use_the_existing_validators(self):
+        value = outline()
+        for key, label in (("terms", "补检索词"), ("dois", "必读 DOI")):
+            for invalid in (None, "one", ["10.1234/ok"] * 101):
+                value["points"][0][key] = invalid
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"第 1 个问题（design）.*{label}.*100"):
+                    normalize_outline(value)
+            value["points"][0][key] = []
+        value["points"][0].update(terms=["MOdel", "model", "验证"],
+                                  dois=["https://doi.org/10.1234/Case", "10.1234/case"])
+        first = normalize_outline(value)["points"][0]
+        self.assertEqual(first["terms"], ["model", "验证"])
+        self.assertEqual(first["dois"], ["10.1234/case"])
+
     def test_doi_stays_with_a_relevant_topic_and_is_never_silently_dropped(self):
         value = outline()
         design, results = value["points"]

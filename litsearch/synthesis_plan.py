@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -47,6 +48,25 @@ def _text(value, field_name: str) -> str:
     return value.strip()
 
 
+def _dois(values: list) -> list[str]:
+    return [seed["doi"] for seed in validate_seeds([{"doi": doi} for doi in values])]
+
+
+def _entries(values: object, label: str, validate: Callable[[list], list[str]], hint: str) -> list[str]:
+    if not isinstance(values, list) or len(values) > 100:
+        raise ValueError(f"{label}应为列表，最多 100 项")
+    try:
+        return validate(values)
+    except ValueError as exc:
+        # Locate the first invalid original entry before normalization or deduplication.
+        for i, value in enumerate(values, 1):
+            try:
+                validate([value])
+            except ValueError:
+                raise ValueError(f"{label}第 {i} 项无效。{hint}") from exc
+        raise ValueError(f"{label}无效。{hint}") from exc
+
+
 def normalize_outline(value: dict) -> dict:
     if (not isinstance(value, dict) or set(value) - {"schema_version", "title", "points", "sources"}
             or type(value.get("schema_version")) is not int or value["schema_version"] != 1
@@ -78,10 +98,12 @@ def normalize_outline(value: dict) -> dict:
                 any(not isinstance(k, str) or not re.fullmatch(CLAIM_ID, k) for k in claims)
                 or len(claims) != len(set(claims))):
             raise ValueError(f"{uid} 需填写不重复的已审论点编号")
-        if not isinstance(point["dois"], list):
-            raise ValueError(f"{uid} 的必读 DOI 应为数组")
-        point["dois"] = [seed["doi"] for seed in validate_seeds([{"doi": doi} for doi in point["dois"]])]
-        point["terms"] = validate_aliases(point["terms"])
+        where = f"第 {n} 个问题（{uid}）的"
+        point["dois"] = _entries(point["dois"], where + "必读 DOI ", _dois,
+                                 "请填写完整的 DOI 或 doi.org 链接，每项只填一个。")
+        point["terms"] = _entries(point["terms"], where + "补检索词", validate_aliases,
+                                  "每项限 1 至 120 个字符。请去掉英文括号、双引号和通配符等检索符号，"
+                                  "避免单独填写 AND、OR 或 NOT。")
         result.append(point)
     return {"schema_version": 1, "title": title, "sources": list(dict.fromkeys(sources)), "points": result}
 
