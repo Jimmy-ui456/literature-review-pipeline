@@ -34,6 +34,17 @@ class SynthesisTests(unittest.TestCase):
             kwargs.setdefault("outline_file", self.spec)
         return synthesis.prepare(target or self.out, **kwargs)
 
+    def test_tex_checks_both_cjk_fonts_and_keeps_the_ctex_fallback(self):
+        self.make()
+        tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")
+        preamble, body = tex.split(r"\begin{document}")
+        self.assertIn(r"\documentclass[UTF8,11pt]{ctexart}", preamble)
+        guarded = (r"\ifdefined\XeTeXversion\IfFontExistsTF{SimSun}{\IfFontExistsTF{SimHei}"
+                   r"{\setCJKmainfont[BoldFont=SimHei]{SimSun}}{}}{}\fi")
+        self.assertIn(guarded, "".join(preamble.replace("%\n", "").split()))
+        self.assertNotIn(r"\setCJKmainfont", body)
+        self.assertIn("机器学习验证方法", body)
+
     def test_cross_section_links_and_export(self):
         before = {p.name: p.read_bytes() for p in self.run_dir.iterdir() if p.is_file()}
         summary = self.make()
