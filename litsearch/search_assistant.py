@@ -806,12 +806,16 @@ class SearchWindow:
         self.retry.pack(side="left", padx=(0, 10))
         self.replay = self._button(actions, "离线重放…", lambda: self._saved(False))
         self.replay.pack(side="left")
+        self._button(actions, "快照复核…", lambda: self._saved(False, snapshots=True)).pack(side="left", padx=(10, 0))
         self.add_sources = self._button(actions, "加查来源…", lambda: self._expand(sources=True))
         self.add_sources.pack(side="left", padx=(10, 0))
         self.spelling = self._button(actions, "补筛写法…", self._spellings)
         self.spelling.pack(side="left", padx=(10, 0))
         self.halt = ttk.Button(actions, text="停止后续请求", command=self._halt, state="disabled")
         self.halt.pack(side="right", padx=(12, 0))
+        # Use each label's actual width instead of the theme's minimum for seven buttons.
+        for button in actions.winfo_children():
+            button.configure(width=0)
         ttk.Separator(card).pack(fill="x")
         self.status = ttk.Label(card, justify="left", width=1, anchor="w", wraplength=600, style="Hint.TLabel")
         self.status.pack(fill="x", pady=gap)
@@ -922,14 +926,23 @@ class SearchWindow:
         self._status("正在本机核对原始响应并合并初筛，不联网…")
         self._start(self.worker.submit(search_collection.run, folders, Path(target)), False)
 
-    def _saved(self, online, *, advance=False):
+    def _saved(self, online, *, advance=False, snapshots=False):
         from tkinter import filedialog
         if self.job is not None:
             return
         start = getattr(self, "_last_search", None)
         options = {"initialdir": start} if start else {}
-        folder = filedialog.askdirectory(parent=self.root, title="选择上次公开检索的结果文件夹", mustexist=True, **options)
+        title = "选择要离线复核的公开检索结果" if snapshots else "选择上次公开检索的结果文件夹"
+        folder = filedialog.askdirectory(parent=self.root, title=title, mustexist=True, **options)
         if not folder:
+            return
+        if snapshots:
+            prior = filedialog.askdirectory(parent=self.root, mustexist=True, initialdir=str(Path(folder).parent),
+                                            title="选择可信的选篇核验目录（verify-…），只用相同编号 7 天内的快照")
+            if not prior:
+                self._status("已取消快照复核，没有联网。")
+                return
+            self._submit(public_search.SnapshotReplay(Path(folder), Path(prior)), False)
             return
         self._saved_online = online
         self._status("正在本机核对之前的检索，尚未联网…")

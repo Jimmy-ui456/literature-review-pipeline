@@ -5,6 +5,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 
@@ -13,13 +14,14 @@ from .article_ids import valid_pmid
 from .core import (VERSION_TYPES, classify_and_score, keyword_hits, merge_records, norm_doi, norm_title,
                    record_fingerprint, title_notice)
 from .discovery_bridge import _redirected, load_discovery_run
+from .jsonio import loads, read_bounded
 from .library_actions import _destination, _output_parent
 from .models import SOURCE_QUARANTINE, Record
 from .outputs import _write_csv
 from .review_queue import CONFLICT_FIELDS, _STEPS, _check_issues, _notice_columns, _step, _version_note
 from .selected_report import conflict_advice, write_detail
 from .topics import KeywordTopic
-from .verification import crossref_urls, epmc_lookups
+from .verification import SnapshotScope, crossref_urls, epmc_lookups
 
 MAX_SELECTED = 5
 _DETAILS = ["编号", "DOI", "PMID", "核对字段", "来源", "初筛值", "来源值", "来源在线日期", "来源纸刊日期"]
@@ -102,6 +104,41 @@ class Catalog:
         if len(chosen) != len(ids):
             raise ValueError(_CHANGED)
         return Selection(self.search, self.source_sha256, chosen)
+
+
+def snapshot_scope(folder: Path) -> SnapshotScope:
+    """Restrict local rechecks by selected IDs and time. Never consume prior decisions or URLs."""
+    root = folder.absolute()
+    cache, screen = root / "cache", root / "screen"
+    manifest = screen / "run_manifest.json"
+    try:
+        if (any(_redirected(p) for p in (*reversed(root.parents), root, cache, screen, manifest))
+                or not cache.is_dir()):
+            raise ValueError
+        saved = loads(read_bounded(manifest, 2 * 1024 * 1024, "oversize verification manifest"))
+        args = saved["arguments"]
+        selected = saved["selected_checks"]["records"]
+        if (type(saved["schema_version"]) is not int or saved["schema_version"] != 3
+                or saved["status"] not in ("completed", "completed_with_warnings")
+                or args["verify_online"] is not True or args["refresh_verification"] is not True
+                or not isinstance(selected, list) or not 1 <= len(selected) <= MAX_SELECTED):
+            raise ValueError
+        start = datetime.fromisoformat(saved["started_at_utc"])
+        end = datetime.fromisoformat(saved["completed_at_utc"])
+        if not start <= end <= datetime.now(timezone.utc):
+            raise ValueError
+        urls = set()
+        for item in selected:
+            doi, pmid = item["doi"], item["pmid"]
+            if (not isinstance(doi, str) or not isinstance(pmid, str) or not (doi or pmid)
+                    or norm_doi(doi) != doi or (pmid and not valid_pmid(pmid))):
+                raise ValueError
+            if doi:
+                urls.update(crossref_urls(doi))
+            urls.update(url for _, url in epmc_lookups(doi, pmid))
+        return SnapshotScope(cache, frozenset(urls), start, end)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        raise ValueError("请选择由本人保存的完整选篇核验目录，包含 screen 和 cache。") from exc
 
 
 def catalog(folder: Path) -> Catalog:

@@ -206,6 +206,31 @@ class PublicSearchTests(unittest.TestCase):
                 self.assertEqual(window.main([]), 2)
             self.assertIn("literature-discover", err.getvalue())
 
+    def test_snapshot_replay_is_explicit_offline_and_cancellable(self):
+        form = MagicMock(job=None)
+        gui = MagicMock()
+        source, prior = self.parent / "replay", self.parent / "verify"
+        with network_blocked(), patch.dict(sys.modules, {"tkinter": gui}):
+            for answers in ([""], [str(source), ""]):
+                gui.filedialog.askdirectory.side_effect = answers
+                window.SearchWindow._saved(form, False, snapshots=True)
+                form._submit.assert_not_called()
+                form.worker.submit.assert_not_called()
+            gui.filedialog.askdirectory.side_effect = [str(source), str(prior)]
+            window.SearchWindow._saved(form, False, snapshots=True)
+            replay = search.SnapshotReplay(source, prior)
+            form._submit.assert_called_once_with(replay, False)
+            form.parent.get.return_value = str(self.parent)
+            with patch.object(window, "_confirm", side_effect=AssertionError("no network prompt")):
+                window.SearchWindow._submit(form, replay, False)
+            args, options = form.worker.submit.call_args
+            self.assertEqual(args, (search.run, replay, self.parent))
+            self.assertIs(options["online"], False)
+            form.worker.submit.reset_mock()
+            gui.filedialog.askdirectory.side_effect = [str(source)]
+            window.SearchWindow._saved(form, False)
+            form.worker.submit.assert_called_once_with(search.from_folder, source)
+
     def test_declining_the_confirmation_cannot_queue_a_background_job(self):
         form = MagicMock()
         form.job = None

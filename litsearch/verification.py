@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import quote, urlencode
 
 from .core import (CITATION_LABELS, article_number, citation_conflicts, doi_url, key_for, norm_doi, norm_title,
@@ -105,12 +105,26 @@ class _CachedMetadata:
         return json.loads(self.data), {"url": url, "fetched_at_utc": self.fetched_at, "sha256": self.digest}
 
 
+@dataclass(frozen=True)
+class SnapshotScope:
+    """The only lookups and acquisition interval allowed for one offline replay."""
+    directory: Path
+    urls: frozenset[str]
+    started: datetime
+    completed: datetime
+
+
 class MetadataStore:
     """Share concurrent fetches per URL, with bounded, immutable in-memory payloads."""
     def __init__(self, directory: Path, client: HttpClient | None, *, offline: bool = False,
-                 refresh: bool = False, max_age_days: int = 7, memory_bytes: int = 8 * 1024 * 1024) -> None:
+                 refresh: bool = False, max_age_days: int = 7, memory_bytes: int = 8 * 1024 * 1024,
+                 scope: SnapshotScope | None = None) -> None:
         if type(memory_bytes) is not int or memory_bytes < 0:
             raise ValueError("memory_bytes must be a non-negative integer")
+        if scope is not None and (not offline or client is not None or refresh or max_age_days > 7
+                                  or directory != scope.directory):
+            raise ValueError("旧核验快照只能在原目录中离线读取，有效期最多 7 天。")
+        self.scope = scope
         self.directory, self.client = directory, client
         self.offline, self.refresh, self.max_age_days = offline, refresh, max_age_days
         self._memory_limit = memory_bytes
@@ -122,12 +136,16 @@ class MetadataStore:
         self._lock = Lock()
         self._counts = dict(network=0, disk_hits=0, memory_hits=0, coalesced=0, offline_misses=0,
                             incomplete_rechecks=0)
+        if scope is not None:
+            self._counts["outside_selection"] = 0
 
     def stats(self) -> dict[str, int]:
         with self._lock:
             return {**self._counts, "memory_bytes": self._memory_size, "memory_limit": self._memory_limit}
 
     def get(self, url: str) -> tuple[dict, dict]:
+        if self.scope is not None and url not in self.scope.urls:
+            self._miss(outside=True)
         key = hashlib.sha256(url.encode()).hexdigest()
         with self._lock:
             cached = self._memory.get(key)
@@ -167,8 +185,24 @@ class MetadataStore:
                 del self._in_flight[key]
         return loaded.unpack(url)
 
+    def _miss(self, *, outside: bool = False) -> NoReturn:
+        with self._lock:
+            self._counts["offline_misses"] += 1
+            if outside:
+                self._counts["outside_selection"] += 1
+        if outside:
+            raise NetworkError("所选批次不含该查询，身份待核实", category="cache_miss")
+        raise NetworkError("没有未过期、校验完整的本地元数据快照，身份保持未核实", category="cache_miss")
+
     def _load(self, url: str, key: str) -> _CachedMetadata:
         path = self.directory / f"{key}.json"
+        if self.scope is not None:
+            from .discovery_bridge import _redirected
+            try:
+                if _redirected(path):
+                    self._miss()
+            except OSError:
+                self._miss()
         incomplete = None
         with self._lock:
             refreshed = self._refreshed.get(key)
@@ -181,6 +215,10 @@ class MetadataStore:
                 saved = loads(path.read_bytes())
                 if saved["url"] != url or not isinstance(saved["data"], dict):
                     raise ValueError("snapshot metadata mismatch")
+                if self.scope is not None:
+                    captured = datetime.fromisoformat(saved["fetched_at_utc"])
+                    if not self.scope.started <= captured <= self.scope.completed:
+                        raise ValueError("snapshot outside the selected run")
                 raw = _canonical_bytes(saved["data"])
                 cached = _CachedMetadata(raw, saved["fetched_at_utc"], hashlib.sha256(raw).hexdigest())
                 if (cached.digest == saved["sha256"] and cached.fresh(self.max_age_days)
@@ -194,9 +232,7 @@ class MetadataStore:
             except (ValueError, OSError, KeyError, TypeError, OverflowError):
                 pass  # Corrupt or expired snapshots cannot support a verification.
         if self.offline or self.client is None:
-            with self._lock:
-                self._counts["offline_misses"] += 1
-            raise NetworkError("没有未过期、校验完整的本地元数据快照，身份保持未核实", category="cache_miss")
+            self._miss()
         with self._lock:
             self._counts["network"] += 1
             if incomplete is not None:

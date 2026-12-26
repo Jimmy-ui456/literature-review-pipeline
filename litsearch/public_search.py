@@ -21,6 +21,7 @@ from .topics import keyword_topic
 
 if TYPE_CHECKING:
     from .selected_checks import SelectedChecks
+    from .verification import SnapshotScope
 
 PAGE_SIZES = (20, 50)
 MAX_PAGES = 3
@@ -700,10 +701,25 @@ def _summary(report: dict, counts: dict, online: bool, stopped: bool) -> tuple[s
     return "".join(parts), checked, retryable
 
 
-def run(query: Search | SpellingSelection | Supplement | SourceExpansion | RetrySelection, parent: Path, *,
+@dataclass(frozen=True)
+class SnapshotReplay:
+    """Two user-selected local directories, never a request to contact a provider."""
+    folder: Path
+    verification_run: Path
+
+
+def run(query: Search | SpellingSelection | Supplement | SourceExpansion | RetrySelection | SnapshotReplay,
+        parent: Path, *,
         online: bool = False, cancelled: Event | None = None,
         progress: Callable[[str], None] = lambda _: None) -> Result:
     """Recheck consent scope and input integrity before creating a result directory."""
+    scope = None
+    if isinstance(query, SnapshotReplay):
+        if online is not False:
+            raise ValueError("旧核验快照只用于离线重放已有检索。")
+        from .selected_checks import snapshot_scope
+        scope = snapshot_scope(query.verification_run)
+        query = from_folder(query.folder)
     additions = ()
     supplement = None
     retained_local = ()
@@ -748,6 +764,8 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
     if online and not query.outgoing():
         raise ValueError("没有可补查的失败请求。内容异常的响应需要重新检索。")
     target = _output_parent(str(parent)).resolve()
+    if scope is not None and target.is_relative_to(scope.directory.parent.resolve()):
+        raise ValueError("请在原核验目录之外选择保存位置。")
     previous = None
     if query.capture is None:
         canonical = prepare("\n".join(query.terms), europepmc="europepmc" in query.sources,
@@ -761,7 +779,8 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
         if query.more:
             canonical, previous = _advance(query.capture, keep_failures=bool(query.paused_sources))
         else:
-            canonical = from_folder(query.capture)
+            # A snapshot replay is built here from the folder, not from a previously previewed query.
+            canonical = query if scope is not None else from_folder(query.capture)
         if target.is_relative_to(query.capture.parent.resolve()):
             raise ValueError("请在原检索目录之外选择保存位置。")
     if canonical != query:
@@ -784,8 +803,12 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
                                supplement=supplement, retry_only=retry_only)
     progress("正在本机去重、初筛并整理待复核清单…")
     counts = _screen(directory, previous_round=query.previous_round(), source_baseline=source_baseline,
-                     local_terms=query.local_terms + additions + retained_local)
+                     local_terms=query.local_terms + additions + retained_local, snapshot_scope=scope)
     message, checked, retryable = _summary(report, counts, online, stop.is_set())
+    if scope is not None:
+        stats = counts["metadata_cache"]
+        message += (f"本地核验快照命中 {stats['disk_hits']} 次，候选中 {counts['identity_verified']} 条书目通过，"
+                    f"{counts['identity_conflicts']} 条书目信息冲突。引用前请联网复查撤稿和更正。")
     if source_baseline:
         delta = counts["source_changes"]["counts"]
         message = (f"复用 {usage['snapshot']} 份响应，加查来源联网 {usage['network']} 次。"
@@ -798,12 +821,13 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
 
 def _screen(directory: Path, selection: SelectedChecks | None = None, *,
             previous_round: tuple[int, dict] | None = None, local_terms: tuple[str, ...] = (),
-            source_baseline: dict | None = None) -> dict:
+            source_baseline: dict | None = None, snapshot_scope: SnapshotScope | None = None) -> dict:
     capture, screen = directory / "capture", directory / "screen"
+    cache = snapshot_scope.directory if snapshot_scope is not None else directory / "cache"
     parser = cli.build_parser()
     options = [
         f"--from-discovery={capture}", f"--out-dir={screen}", f"--pdf-dir={directory / 'pdfs'}",
-        f"--cache-dir={directory / 'cache'}", "--skip-download", "--skip-pdf-extraction",
+        f"--cache-dir={cache}", "--skip-download", "--skip-pdf-extraction",
         "--email", "", "--ncbi-api-key", "", "--openalex-api-key", "",
     ]
     if selection is not None:
@@ -812,4 +836,4 @@ def _screen(directory: Path, selection: SelectedChecks | None = None, *,
     args = parser.parse_args(options)
     cli._validate_args(parser, args)
     return cli.run(args, selection=selection, previous_round=previous_round, local_terms=local_terms,
-                   source_baseline=source_baseline)
+                   source_baseline=source_baseline, snapshot_scope=snapshot_scope)
