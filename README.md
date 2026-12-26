@@ -116,6 +116,16 @@ python -m litsearch --topic pantothenate --source europepmc --out-dir outputs/pa
 
 人工审核者应阅读证据卡和原文，填写与该课题指纹和记录指纹匹配的审阅 JSON，再以 `--review-decisions` 重新运行。没有人工决定，或身份/PDF/证据条件不满足时，条目不会进入可用于综述的集合。
 
+## 按综述问题安排阅读和写作
+
+在文献库助手中选“综述编排”。只填题目即可开始。已有筛选结果时，添加一个或多个结果目录，打开新生成的 `index.html`。按问题编辑大纲，先看哪些文献可以回查原文，再决定哪些问题需要补检索。
+
+```text
+python -m litsearch.synthesis --title "图神经网络的跨域评估" --keyword "graph neural network" --out-dir runs/outline-01
+```
+
+已审论点需要明确关联到问题。工作稿的每句都能回查依据，改写和跨文献综合需人工复核。需要 Word 核对稿时可安装 `python -m pip install ".[writing]"`。详见[大纲、证据、补检索和逐句核对](docs/SYNTHESIS.md)。
+
 ## EndNote、Mendeley、JabRef、NoteExpress 和 Zotero
 
 换库后担心搜不到原来的文献，可在“导回核对”勾选“同时核对摘要和书目关键词”。报告会标出哪些条目缺了内容或发生变化，便于回查原文件。想先看效果，可打开“导入练习”生成的指南，对照勾选前后的两份报告，无需打开个人文献库。

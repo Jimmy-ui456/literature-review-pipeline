@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("word-zotero-citations", "literature-research", "paper-data-extraction")
 MODULES = {
     "word-zotero-citations": ("litsearch_zotero.dynamic_citations", "lxml.etree"),
-    "literature-research": ("litsearch", "litsearch.discovery", "litsearch.discovery_bridge"),
+    "literature-research": ("litsearch", "litsearch.discovery", "litsearch.discovery_bridge", "litsearch.synthesis"),
     "paper-data-extraction": ("litsearch.document_parse",),
 }
 

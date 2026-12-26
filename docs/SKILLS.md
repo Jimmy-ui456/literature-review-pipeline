@@ -5,7 +5,7 @@
 | 技能 | 使用示例 | 实际模块 |
 | --- | --- | --- |
 | word-zotero-citations | 使用 $word-zotero-citations 将这份 Word 综述转换为动态引用并核对编号 | litsearch_zotero.dynamic_citations / word_plugin |
-| literature-research | 使用 $literature-research 检索目标文献并用种子论文补漏 | litsearch / litsearch.discovery |
+| literature-research | 使用 $literature-research 按综述大纲安排阅读、补漏和逐句核对 | litsearch / litsearch.discovery / litsearch.synthesis |
 | paper-data-extraction | 使用 $paper-data-extraction 提取论文表格并保留单位和条件 | litsearch.document_parse |
 
 在 DeepSeek Harness 中使用时，见[原生插件安装、更新和本地同步](DEEPSEEK_HARNESS.md)。下方安装器用于 Codex。
@@ -36,6 +36,8 @@ python scripts/install_skills.py
 - 引文：支持普通 DOI 引用转换、已有动态引文的插入/刷新及离线校验。插件对话框需要实际完成；域内数字闭合与全文引用覆盖分别报告。不同样式的可验证范围见 [动态引文说明](ZOTERO_DYNAMIC_CITATIONS.md)。
 - 检索：主入口默认联网，discovery 默认只规划；微生物筛选模型不泛用于其他学科。`python -m litsearch.discovery_bridge` 可将补漏观察转换为未授信 Record，保留来源与冲突，随后仍需核验和人审。见 [管线说明](PIPELINE_GUIDE.md)。
 - 提取：数字、空格、合并表头、单位、条件和原文位置均需保留；对目标表和异常区域做视觉核对，混合扫描页或隐藏 HTML 内容不能只靠退出码判断。见 [解析工具说明](ENGINEERING_TOOLS.md)。
+
+已有主管线结果时，可用 `$literature-research` 先列出每节需要回答的问题，关联已审论点，再读核查意见。检索和编排可分别运行。编排过程离线，导出 Word 另需 `.[writing]`。见[编排与版本说明](SYNTHESIS.md)。
 
 ## 验证
 
