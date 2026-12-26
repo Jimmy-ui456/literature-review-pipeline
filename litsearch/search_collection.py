@@ -124,7 +124,8 @@ def load(folders: list[str]) -> Collection:
         observations += plan["budgets"]["records"]
         if observations > 5000:
             raise ValueError("合并后的原始检索预算超过 5000 条，请减少批数。")
-        runner = discovery.Discovery(plan, None, replay_dir=capture, preserve_failures=True)
+        runner = discovery.Discovery(plan, None, replay_dir=capture, preserve_failures=True,
+                                     expected_index_hash=search.index_hash)
         replay = runner.run()
         if (set(runner.replay) | runner.replay_failures != {r["url"] for r in runner.requests}
                 or public_search.from_folder(capture) != search):
