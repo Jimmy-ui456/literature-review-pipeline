@@ -24,8 +24,8 @@ ISSUE_TEXT = {
     "numeric_hint_not_in_evidence_quote": "结论中的读数与所引原文不一致",
     "ambiguous_attribution": "有多组可能混淆的读数，请指明对象和原文片段",
     "invalid_attribution": "请用本条结论所引的证据卡和原句中唯一、完整的片段定位对象",
-    "subject_or_condition_mismatch": "对象、组别、指标或条件不对应，回查结论和原句",
-    "unverified_qualifier": "原句未明确给出结论中的指标、组别或数据集划分",
+    "subject_or_condition_mismatch": "对象、组别、指标、变化方向或条件不对应，回查结论和原句",
+    "unverified_qualifier": "原句未明确给出结论中的指标、组别、数据集划分或变化方式",
     "unlinked_condition": "主要读数和其他读数分散在不同证据中，请拆开核对",
 }
 _UNSPECIFIED = {"not_reported", "not_applicable", "not_checked", "source_unavailable"}
@@ -44,6 +44,26 @@ _LABEL = re.compile(
     rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
 )
 _CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
+_ACTOR = re.compile(r"(?<![A-Za-z0-9_-])([A-Z])\s+(?i:achieved|scored|reached|obtained|yielded)\b")
+_ARM_TARGET = rf"(?:group\b|arm\b|{'|'.join(SCORE_METRICS.values())})"
+_CHANGE_BEFORE = re.compile(
+    r"(?P<negated>\b(?:not|never|no)\s+|并未|没有|未曾|未|不)?"
+    r"(?:(?P<up>\b(?:increase[ds]?|rose|rise|grew|gain(?:ed)?)\b|上升|增加|增长|提高|升高|升(?=[至到]))"
+    r"|\b(?:decrease[ds]?|decline[ds]?|fell|fall|drop(?:ped)?|reduction|reduced)\b|下降|减少|降低|降(?=[至到]))"
+    r"(?:\s*(?:(?P<delta>by\b|of\b|了)|(?P<endpoint>to\b|到|至)))?\s*$", re.I
+)
+_CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|decline|drop|reduction|lower)\b", re.I)
+# Limit comparisons to the words immediately before the specified reading.
+# No inference about whether a metric such as loss should go up or down.
+_LIMIT = re.compile(
+    r"(?:(?P<negated>\b(?:not|never|did not reach)|不为|不等于|并非|未达到?)"
+    r"|(?P<maximum>\b(?:at most|no more than)|[至最]多为?|不超过|不高于)"
+    r"|(?P<minimum>\b(?:at least|no less than)|[至最]少为?|不低于|不少于)"
+    r"|(?P<less>\b(?:less than|below)|少于|低于|小于)"
+    r"|(?P<more>\b(?:more than|above)|多于|大于|高于|超过)"
+    r"|(?P<approximate>\b(?:approximately|about|roughly)|大?约为?))\s*$", re.I
+)
+_IMPROVEMENT = re.compile(r"\b(?:improved by|improvement of)\s*$", re.I)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
@@ -62,7 +82,8 @@ _QUALIFIERS = {
         for name, term, zh in (("test", "test(?:ing)?", "测试集"), ("validation", "validation", "验证集"),
                                ("train", "train(?:ing)?", "训练集"))
     },
-    "arm": {"control": r"\bcontrol (?:group|arm)\b|对照组", "treatment": r"\btreatment (?:group|arm)\b|处理组|实验组"},
+    "arm": {"control": rf"\bcontrol\s+{_ARM_TARGET}|对照组",
+            "treatment": rf"\btreatment\s+{_ARM_TARGET}|处理组|实验组"},
 }
 
 
@@ -71,6 +92,36 @@ def _labels(text: str) -> dict[str, set[str]]:
     for match in _LABEL.finditer(text):
         key = (match["en"] or _ZH[match["zh"] or match["suffix"]]).lower().replace(" ", "").replace("-", "")
         result.setdefault(key, set()).add(match["name"] or match["prefix"])
+    if not result and (actors := set(_ACTOR.findall(text))):
+        result["actor"] = actors
+    return result
+
+
+def _qualifiers(text: str, values: list, primary: tuple[str, str]) -> dict:
+    """Only compare explicit words directly attached to the primary reading."""
+    matches = [r for r in values if r.key == primary]
+    if len(matches) != 1:
+        return {}
+    r, = matches
+    return _modifiers(text, r.start, r.end)
+
+
+def _modifiers(text: str, start: int, end: int) -> dict:
+    before = normalize_scientific_text(text[max(0, start - 64):start])
+    after = normalize_scientific_text(text[end:end + 32])
+    if limit := _LIMIT.search(before):
+        return {"value_relation": limit.lastgroup}
+    if _IMPROVEMENT.search(before):
+        return {"change_basis": "delta"}
+    if marker := _CHANGE_BEFORE.search(before):
+        result = {"change_negation": bool(marker["negated"])}
+        if marker["delta"] or marker["endpoint"]:
+            result["change_basis"] = "delta" if marker["delta"] else "endpoint"
+    elif marker := _CHANGE_AFTER.match(after):
+        result = {"change_negation": False, "change_basis": "delta"}
+    else:
+        return {}
+    result["change_direction"] = "up" if marker["up"] else "down"
     return result
 
 
@@ -98,8 +149,14 @@ def _excerpt(card: dict, attribution: dict, text: str) -> tuple[str, int] | None
         return None
     if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
         return None
-    if any(r.start < start < r.end or r.start < end < r.end for r in readings(quote)):
-        return None
+    for r in readings(quote):
+        if r.start < start < r.end or r.start < end < r.end:
+            return None
+        if start <= r.start and r.end <= end:
+            # An excerpt must not turn "at most 82%" into "82%" or
+            # "did not increase by" into "increase by".
+            if _modifiers(quote, r.start, r.end) != _modifiers(fragment, r.start - start, r.end - start):
+                return None
     return fragment, start
 
 
@@ -226,6 +283,17 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
         if (keys & available) - local:
             issues.append("unlinked_condition")
         conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local)
+        stated, reported = _qualifiers(text, claim, primary), _qualifiers(quote, values, primary)
+        conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
+        missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
+        if "value_relation" in reported and "value_relation" not in stated:
+            conflicts.append("value_relation")
+        if reported.get("change_negation") and "change_negation" not in stated:
+            conflicts.append("change_negation")
+        if reported.get("change_basis") == "delta" and "change_basis" not in stated:
+            conflicts.append("change_basis")
+        if "change_direction" in reported and not stated and "change_basis" not in reported:
+            missing.append("change_basis")
         if (ambiguous or _shared_value(quote, values)) and "ambiguous_attribution" not in issues:
             issues.append("ambiguous_attribution")
         if conflicts:
