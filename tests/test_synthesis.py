@@ -54,6 +54,34 @@ class SynthesisTests(unittest.TestCase):
         self.assertIn(doi, (self.out / "manuscript.md").read_text(encoding="utf-8"))
         self.assertIn(doi, (self.out / "cited.bib").read_text(encoding="utf-8"))
 
+    def test_manual_dois_with_brackets_remain_distinct_without_becoming_citations(self):
+        from litsearch.citation_numbers import URL_RE
+        from litsearch.core import doi_url, norm_doi
+
+        names = ["10.1234/example[7]", "10.1234/example［7］", "10.1234/part%5b[2]#a"]
+        runs = [fixture(self.root / f"manual-{i}", doi=doi) for i, doi in enumerate(names)]
+        catalog = load_catalog(runs)
+        spec = outline()
+        spec["points"] = [dict(spec["points"][0], id=f"q{i}", claims=[uid])
+                          for i, (uid, claim) in enumerate(catalog.claims.items())
+                          if claim.data["kind"] == "qualitative"]
+        summary = self.make(runs=tuple(runs), outline_file=save(self.spec, spec))
+        self.assertEqual((summary["manual_citations"], summary["cited_papers"]), (3, 3))
+        copies = [(self.out / "manuscript.md").read_text(encoding="utf8")]
+        if summary["word"]:
+            from docx import Document
+            from litsearch_zotero.dynamic_citations import scan
+            path = self.out / "manuscript.docx"
+            copies.append("\n".join(p.text for p in Document(path).paragraphs))
+            scanned = scan(path)
+            self.assertFalse(scanned["groups"])
+            self.assertFalse(scanned["unresolved_numeric"])
+        for text in copies:
+            self.assertEqual(text.count("请手动核对 DOI "), 3)
+            shown = URL_RE.findall(text)
+            self.assertCountEqual(shown, [doi_url(name) for name in names])
+            self.assertCountEqual([norm_doi(value) for value in shown], names)
+
     def test_tex_checks_both_cjk_fonts_and_keeps_the_ctex_fallback(self):
         self.make()
         tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")

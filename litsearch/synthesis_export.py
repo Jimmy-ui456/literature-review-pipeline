@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .article_ids import valid_pmid
 from .citation_numbers import bibliography_heading
-from .core import norm_doi
+from .core import doi_url, norm_doi
 from .outputs import _md_text
 from .reference_export import _TEX, _Reference
 from .synthesis_draft import Block, has_citation
@@ -73,7 +73,10 @@ def _cite(papers: list[dict]) -> str:
         elif valid_pmid(paper["pmid"]):
             others.append("[PMID " + paper["pmid"] + "]")
         elif doi := norm_doi(paper["doi"]):
-            others.append("（请手动核对 DOI " + doi.replace("[", "［").replace("]", "］") + "）")
+            # Encode brackets reversibly. Keep the closing punctuation
+            # outside the URL when readers extract it from plain text.
+            display = doi_url(doi) + " " if any(c in doi for c in "[]［］") else doi
+            others.append("（请手动核对 DOI " + display + "）")
         else:
             raise ValueError("核对稿引用缺少有效 DOI 或 PMID")
     return (" [" + "; ".join(dois) + "]" if dois else "") + "".join(" " + s for s in others)
