@@ -51,16 +51,37 @@ def _evidence_index(path: Path, *, expected: str | None = None,
     return evidence, digest
 
 
-def _references(draft: str) -> set[str]:
+class _DraftLines:
+    """Count uses on each line while the gate is already scanning the draft."""
+
+    def __init__(self) -> None:
+        self.by_id: dict[str, dict[str, int]] = {}
+        self.line = 1
+        self.start = 0
+
+    def record(self, draft: str, key: str, offset: int) -> None:
+        self.line += (draft.count("\n", self.start, offset) + draft.count("\r", self.start, offset)
+                      - draft.count("\r\n", self.start, offset))
+        self.start = offset
+        counts = self.by_id.setdefault(key, {})
+        line = str(self.line)
+        counts[line] = counts.get(line, 0) + 1
+
+
+def _references(draft: str, lines: _DraftLines | None = None) -> set[str]:
     """Count explicit IDs, never infer a range or silently discard a malformed group."""
     references = set()
     for match in _MARKER.finditer(draft):
         if single := match[1]:
             references.add(single)
+            if lines is not None:
+                lines.record(draft, single, match.start(1))
             continue
         start = position = match.start() + 1
         while item := _GROUP_ITEM.match(draft, position):
             references.add(item[1])
+            if lines is not None:
+                lines.record(draft, item[1], item.start(1))
             position = item.end()
             if item[2] == "]":
                 break
@@ -80,8 +101,8 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
 
 
 def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
-          checked: set[str] | None = None) -> dict[str, Any]:
-    references = _references(draft_bytes.decode("utf-8-sig"))
+          checked: set[str] | None = None, *, lines: _DraftLines | None = None) -> dict[str, Any]:
+    references = _references(draft_bytes.decode("utf-8-sig"), lines)
     faults = []
     last_doi = last_url = None
     for key in sorted(references):
@@ -133,6 +154,34 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
         "linked_evidence": len(references),
         "issues": faults,
     }
+
+
+def review_map(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
+    """Order manual checks by declared document version. Never infer an XML numbering scheme."""
+    draft = draft_file.read_bytes()
+    evidence, digest = _evidence_index(evidence_file)
+    lines = _DraftLines()
+    report = _gate(evidence, digest, draft, lines=lines)
+    del draft
+    if report["status"] != "structural_pass":
+        return {"status": "fail", "gate": report, "draft_lines": lines.by_id, "science_approval": "none"}
+
+    groups = {}
+    unbound = []
+    for key, counts in lines.by_id.items():
+        card = evidence.pop(key)
+        entry = {"id": key, "draft_lines": counts, "url": card["url"], "locator": card["locator"]}
+        doi, version = card["doi"], card.get("source_sha256")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", version):
+            reason = "invalid_source_sha256" if "source_sha256" in card else "missing_source_sha256"
+            unbound.append({**entry, "doi": doi, "reason": reason})
+            continue
+        identity = doi, version.lower()
+        if identity not in groups:
+            groups[identity] = {"doi": doi, "source_sha256": identity[1], "cards": []}
+        groups[identity]["cards"].append(entry)
+    return {"status": "pending_review", "gate": report, "science_approval": "none",
+            "sources": list(groups.values()), "unbound": unbound}
 
 
 def _review_digest(relative: Path, declared: str, additional: dict, *, legacy_role=False) -> str | None:
@@ -336,8 +385,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     gate_command = commands.add_parser("gate", help="Check evidence links in a draft")
-    gate_command.add_argument("--evidence", type=Path, required=True)
-    gate_command.add_argument("--draft", type=Path, required=True)
+    map_command = commands.add_parser("review-map", help="Locate every use of a card and group checks by source")
+    for command in (gate_command, map_command):
+        command.add_argument("--evidence", type=Path, required=True)
+        command.add_argument("--draft", type=Path, required=True)
     verify_command = commands.add_parser("verify-round", help="Recheck a saved evidence audit package")
     verify_command.add_argument("--round-dir", type=Path, required=True)
     verify_command.add_argument("--reader-copy", type=Path, metavar="FILE",
@@ -346,11 +397,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "gate":
             result = gate(args.evidence, args.draft)
+        elif args.command == "review-map":
+            result = review_map(args.evidence, args.draft)
         else:
             result = verify_round(args.round_dir, reader_copy=args.reader_copy)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = {"status": "fail", "issues": [str(exc)]}
-    print(json.dumps(result, indent=2))
+    if args.command == "review-map":
+        try:
+            print(json.dumps(result, ensure_ascii=False, indent=1))
+        except UnicodeEncodeError:
+            print(json.dumps(result, indent=1))
+    else:
+        print(json.dumps(result, indent=2))
     return 2 if result["status"] == "fail" else 0
 
 

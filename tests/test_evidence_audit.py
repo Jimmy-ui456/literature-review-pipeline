@@ -40,6 +40,78 @@ def make_version(directory: Path, *, alternate_names: bool = False) -> dict:
 
 
 class EvidenceAuditTests(unittest.TestCase):
+    def test_review_map_preserves_every_use_and_does_not_merge_versions_or_readings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            first = {**CARD, "source_sha256": "ab" * 32, "locator": "Fig. 3; body/sec[2]/p[4] and Table 2"}
+            cards = [first, {**first, "id": "E02", "source_sha256": "AB" * 32, "metric": "peak",
+                             "url": "https://example.org/other-path"},
+                     {**first, "id": "E03", "source_sha256": "2" * 64},
+                     {**first, "id": "E04", "doi": "10.0000/another"}, {**first, "id": "E05"}]
+            write_json(evidence, {"evidence": cards})
+            draft.write_bytes(b"\xef\xbb\xbf# Title\r\n[E02, E01] [E02]\r\n[E03;\n E01]\r[E04]")
+            expected = gate(evidence, draft)
+            opened = []
+            read = Path.read_bytes
+
+            def reading(path):
+                opened.append(path)
+                return read(path)
+
+            with patch.object(Path, "read_bytes", reading):
+                result = evidence_audit.review_map(evidence, draft)
+            self.assertCountEqual(opened, [evidence, draft])
+            self.assertEqual(result["gate"], expected)
+            self.assertEqual(result["status"], "pending_review")
+            self.assertEqual(result["science_approval"], "none")
+            self.assertEqual(result["unbound"], [])
+            groups = result["sources"]
+            self.assertEqual([[c["id"] for c in g["cards"]] for g in groups], [["E02", "E01"], ["E03"], ["E04"]])
+            self.assertEqual(groups[0]["source_sha256"], first["source_sha256"])
+            self.assertEqual(groups[0]["cards"][0]["url"], cards[1]["url"])
+            self.assertEqual(groups[0]["cards"][0]["locator"], first["locator"])
+            self.assertEqual([c["draft_lines"] for g in groups for c in g["cards"]],
+                             [{"2": 2}, {"2": 1, "4": 1}, {"3": 1}, {"5": 1}])
+
+    def test_review_map_keeps_unversioned_cards_separate_and_exposes_failed_positions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            write_json(evidence, {"evidence": [CARD, {**CARD, "id": "E02"},
+                                                {**CARD, "id": "E03", "source_sha256": "invalid"}]})
+            args = ["review-map", "--evidence", str(evidence), "--draft", str(draft)]
+            draft.write_text("Claim [E01、E02、E03]", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            report = json.loads(out.getvalue())
+            self.assertEqual(report["sources"], [])
+            self.assertEqual([entry["id"] for entry in report["unbound"]], ["E01", "E02", "E03"])
+            self.assertEqual([entry["reason"] for entry in report["unbound"]],
+                             ["missing_source_sha256", "missing_source_sha256", "invalid_source_sha256"])
+            draft.write_text("[E01]\nQuestion [E99, E01]", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 2)
+            failed = json.loads(out.getvalue())
+            self.assertEqual(failed["status"], "fail")
+            self.assertEqual(failed["gate"], gate(evidence, draft))
+            self.assertEqual(failed["draft_lines"], {"E01": {"1": 1, "2": 1}, "E99": {"2": 1}})
+            self.assertNotIn("sources", failed)
+
+    def test_review_map_keeps_unicode_locators_and_counts_repeated_uses_on_a_long_line(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            locator = "第 3 页，表 1 与图 2 的注释"
+            write_json(evidence, {"evidence": [{**CARD, "locator": locator}]})
+            draft.write_text("\n" + "[E01] " * 2400, encoding="utf-8")
+            with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as out, redirect_stdout(out):
+                self.assertEqual(main(["review-map", "--draft", str(draft), "--evidence", str(evidence)]), 0)
+                out.flush()
+                row = json.loads(out.buffer.getvalue())["unbound"][0]
+            self.assertEqual(row["locator"], locator)
+            self.assertEqual(row["draft_lines"], {"2": 2400})
+
     def test_explicit_groups_check_each_card_once_even_when_mixed_with_single_ids(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
