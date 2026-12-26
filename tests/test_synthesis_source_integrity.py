@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from litsearch import reading_groups, synthesis_sources
 from litsearch.synthesis_sources import Catalog, load_catalog
 from tests.synthesis_fixture import fixture, read, save
 
@@ -57,6 +58,48 @@ class SourceIntegrityTests(unittest.TestCase):
             self.assertEqual(len(catalog.claims), 2)
             self.assertTrue(all(c.caution for c in catalog.claims.values()))
         return catalog
+
+    def test_matching_files_share_only_signatures_within_one_catalog(self):
+        other = shutil.copytree(self.source, self.root / "copy")
+        files = ("all_screened_records.json", "literature_records.json")
+        unique = {checksum(other / f): len(read(other / f)) for f in files}
+        with (patch.object(reading_groups, "_signature", wraps=reading_groups._signature) as sign,
+              patch.object(reading_groups, "checked_screen_rows", wraps=reading_groups.checked_screen_rows) as check,
+              patch.object(synthesis_sources, "_check_approvals", wraps=synthesis_sources._check_approvals) as replay):
+            for n in (1, 2):
+                catalog = load_catalog([self.source, other])
+                self.assertEqual(check.call_count, 4 * n)
+                self.assertEqual(replay.call_count, 2 * n)
+                self.assertEqual([lead.run for lead in catalog.leads], [1, 2])
+                self.assertEqual([(c.runs, c.caution) for c in catalog.claims.values()], [([1, 2], "")] * 2)
+                self.assertEqual(sign.call_count, sum(unique.values()) * n)
+
+    def test_matching_manifest_never_bypasses_a_second_read_or_count(self):
+        other = shutil.copytree(self.source, self.root / "copy")
+        for file, field in (("all_screened_records.json", "deduplicated"), ("literature_records.json", "retained")):
+            with self.subTest(file=file):
+                save(other / file, [])
+                with self.assertRaisesRegex(ValueError, "运行清单不一致"):
+                    load_catalog([self.source, other])
+                shutil.copyfile(self.source / file, other / file)
+                manifest = read(self.source / "run_manifest.json")
+                manifest["counts"][field] += 1
+                save(other / "run_manifest.json", manifest)
+                with self.assertRaisesRegex(ValueError, "条数"):
+                    load_catalog([self.source, other])
+                shutil.copyfile(self.source / "run_manifest.json", other / "run_manifest.json")
+
+    def test_same_identifiers_do_not_hide_changed_candidate_content(self):
+        other = shutil.copytree(self.source, self.root / "copy")
+        path = other / "literature_records.json"
+        rows = read(path)
+        rows[0]["title"] += " (revised)"
+        manifest = read(other / "run_manifest.json")
+        manifest["record_files_sha256"][path.name] = checksum(save(path, rows))
+        save(other / "run_manifest.json", manifest)
+        for order in ([self.source, other], [other, self.source]):
+            with self.assertRaisesRegex(ValueError, "无法逐条对应"):
+                load_catalog(order)
 
     def test_crossref_notice_from_screened_out_row_blocks_draft_link(self):
         link = dict(source="crossref", relation="update-to", type="retraction", doi=DOI)

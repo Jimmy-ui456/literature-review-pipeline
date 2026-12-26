@@ -16,7 +16,7 @@ from .evidence import (EVIDENCE_EXTRACTOR_VERSION, _reference_fields, apply_revi
                        bound_review_reference, text_hash)
 from .jsonio import MAX_INPUT_JSON_BYTES, loads, read_bounded
 from .models import SOURCE_QUARANTINE, Record
-from .reading_groups import _signed_rows
+from .reading_groups import _RowSignatures, _signed_rows
 from .review_queue import _step
 from .topics import Topic, _parse_topic
 
@@ -94,6 +94,7 @@ class _SourceChecks:
     """Index holds across runs without retaining full records or changing their identifiers."""
 
     blocked: set[str] = field(default_factory=set)
+    signatures: _RowSignatures = field(default_factory=_RowSignatures)
     aliases: dict[str, str] = field(default_factory=dict)
 
     def observe(self, row: Record, step: str) -> None:
@@ -221,7 +222,8 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, 
     # Check exact membership of the retained list, not just its DOI values.
     # Capture next steps before replay resets the in-memory review status.
     rows = []
-    for number, candidate, row, signature in _signed_rows(folder, manifest):
+    reuse = checks.signatures if compare_copies else None
+    for number, candidate, row, signature in _signed_rows(folder, manifest, reuse=reuse):
         cards = Counter(c.get("source_kind") for c in row.evidence
                         if c.get("eligible") is True and row.identity_status == "verified")
         step = _step(row, candidate is not None, cards)
