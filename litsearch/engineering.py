@@ -20,8 +20,8 @@ from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
-from .citation_numbers import (DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE, bibliography_dois,
-                               bibliography_heading, bracket_matches, rendered_numbers, word_text)
+from .citation_numbers import (BIBLIOGRAPHY_TOKEN, DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE,
+                               bibliography_dois, bibliography_heading, bracket_matches, rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities, snapshot_contains_quote
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -274,18 +274,27 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     identity_groups: dict[str, list[str]] = {}
     known_dois = {norm_doi(s["doi"]) for s in sources if s.get("doi")}
     for n, entry in refs.items():
-        tokens = [bibliography_dois(x, known_dois) for x in DOI_RE.findall(entry)]
+        tokens = [bibliography_dois(x, known_dois) for x in BIBLIOGRAPHY_TOKEN.findall(entry)]
         ambiguous = any(len(ids) > 1 for ids in tokens)
         dois = {doi for ids in tokens for doi in ids if doi} if not ambiguous else set()
         urls = {canonical_url(x) for x in URL_RE.findall(entry)}
         matched = [] if ambiguous else [
             s for s in sources if (s.get("doi") and norm_doi(s["doi"]) in dois)
             or urls.intersection(canonical_url(u) for u in s["urls"])]
-        map_ids[n] = {s["id"] for s in matched}
+        # A publisher path and an exact catalog URL may point to different
+        # records. Keep both for diagnostics, but do not cite either by guess.
+        catalog_dois = {norm_doi(s["doi"]) for s in matched if s.get("doi")}
+        keys = ["doi:" + doi for doi in sorted(catalog_dois)]
+        keys.extend("source:" + s["id"] for s in matched if not s.get("doi"))
+        conflict = len(keys) > 1 or len(dois | catalog_dois) > 1
+        map_ids[n] = set() if conflict else {s["id"] for s in matched}
         notes = []
         if ambiguous:
             notes.append("ambiguous_doi_punctuation")
             hard.append("reference_" + n + ":ambiguous_doi_punctuation")
+        elif conflict:
+            notes.append("conflicting_source_identifiers")
+            hard.append("reference_" + n + ":conflicting_source_identifiers")
         elif not matched:
             notes.append("catalog_match_missing")
         for s in matched:
@@ -300,7 +309,6 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                 notes.append("limited_to_" + s["access_level"])
         # One entry may supply a DOI and its duplicate only a publisher URL.
         # Resolve both to the same catalog identity before counting duplicates.
-        keys = ["doi:" + norm_doi(s["doi"]) if s.get("doi") else "source:" + s["id"] for s in matched]
         if not keys:
             keys = ["doi:" + d for d in sorted(dois)]
         for key in keys:

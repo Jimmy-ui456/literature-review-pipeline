@@ -27,7 +27,8 @@ BRACKETS = re.compile(rf"{NUMERIC_GROUPS.pattern}|\[[^\[\]\r\n\x00]+\]")
 _LINK_BODY = rf"(?:[^\s<>。！？\x00]|{DOI_CONTRIBUTION})+(?=\s|[>。！？\x00]|$)"
 URL_RE = re.compile(r"(?i:https?://)" + _LINK_BODY)
 DOI_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
-_INLINE = re.compile(rf"{URL_RE.pattern}|{DOI_RE.pattern}|(?P<bracket>{BRACKETS.pattern})")
+BIBLIOGRAPHY_TOKEN = re.compile(rf"{URL_RE.pattern}|{DOI_RE.pattern}")
+_INLINE = re.compile(rf"{BIBLIOGRAPHY_TOKEN.pattern}|(?P<bracket>{BRACKETS.pattern})")
 _PART = re.compile(rf"\s*(\d{{1,9}})(?:\s*{_DASH}\s*(\d{{1,9}}))?\s*")
 _NEXT = re.compile(rf"(?<=\]){_SPACE}[,，]{_SPACE}(?=\[)")
 _PAIR = re.compile(rf"\[\s*(\d{{1,9}})\s*\]{_SPACE}{_DASH}{_SPACE}\[\s*(\d{{1,9}})\s*\]")
@@ -130,6 +131,15 @@ def trim_doi_punctuation(value: str) -> str:
 
 def bibliography_dois(token: str, known: Container[str]) -> set[str]:
     """Resolve prose punctuation only if it does not create two known identities."""
+    if URL_RE.match(token) and not DOI_RE.fullmatch(token):
+        # Publisher URLs can embed a DOI in the path. Do not borrow one from
+        # the host, a link to a related item in the query, or a fragment.
+        # Leave explicit resolver links intact for norm_doi's single decode.
+        address = token.partition("#")[0].partition("?")[0]
+        path = address.partition("://")[2].partition("/")[2]
+        if not (match := DOI_RE.search(path)):
+            return set()
+        token = match[0]
     prose = norm_doi(trim_doi_punctuation(token))
     possibilities = {norm_doi(token), prose}
     if token.endswith((".", "。")):
