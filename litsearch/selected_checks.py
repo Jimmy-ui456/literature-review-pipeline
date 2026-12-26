@@ -143,7 +143,9 @@ def snapshot_scope(folder: Path) -> SnapshotScope:
 
 def catalog(folder: Path) -> Catalog:
     """Load untrusted discovery inputs locally. Never take IDs from an editable spreadsheet."""
-    search = public_search.from_folder(folder)
+    inspected = public_search.inspect_capture(folder)
+    search, screen_digest = inspected.search, inspected.screen_digest
+    del inspected
     capture = search.capture
     if capture is None or _redirected(capture / "discovery.json"):
         raise ValueError(_CHANGED)
@@ -152,6 +154,9 @@ def catalog(folder: Path) -> Catalog:
         topic, raw, provenance = load_discovery_run(capture)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("原始检索文件缺失或已改变，请重新选择完整的结果文件夹。") from exc
+    # Check for a stale report before selection. Confirmed targets still undergo a fresh replay.
+    if screen_digest is not None and screen_digest != provenance["source_sha256"]:
+        raise ValueError("检索报告和初筛记录不一致。请在本机从原始响应重新初筛，再核对编号。")
     if search.local_terms:
         from .local_spellings import expand
         topic = expand(topic, search.local_terms)
