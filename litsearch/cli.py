@@ -36,7 +36,7 @@ from .review_overview import write_overview
 from .source_notices import typed_notices
 from .sources import fetch_europepmc, fetch_openalex, fetch_pubmed
 from .topics import KeywordTopic, Topic, keyword_topic, load_topic
-from .verification import MetadataStore, verify_record
+from .verification import MetadataStore, SnapshotScope, verify_record
 
 if TYPE_CHECKING:
     from .selected_checks import SelectedChecks
@@ -365,7 +365,14 @@ def screening_lists(merged: list[Record], *, threshold: int = 0, core_only: bool
 
 def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         previous_round: tuple[int, dict] | None = None, local_terms: tuple[str, ...] = (),
-        source_baseline: dict | None = None, collection=None) -> dict[str, Any]:
+        source_baseline: dict | None = None, collection=None,
+        snapshot_scope: SnapshotScope | None = None) -> dict[str, Any]:
+    if snapshot_scope is not None and not (
+        args.from_discovery and args.skip_download and args.skip_pdf_extraction
+        and not (args.verify_online or args.refresh_verification or args.review_decisions
+                 or args.supplement_manifest or selection or collection)
+    ):
+        raise ValueError("核验快照只用于公开检索的离线重放，不能同时联网或导入审核决定。")
     if selection is not None and not (
         args.from_discovery and args.verify_online and args.refresh_verification
         and args.skip_download and args.skip_pdf_extraction and args.verification_workers == 1
@@ -434,7 +441,8 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
     elif not offline or active_pdf_download:
         client = HttpClient(email=args.email, retries=args.network_retries)
     store = MetadataStore(Path(args.cache_dir), client, offline=offline,
-                          refresh=args.refresh_verification, max_age_days=args.cache_max_age_days)
+                          refresh=args.refresh_verification, max_age_days=args.cache_max_age_days,
+                          scope=snapshot_scope)
     events: list[AuditEvent] = []
     source_counts: dict[str, int] = {}
     _atomic_write_text(out_dir / "topic_snapshot.json", json.dumps(topic.to_dict(), ensure_ascii=False, indent=2))
@@ -444,6 +452,11 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         "topic": topic.to_dict(), "topic_hash": topic.fingerprint, "python": sys.version,
         "platform": platform.platform(), "queries": {source: topic.query(source) for source in args.sources},
     }
+    if snapshot_scope is not None:
+        manifest["offline_verification"] = {
+            "started_at_utc": snapshot_scope.started.astimezone(timezone.utc).isoformat(),
+            "completed_at_utc": snapshot_scope.completed.astimezone(timezone.utc).isoformat(),
+        }
     if collection is not None:
         collection.describe(manifest)
         if provenance["input_status"] == "partial":
@@ -751,6 +764,8 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         write_run_audit(out_dir, events, manifest)
     summary = {**manifest["counts"], "status": manifest["status"], "out_dir": str(out_dir.resolve()),
                "overview_file": manifest["overview_file"]}
+    if snapshot_scope is not None:
+        summary["metadata_cache"] = manifest["metadata_cache"]
     if manifest["claim_checks"]["claims"]:
         summary["claim_checks"] = manifest["claim_checks"]
     if collection is not None:

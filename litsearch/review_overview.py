@@ -406,7 +406,16 @@ def _selected_checks(manifest: dict) -> str:
 def _verification_note(manifest: dict) -> str:
     stats = manifest.get("metadata_cache", {})
     messages = []
-    if stats.get("offline_misses"):
+    if replay := manifest.get("offline_verification"):
+        started = escape(replay["started_at_utc"][:19].replace("T", " "))
+        completed = escape(replay["completed_at_utc"][:19].replace("T", " "))
+        messages.append(f"<strong>本次未联网核验。</strong>所选核验时间为 {started} 至 {completed} UTC。"
+                        f"从本地读取有效快照 {stats['disk_hits']:,} 次。快照可能未收录后续更新，"
+                        "引用前请联网复查撤稿和更正。人工审核决定未沿用。")
+        outside = stats["outside_selection"]
+        missing = stats["offline_misses"] - outside
+        messages.append(f"另有 {outside:,} 次查询不在所选批次内，{missing:,} 次在范围内但缺少有效快照。")
+    elif stats.get("offline_misses"):
         if manifest.get("arguments", {}).get("from_library") and not stats.get("network"):
             messages.append("本次在本地筛选，未联网核验。缺少缓存的核验项仍需检查。")
         else:

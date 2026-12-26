@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 import tempfile
 from threading import Event
@@ -120,6 +121,130 @@ class SelectedCheckTests(unittest.TestCase):
             rows = list(csv.DictReader(handle))
         self.assertEqual(len(rows), len(selection.choices))
         return result, urls, rows
+
+    def test_offline_replay_rechecks_raw_snapshots_without_importing_old_decisions(self):
+        prior, urls, _ = self.verify(self.choose(2))
+        (prior.report.parent / "review_ready.json").write_text("not a review", encoding="utf8")
+        source = search.from_folder(self.original.directory)
+        before = {p: p.read_bytes() for p in prior.directory.rglob("*") if p.is_file()}
+        with patch.object(search, "HttpClient", side_effect=AssertionError("offline")):
+            plain = search.run(source, self.root)
+            result = search.run(search.SnapshotReplay(self.original.directory, prior.directory), self.root)
+        self.assertEqual(result.network, 0)
+        self.assertEqual(before, {p: p.read_bytes() for p in prior.directory.rglob("*") if p.is_file()})
+        self.assertEqual(read(plain.report.parent / "run_manifest.json")["counts"]["identity_verified"], 0)
+        manifest = read(result.report.parent / "run_manifest.json")
+        self.assertEqual(manifest["metadata_cache"]["disk_hits"], len(urls))
+        self.assertGreater(manifest["metadata_cache"]["outside_selection"], 0)
+        self.assertEqual(manifest["metadata_cache"]["network"], 0)
+        self.assertEqual(manifest["counts"]["identity_verified"], 1)
+        self.assertEqual(manifest["counts"]["review_ready"], 0)
+        self.assertNotIn("selected_checks", manifest)
+        self.assertEqual(read(result.report.parent / "review_ready.json"), [])
+        rows = read(result.report.parent / "all_screened_records.json")
+        self.assertEqual([r["pmid"] for r in rows if r["identity_status"] == "verified"], ["1002"])
+        page_text = result.report.read_text(encoding="utf8")
+        self.assertIn("快照", result.message)
+        self.assertIn("引用前", page_text)
+        self.assertIn("不在所选批次内", page_text)
+        self.assertIn("撤稿", page_text)
+        self.assertNotIn(str(prior.directory), page_text)
+        self.assertNotIn("offline_verification", read(plain.report.parent / "run_manifest.json"))
+
+    def test_replay_refuses_online_mode_wrong_folder_and_writing_into_old_run(self):
+        prior, _, _ = self.verify(self.choose(2))
+        with patch.object(search, "HttpClient", side_effect=AssertionError("offline")):
+            for run, target, online in ((prior.directory, self.root, True),
+                                        (prior.directory, prior.directory, False),
+                                        (prior.directory / "cache", self.root, False),
+                                        (self.original.directory, self.root, False)):
+                before = set(target.iterdir())
+                with self.subTest(run=run, online=online, target=target), self.assertRaises(ValueError):
+                    search.run(search.SnapshotReplay(self.original.directory, run), target, online=online)
+                self.assertEqual(set(target.iterdir()), before)
+
+    def test_cache_scope_cannot_expand_to_other_records_or_later_snapshots(self):
+        from litsearch.verification import MetadataStore
+
+        prior, urls, _ = self.verify(self.choose(2))
+        scope = checks.snapshot_scope(prior.directory)
+        store = MetadataStore(scope.directory, None, offline=True, scope=scope)
+        unrelated = next(iter(self.choose(3).outgoing()))
+        with patch.object(Path, "is_file", side_effect=AssertionError("no filesystem lookup")):
+            with self.assertRaisesRegex(NetworkError, "所选批次不含该查询"):
+                store.get(unrelated)
+        self.assertEqual(store.stats()["offline_misses"], 1)
+        self.assertEqual(store.stats()["outside_selection"], 1)
+        self.assertEqual(store.stats()["network"], 0)
+        record = next(scope.directory.glob("*.json"))
+        saved = read(record)
+        self.assertIn(saved["url"], urls)
+        for changes in ({"url": unrelated}, {"data": {"untrusted": True}},
+                        {"fetched_at_utc": (scope.completed + timedelta(seconds=1)).isoformat()},
+                        {"fetched_at_utc": (scope.started - timedelta(seconds=1)).isoformat()}):
+            with self.subTest(changes=list(changes)):
+                record.write_text(json.dumps({**saved, **changes}), encoding="utf8")
+                with self.assertRaises(NetworkError):
+                    store.get(saved["url"])
+        record.write_text(json.dumps(saved), encoding="utf8")
+        with patch("litsearch.discovery_bridge._redirected", return_value=True):
+            with self.assertRaises(NetworkError):
+                store.get(saved["url"])
+        store.get(saved["url"])
+        self.assertEqual(store.stats()["disk_hits"], 1)
+        self.assertEqual(store.stats()["outside_selection"], 1)
+        self.assertGreater(store.stats()["offline_misses"], store.stats()["outside_selection"])
+        self.assertEqual(store.stats()["network"], 0)
+
+    def test_expired_verification_never_carries_a_previous_pass(self):
+        prior, _, _ = self.verify(self.choose(2))
+        with patch("litsearch.verification.datetime", wraps=datetime) as clock:
+            clock.now.return_value = checks.snapshot_scope(prior.directory).completed + timedelta(days=8)
+            result = search.run(search.SnapshotReplay(self.original.directory, prior.directory), self.root)
+        manifest = read(result.report.parent / "run_manifest.json")
+        self.assertEqual(manifest["counts"]["identity_verified"], 0)
+        self.assertEqual(manifest["metadata_cache"]["disk_hits"], 0)
+        self.assertEqual(result.network, 0)
+
+    def test_prior_clean_snapshot_cannot_override_a_new_notice_or_mismatched_title(self):
+        prior, _, _ = self.verify(self.choose(2))
+        for changes, expected in (
+            ({"commentCorrectionList": {"commentCorrection": [
+                {"type": "Retraction in", "source": "MED", "id": "5578"}]}}, {"retracted", "publication_update"}),
+            ({"title": "Photonic fiber design for an unrelated application"}, {"metadata_conflict"}),
+        ):
+            with self.subTest(changes=list(changes)):
+                current = self.search([{**sample(2), **changes}])
+                replay = search.run(search.SnapshotReplay(current.directory, prior.directory), self.root)
+                row, = read(replay.report.parent / "all_screened_records.json")
+                self.assertIn(row["identity_status"], expected)
+                self.assertFalse(any(card.get("eligible") for card in row["evidence"]))
+                self.assertEqual(read(replay.report.parent / "review_ready.json"), [])
+                self.assertEqual(replay.network, 0)
+
+    def test_selected_batch_receipt_must_be_complete_and_have_bounded_valid_ids(self):
+        prior, _, _ = self.verify(self.choose(2))
+        path = prior.report.parent / "run_manifest.json"
+        saved = read(path)
+        record, = saved["selected_checks"]["records"]
+        for changed in (
+            {"schema_version": 3.0},
+            {"selected_checks": {"records": []}},
+            {"selected_checks": {"records": [record] * (checks.MAX_SELECTED + 1)}},
+            {"selected_checks": {"records": [{"doi": "not a DOI", "pmid": ""}]}},
+            {"selected_checks": {"records": [{"doi": "", "pmid": 1002}]}},
+            {"arguments": {**saved["arguments"], "verify_online": False}},
+            {"status": "running"},
+            {"completed_at_utc": "9999-01-01T00:00:00+00:00"},
+            {"completed_at_utc": "2026-01-01"},
+        ):
+            with self.subTest(field=list(changed)), self.assertRaises(ValueError):
+                path.write_text(json.dumps({**saved, **changed}), encoding="utf8")
+                checks.snapshot_scope(prior.directory)
+        path.write_text(json.dumps(saved), encoding="utf8")
+        with patch.object(checks, "_redirected", side_effect=lambda p: p.name == "cache"):
+            with self.assertRaises(ValueError):
+                checks.snapshot_scope(prior.directory)
 
     def test_search_is_preserved_and_only_chosen_ids_are_submitted(self):
         before = {p: p.read_bytes() for p in self.original.directory.rglob("*") if p.is_file()}
