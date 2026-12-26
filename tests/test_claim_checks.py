@@ -14,7 +14,7 @@ from litsearch.cli import _validate_args, build_parser, run
 from litsearch.evidence import apply_review_decisions, build_evidence_cards, review_template
 from litsearch.models import Record
 from litsearch.outputs import write_records_json
-from litsearch.quantities import readings
+from litsearch.quantities import QuantitySignal, classify_quantity_signal, readings
 from litsearch.topics import keyword_topic
 
 TEXT = "Model A accuracy was 82.1% on dataset D."
@@ -42,6 +42,72 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_unit_powers_are_not_interchangeable_with_the_base(self):
+        for suffix in ("h⁻¹", "h^-1", "h−1", "h-1", "μm⁻¹", "μm^{-1}", "s⁻²"):
+            with self.subTest(suffix=suffix):
+                sample = f"Reading 1.2 {suffix}."
+                base = "μm" if suffix.startswith("μm") else suffix[0]
+                self.assertFalse(readings(sample))
+                self.assertIs(classify_quantity_signal(sample), QuantitySignal.NEEDS_REVIEW)
+                self.assertIn("numeric_hint_not_in_evidence_quote",
+                              check("Reading 1.2 " + base, sample, "1.2", base)["issues"])
+        for raw, unit in (("0.3 MΩ", "MΩ"), ("0.3 m²", "m²"), ("0.3 g L⁻¹", "gL⁻¹")):
+            reading, = readings(raw)
+            self.assertEqual(reading.key, ("0.3", unit))
+
+    def test_repeating_one_exact_unit_does_not_lose_the_uncertainty(self):
+        for unit in ("mV", "kPa", "ms", "μm", "°C", "mg/L", "nm/cycle", "%"):
+            with self.subTest(unit=unit):
+                original = f"Reading 2.1 {unit} ± 0.1 {unit}."
+                self.assertIs(classify_quantity_signal(original), QuantitySignal.QUANTITATIVE)
+                result = check(f"Reading 2.1 ± 0.1 {unit}.", original, "2.1 ± 0.1", unit)
+                self.assertFalse(result["issues"], result)
+                match, = result["matches"]
+                self.assertEqual(original[match["start"]:match["end"]], f"2.1 {unit} ± 0.1 {unit}")
+                self.assertTrue(check(f"Reading 2.1 {unit}.", original, "2.1", unit)["issues"])
+        for source in ("2.1 mV ± 0.1 V", "2.1 mW ± 0.1 MW", "2.1 ms ± 0.1 s", "2.1% ± 0.1"):
+            with self.subTest(source=source):
+                self.assertFalse(readings(source))
+                self.assertIs(classify_quantity_signal(source), QuantitySignal.NEEDS_REVIEW)
+
+    def test_unambiguous_fractional_scores_keep_their_entire_value(self):
+        for label in ("准确率为", "F1-score was ", "F1 = ", "accuracy of ", "AUROC: ", "IoU ", "召回率达到"):
+            with self.subTest(label=label):
+                text = f"Model A {label}0.91 ± 0.02."
+                reading, = readings(text)
+                self.assertEqual(text[reading.start:reading.end], "0.91 ± 0.02")
+                self.assertIs(classify_quantity_signal(text), QuantitySignal.QUANTITATIVE)
+                self.assertFalse(check(text, text, "0.91±0.02", "not_applicable")["issues"])
+                self.assertTrue(check(text, text, "0.91", "not_applicable")["issues"])
+        self.assertIn("subject_or_condition_mismatch", check(
+            "Model A F1 was 0.91.", "Model A accuracy was 0.91.", "0.91", "not_applicable")["issues"])
+        for label in ("Model F1-2024", "Table 3A.", "in 2021", "Model A500W", "Figure 3 shows 0.91"):
+            self.assertFalse(readings(label))
+        self.assertEqual([r.key for r in readings("accuracy was 0.91%.")], [("0.91", "%")])
+        self.assertEqual([r.key for r in readings("0.91 ± 0.02 accuracy.")], [("0.91±0.02", "")])
+        for invalid in ("Accuracy = 0.91±", "F1=0.213.4", "precision = 0,81"):
+            self.assertIs(classify_quantity_signal(invalid), QuantitySignal.NEEDS_REVIEW)
+
+    def test_more_specific_metric_or_condition_requires_the_original_wording(self):
+        for claim, quote, value, unit in [
+            ("The synthetic titer was 12 g/L.", "The first synthetic reading was 12 g/L.", "12", "g/L"),
+            ("Test set accuracy was 82.1%.", "Accuracy was 82.1%.", "82.1", "%"),
+            ("Control group accuracy was 82.1%.", "Accuracy was 82.1%.", "82.1", "%"),
+        ]:
+            with self.subTest(claim=claim):
+                self.assertIn("unverified_qualifier", check(claim, quote, value, unit)["issues"])
+
+    def test_a_shared_trailing_unit_needs_review_but_statistics_have_distinct_meanings(self):
+        for text, quote, number, unit in [
+            ("Accuracy 92.1%.", "Accuracy was 82.1 and 92.1%, respectively.", "92.1", "%"),
+            ("Accuracy 0.81.", "Accuracy 0.81 and 0.92.", "0.81", "not_applicable"),
+            ("准确率为92.1%。", "两项准确率分别为82.1、92.1%。", "92.1", "%")
+        ]:
+            with self.subTest(quote=quote):
+                self.assertIn("ambiguous_attribution", check(text, quote, number, unit)["issues"])
+        for good, value in (("F1 = 0.91 and n = 20.", "0.91"), ("R² = 0.95 with p < 0.03.", "R² = 0.95")):
+            self.assertFalse(check(good, good, value, "not_applicable")["issues"])
+
     def test_reading_offsets_preserve_original_spelling(self):
         for amount in ("−2.1%", "≤ 82.1 %", "８２．１　％", "1.3×10⁻³ W", "0.05 mW", "1.1 ± 0.2 ms",
                        "52.1–82.1%", "10%–20%", "21 °C", "0.2 nm/cycle", "95% ± 1.2%", "−0.1‰", "8.1(2)%"):
@@ -69,6 +135,10 @@ class NumericBoundaryTests(unittest.TestCase):
         for claim, source in (
             ("Model A 82.1%.", "Model B 82.1%."), ("模型A准确率82.1%。", "模型B准确率82.1%。"),
             ("A组准确率82.1%。", "B组准确率82.1%。"), ("Dataset X 82.1%.", "Dataset Y 82.1%."),
+            ("model a 82.1%.", "model b 82.1%."), ("A模型 82.1%。", "B模型 82.1%。"),
+            ("模型-A 82.1%.", "模型-B 82.1%."), ("Model-X 82.1%.", "Model-Y 82.1%."),
+            ("ResNet-50 82.1%.", "ResNet-18 82.1%."), ("CIFAR-10 82.1%.", "CIFAR-100 82.1%."),
+            ("Validation F1 82.1%.", "Test F1 82.1%."),
             ("Test accuracy 82.1%.", "Validation accuracy 82.1%."), ("精确率为82.1%。", "召回率为82.1%。"),
             ("Control group 82.1%.", "Treatment group 82.1%."), ("测试集准确率82.1%。", "训练集准确率82.1%。"),
         ):

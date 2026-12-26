@@ -6,7 +6,7 @@ import json
 import re
 from collections import Counter
 
-from .quantities import normalize_scientific_text, reading_key, readings
+from .quantities import SCORE_METRICS, normalize_scientific_text, reading_key, readings
 
 
 def claim_id(record_hash: str, claim: dict) -> str:
@@ -25,6 +25,7 @@ ISSUE_TEXT = {
     "ambiguous_attribution": "有多组可能混淆的读数，请指明对象和原文片段",
     "invalid_attribution": "请用本条结论所引的证据卡和原句中唯一、完整的片段定位对象",
     "subject_or_condition_mismatch": "对象、组别、指标或条件不对应，回查结论和原句",
+    "unverified_qualifier": "原句未明确给出结论中的指标、组别或数据集划分",
     "unlinked_condition": "主要读数和其他读数分散在不同证据中，请拆开核对",
 }
 _UNSPECIFIED = {"not_reported", "not_applicable", "not_checked", "source_unavailable"}
@@ -35,25 +36,31 @@ _CONTEXT_FIELDS = (
 )
 # Explicit labels only. Do not infer ownership from word distance, especially
 # when the label is missing or there are several possible owners.
+_NAME = r"(?:[A-Z0-9][A-Za-z0-9_-]{0,35}|[a-z]|[a-z]{1,18}[-_]?\d{1,6})"
 _LABEL = re.compile(
-    r"(?:(?<![A-Za-z0-9_])(?P<en>(?i:model|group|dataset|device|sample|sensor|strain|condition))\s+"
-    r"|(?P<zh>模型|数据集|设备|样品|传感器|菌株|条件|组别)\s*)"
-    r"(?P<name>[A-Z0-9][A-Za-z0-9_-]{0,35})(?![A-Za-z0-9_%])"
-    r"|(?<![A-Za-z0-9_])(?P<group>[A-Z0-9]+)\s*组"
+    r"(?:(?<![A-Za-z0-9_])(?P<en>(?i:model|group|data[ -]?set|device|sample|sensor|strain|condition))"
+    r"(?:\s*[-_:]\s*|\s+)|(?P<zh>模型|数据集|设备|样品|传感器|菌株|条件|组别|组)\s*[-_:]?\s*)"
+    rf"(?P<name>{_NAME})(?![A-Za-z0-9_%]|\.\d)"
+    rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
 )
+_CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
+_OTHER_VALUE = r"[-+−]?(?:\d+\.\d+|\.\d+)"
+_LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
+_LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
+_RIGHT_VALUE = re.compile(rf"{_LIST_SEP}{_OTHER_VALUE}", re.I)
+_BETWEEN_VALUES = re.compile(_LIST_SEP, re.I)
 _ZH = {"模型": "model", "数据集": "dataset", "设备": "device", "样品": "sample",
-       "传感器": "sensor", "菌株": "strain", "条件": "condition", "组别": "group"}
+       "传感器": "sensor", "菌株": "strain", "条件": "condition", "组别": "group", "组": "group"}
 _QUALIFIERS = {
     "metric": {
-        "accuracy": r"\baccuracy\b|准确率", "precision": r"\bprecision\b|精确率|查准率",
-        "recall": r"\brecall\b|召回率|查全率", "f1": r"\bf1(?:[- ]score)?\b|F1分数",
+        **SCORE_METRICS,
         "titer": r"\btit(?:er|re)\b|效价", "yield": r"\byield\b|得率|收率",
         "productivity": r"\bproductivity\b|生产强度", "conversion": r"\bconversion\b|转化率",
     },
     "split": {
-        "test": r"\btest(?:ing)?[ -](?:set|split|data|accuracy|loss|score|performance)\b|测试集",
-        "validation": r"\bvalidation[ -](?:set|split|data|accuracy|loss|score|performance)\b|验证集",
-        "train": r"\btrain(?:ing)?[ -](?:set|split|data|accuracy|loss|score|performance)\b|训练集",
+        name: rf"\b{term}[ -](?:set|split|data|accuracy|precision|recall|F1|AUC|AUROC|loss|score|performance)\b|{zh}"
+        for name, term, zh in (("test", "test(?:ing)?", "测试集"), ("validation", "validation", "验证集"),
+                               ("train", "train(?:ing)?", "训练集"))
     },
     "arm": {"control": r"\bcontrol (?:group|arm)\b|对照组", "treatment": r"\btreatment (?:group|arm)\b|处理组|实验组"},
 }
@@ -61,9 +68,9 @@ _QUALIFIERS = {
 
 def _labels(text: str) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
-    for match in _LABEL.finditer(normalize_scientific_text(text)):
-        key = (match["en"] or _ZH.get(match["zh"], "group")).lower()
-        result.setdefault(key, set()).add(match["name"] or match["group"])
+    for match in _LABEL.finditer(text):
+        key = (match["en"] or _ZH[match["zh"] or match["suffix"]]).lower().replace(" ", "").replace("-", "")
+        result.setdefault(key, set()).add(match["name"] or match["prefix"])
     return result
 
 
@@ -96,13 +103,18 @@ def _excerpt(card: dict, attribution: dict, text: str) -> tuple[str, int] | None
     return fragment, start
 
 
-def _context_checks(text: str, quote: str, context: dict) -> tuple[list[str], list[str], bool]:
-    conflicts, unchecked = [], []
+def _context_checks(text: str, quote: str, context: dict, local: set) -> tuple[list, list, list, bool]:
+    conflicts, unchecked, missing = [], [], []
+    text, quote = normalize_scientific_text(text), normalize_scientific_text(quote)
     given, source = _labels(text), _labels(quote)
     ambiguous = any(len(labels) > 1 for group in (given, source) for labels in group.values())
     for kind, labels in given.items():
         if source.get(kind) != labels:
             conflicts.append(kind)
+    # Alphanumeric product/model codes can appear without a label. Require
+    # the same complete code, never a substring (for example X-10 vs X-100).
+    if set(_CODE.findall(text)) - set(_CODE.findall(quote)):
+        conflicts.append("identifier")
     for field, names in _QUALIFIERS.items():
         expected = {k for k, pattern in names.items() if re.search(pattern, text, re.I)}
         present = {k for k, pattern in names.items() if re.search(pattern, quote, re.I)}
@@ -110,6 +122,8 @@ def _context_checks(text: str, quote: str, context: dict) -> tuple[list[str], li
             ambiguous = True
         if expected and present and expected != present:
             conflicts.append(field)
+        if expected and not present:
+            missing.append(field)
         if field == "metric" and context.get("metric") in names and any(
                 labels and context["metric"] not in labels for labels in (expected, present)):
             conflicts.append(field)
@@ -130,12 +144,34 @@ def _context_checks(text: str, quote: str, context: dict) -> tuple[list[str], li
         # them as unchecked rather than asserting a semantic equivalence.
         values = readings(value)
         if values:
-            keys = {r.key for r in readings(quote)}
-            if any(r.key not in keys for r in values):
+            if any(r.key not in local for r in values):
                 conflicts.append(field)
         elif not _contains(quote, value):
             (conflicts if _contains(text, value) else unchecked).append(field)
-    return conflicts, unchecked, ambiguous
+    return conflicts, unchecked, missing, ambiguous
+
+
+def _dimension(key: tuple[str, str]) -> str:
+    value, unit = key
+    if unit:
+        return unit
+    if value.lower().startswith(("n", "p", "r")):
+        return "statistic:" + value[0].lower()
+    return "ratio" if ":" in value else "unitless"
+
+
+def _shared_value(text: str, values: list) -> bool:
+    """A bare neighbour in '0.81 and 0.92' or '82.1 and 92.1%' also needs an owner."""
+    for i, reading in enumerate(values):
+        start = values[i - 1].end if i else 0
+        end = values[i + 1].start if i + 1 < len(values) else len(text)
+        if (i and _dimension(values[i - 1].key) == "unitless" and reading.key[1]
+                and _BETWEEN_VALUES.fullmatch(text, start, reading.start)):
+            return True
+        if (_LEFT_VALUE.search(text[max(start, reading.start - 64):reading.start])
+                or _RIGHT_VALUE.match(text[reading.end:min(reading.end + 64, end)])):
+            return True
+    return False
 
 
 def check_quantities(text: str, context: dict, cards: list[dict], attribution: dict | None = None) -> dict:
@@ -159,9 +195,9 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
     claim = readings(text)
     unit = context["unit"].strip()
     primary = reading_key(context["value"], "" if unit == "not_applicable" else unit)
-    if primary not in {r.key for r in claim}:
-        issues.append("context_value_or_unit_not_in_claim")
     keys = {r.key for r in claim}
+    if primary not in keys:
+        issues.append("context_value_or_unit_not_in_claim")
     available = set()
     units = Counter()
     targets = []
@@ -169,9 +205,9 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
         values = readings(quote)
         local = {r.key for r in values}
         available.update(local)
-        units.update(r.key[1] for r in values)
+        units.update(_dimension(r.key) for r in values)
         if primary in local:
-            targets.append((quote, local))
+            targets.append((quote, local, values))
         for r in values:
             if r.key in keys:
                 result["matches"].append({"evidence_id": uid, "reading": r.text,
@@ -181,17 +217,21 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
         issues.append("context_value_or_unit_not_in_quote")
     if keys - available:
         issues.append("numeric_hint_not_in_evidence_quote")
-    if any(units[u] > 1 for _, u in keys) or any(n > 1 for n in Counter(r.key[1] for r in claim).values()):
+    if (any(units[_dimension(key)] > 1 for key in keys)
+            or any(n > 1 for n in Counter(_dimension(r.key) for r in claim).values())
+            or _shared_value(text, claim)):
         issues.append("ambiguous_attribution")
     if len(targets) == 1:
-        quote, local = targets[0]
+        quote, local, values = targets[0]
         if (keys & available) - local:
             issues.append("unlinked_condition")
-        conflicts, unchecked, ambiguous = _context_checks(text, quote, context)
-        if ambiguous and "ambiguous_attribution" not in issues:
+        conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local)
+        if (ambiguous or _shared_value(quote, values)) and "ambiguous_attribution" not in issues:
             issues.append("ambiguous_attribution")
         if conflicts:
             result["conflicting_fields"] = sorted(set(conflicts))
             issues.append("subject_or_condition_mismatch")
-        result["unchecked_fields"] = unchecked
+        if missing:
+            issues.append("unverified_qualifier")
+        result["unchecked_fields"] = sorted(set(unchecked + missing))
     return result
