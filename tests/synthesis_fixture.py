@@ -26,7 +26,7 @@ def read(path: Path):
 
 def fixture(root: Path, *, role="primary", reverse=False, claim="合成测试使用了独立验证集。",
             title="Machine learning validation example", doi="10.1234/synthetic-validation",
-            approved=True, subject="machine learning") -> Path:
+            approved=True, subject="machine learning", misstate_value=False) -> Path:
     """Exercise the real CLI. Do not use a live service, cache or personal review."""
     root.mkdir()
     source, review = root / "records.json", root / "decision.json"
@@ -49,9 +49,11 @@ def fixture(root: Path, *, role="primary", reverse=False, claim="合成测试使
     first, second = [card["id"] for card in included.evidence]
     payload = review_template([included], topic)
     context = dict.fromkeys(_REVIEW_CONTEXT_FIELDS, "not_applicable")
-    context.update(metric="other", value="82.1", unit="%", limitations="not_reported")
+    # The underlying quotation stays at 82.1% even for a mistaken decision.
+    value = "92.1" if misstate_value else "82.1"
+    context.update(metric="other", value=value, unit="%", limitations="not_reported")
     claims = [{"kind": "qualitative", "text": claim, "evidence_ids": [first]},
-              {"kind": "quantitative", "text": "合成测试的准确率为 82.1%。", "context": context, "evidence_ids": [second]}]
+              {"kind": "quantitative", "text": f"合成测试的准确率为 {value}%。", "context": context, "evidence_ids": [second]}]
     payload["decisions"][0].update(decision="include" if approved else "exclude", reviewer="Test reviewer",
                                    reason="Synthetic fixture only", claims=claims[::-1] if reverse else claims, role=role)
     save(review, payload)
@@ -63,7 +65,7 @@ def fixture(root: Path, *, role="primary", reverse=False, claim="合成测试使
     cli._validate_args(parser, args)
     with patch("litsearch.cli.verify_record", side_effect=verify), contextlib.redirect_stdout(io.StringIO()):
         counts = cli.run(args)
-    if counts["review_ready"] != int(approved):
+    if counts["review_ready"] != int(approved and not misstate_value):
         raise AssertionError((out / "review_claim_checks.csv").read_text(encoding="utf-8-sig"))
     return out
 

@@ -236,6 +236,50 @@ class DraftLinkTests(unittest.TestCase):
                 self.assertFalse(row["claim_ids"])
                 self.assertEqual(row["candidate_ids"], [self.uid])
 
+    def test_a_quantity_hold_survives_batch_order_and_clears_only_on_a_corrected_run(self):
+        from litsearch import synthesis
+
+        held = fixture(self.root / "held", misstate_value=True)
+        corrected = fixture(self.root / "corrected")
+        second = "10.1234/independent-benchmark"
+        other = fixture(self.root / "other", title="Independent machine learning benchmark", doi=second)
+        with (held / "review_claim_checks.csv").open(encoding="utf-8-sig", newline="") as handle:
+            valid, disputed = csv.DictReader(handle)
+        self.assertFalse(valid["issues"])
+        self.assertIn("numeric_hint_not_in_evidence_quote", disputed["issues"])
+        self.assertEqual([valid["review_status"], disputed["review_status"]], ["blocked_quantity"] * 2)
+        for name in ("review_ready.json", "review_references.ris", "review_references.bib",
+                     "review_references.xml", "review_materials.md"):
+            with self.subTest(file=name):
+                self.assertNotIn(DOI, (held / name).read_text(encoding="utf-8-sig"))
+                self.assertIn(DOI, (corrected / name).read_text(encoding="utf-8-sig"))
+
+        design = read(self.source / "review_ready.json")[0]["claims"][0]["claim_id"]
+        result = read(other / "review_ready.json")[0]["claims"][1]["claim_id"]
+        spec = save(self.root / "outline.json", outline(design, result))
+        self.doc.write_text(f"{CLAIM} [1]\n{CLAIM} [2]" + BIB + f"[2] DOI: {second}.", encoding="utf8")
+        for label, runs, restored in (("earlier", (held, other, self.source), False),
+                                      ("later", (self.source, other, held), False),
+                                      ("unresolved_copy", (self.source, other, held, corrected), False),
+                                      ("corrected_only", (self.source, other, corrected), True)):
+            with self.subTest(order=label):
+                catalog = load_catalog(list(runs))
+                a, b = claim_links.audit(self.doc, catalog)["sentences"]
+                self.assertEqual(a["claim_ids"], [self.uid] if restored else [])
+                self.assertEqual("withheld_source" in a["issues"], not restored)
+                self.assertEqual(b["claim_ids"], [result])
+                folder = self.root / ("export-" + label)
+                summary = synthesis.prepare(folder, runs=runs, outline_file=spec)
+                self.assertEqual(summary["cited_papers"], 2 if restored else 1)
+                for file in ("manuscript.md", "cited.bib"):
+                    content = (folder / file).read_text(encoding="utf8")
+                    self.assertEqual(DOI in content, restored)
+                    self.assertIn(second, content)
+                if summary["word"]:
+                    replay = claim_links.audit(folder / "manuscript.docx", catalog)
+                    self.assertEqual(replay["status"], "matched")
+                    self.assertEqual(set(replay["claim_index"]), {design, result} if restored else {result})
+
     def test_cli_exports_stable_links_to_approved_cards_and_distinguishes_suggestions(self):
         self.doc.write_text(CLAIM + " [1]\n" + CLAIM.replace("82.1", "78.2") + " [1]" + BIB, encoding="utf8")
         args = ["--document", str(self.doc), "--run", str(self.source), "--out-dir", str(self.out)]
