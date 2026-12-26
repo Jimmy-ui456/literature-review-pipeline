@@ -7,6 +7,7 @@ import json
 import re
 import sys
 from collections import Counter, OrderedDict, defaultdict
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
@@ -459,7 +460,12 @@ def run(document: Path, runs: list[Path], out: Path) -> dict:
             "已审结论", "doi", "pmid", "evidence_id", "审核批次", "来源", "页码", "区段",
             "原句起点", "原句终点", "原文指纹", "原句"])
         report["csv_sha256"] = digest(path)
-        (folder / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Keep the existing JSON layout without holding the whole encoded
+        # document in memory. Group encoder fragments to avoid tiny writes.
+        chunks = json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(report)
+        with (folder / "result.json").open("w", encoding="utf-8") as handle:
+            while batch := "".join(islice(chunks, 1024)):
+                handle.write(batch)
         folder.rename(out)
     return report
 
