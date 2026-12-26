@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import shutil
+import sys
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -123,6 +124,180 @@ class SelectedCheckTests(unittest.TestCase):
             rows = list(csv.DictReader(handle))
         self.assertEqual(len(rows), len(selection.choices))
         return result, urls, rows
+
+    def test_recheck_button_never_opens_a_network_confirmation(self):
+        form, tk = MagicMock(), MagicMock()
+        form.job = None
+        form.parent.get.return_value = str(self.root)
+        tk.filedialog.askdirectory.side_effect = ["", str(self.root)]
+        with patch.dict(sys.modules, {"tkinter": tk}):
+            window.SearchWindow._recheck(form)
+            form._submit.assert_not_called()
+            window.SearchWindow._recheck(form)
+        request = checks.SavedSelection(self.root)
+        form._submit.assert_called_once_with(request, False)
+        with patch.object(window, "_confirm", side_effect=AssertionError):
+            window.SearchWindow._submit(form, request, False)
+        args, options = form.worker.submit.call_args
+        self.assertEqual(args, (checks.run, request, self.root))
+        self.assertIs(options["online"], False)
+
+    def test_recheck_original_selection_replays_gap_without_using_old_answers(self):
+        gap = {**sample(2), "title": "A passive optical device"}
+        search_run = self.search([sample(1), gap, sample(3)])
+        book = checks.catalog(search_run.directory)
+        selected = book.select(c.number for c in book.choices if c.pmid != "1003")
+
+        def lookup(url, *, timeout):
+            if "ebi.ac.uk" in url and "fiber-2" in url:
+                return page(rows=[{**gap, "abstractText": "This photonic fiber is used in the optical device."}])
+            if "fiber-2" in url and "?" not in url:
+                return {"message": {"DOI": gap["doi"], "title": [gap["title"]]}}
+            return registry(url, timeout=timeout)
+
+        old, urls, _ = self.verify(selected, lookup)
+        folder = old.report.parent
+        path = folder / "run_manifest.json"
+        saved = read(path)
+        self.assertEqual(saved["selected_checks"]["recovered"], 1)
+        for row in saved["selected_checks"]["records"]:
+            row.update(status="metadata_conflict", label="BAD_OLD_ANSWER", abstract_check="")
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        for name in ("review_ready.json", "all_screened_records.json"):
+            (folder / name).write_text("BAD_OLD_ANSWER", encoding="utf-8")
+        checks_csv = folder / "selected_checks.csv"
+        body = checks_csv.read_text(encoding="utf-8-sig").replace("verified", "BAD_OLD_ANSWER")
+        self.assertIn("BAD_OLD_ANSWER", body)
+        checks_csv.write_text(body, encoding="utf-8-sig")
+        before = {p: p.read_bytes() for p in old.directory.rglob("*") if p.is_file()}
+        with patch.object(search, "HttpClient", side_effect=AssertionError("offline")):
+            plain = search.run(search.SnapshotReplay(search_run.directory, old.directory), self.root)
+            result = checks.run(checks.SavedSelection(old.directory), self.root)
+        self.assertEqual(before, {p: p.read_bytes() for p in old.directory.rglob("*") if p.is_file()})
+        self.assertEqual(read(plain.report.parent / "run_manifest.json")["counts"]["retained"], 2)
+        self.assertEqual(result.network, 0)
+        self.assertFalse((result.directory / "cache").exists())
+        report = result.report.parent
+        manifest = read(report / "run_manifest.json")
+        selected_report = manifest["selected_checks"]
+        self.assertEqual((selected_report["requests"], selected_report["maximum_requests"]), (0, 0))
+        self.assertEqual((selected_report["initial_retained"], selected_report["recovered"]), (2, 1))
+        self.assertEqual([c["number"] for c in selected_report["records"]], [c.number for c in selected.choices])
+        self.assertEqual(manifest["metadata_cache"]["disk_hits"], len(urls))
+        self.assertEqual(manifest["metadata_cache"]["network"], 0)
+        self.assertFalse(manifest["arguments"]["verify_online"])
+        self.assertEqual(manifest["offline_verification"]["started_at_utc"], saved["started_at_utc"])
+        self.assertIn("快照", self.detail(result))
+        self.assertNotIn("BAD_OLD_ANSWER", self.detail(result))
+        self.assertIn("补回 1", result.message)
+        records = {r["pmid"]: r for r in read(report / "literature_records.json")}
+        self.assertEqual(records["1003"]["identity_status"], "unverified")
+        self.assertEqual(records["1002"]["identity_status"], "verified")
+        self.assertTrue(any(c["eligible"] for c in records["1002"]["evidence"]))
+        self.assertEqual(read(report / "review_ready.json"), [])
+
+    def test_recheck_rejects_changed_selection_before_output_or_cache_use(self):
+        old, _, _ = self.verify(self.book.select([1, 2]))
+        replay = checks.SavedSelection(old.directory)
+        path = old.report.parent / "run_manifest.json"
+        original = path.read_bytes()
+        before = set(self.root.iterdir())
+        with patch.object(search, "HttpClient", side_effect=AssertionError), \
+                patch("litsearch.verification.MetadataStore.get", side_effect=AssertionError):
+            for change in ({"number": True}, {"number": 2}, {"number": 6},
+                           {"doi": "10.1234/wrong"}, {"pmid": "1007"}):
+                altered = json.loads(original)
+                altered["selected_checks"]["records"][0].update(change)
+                path.write_text(json.dumps(altered), encoding="utf-8")
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    checks.run(replay, self.root)
+            altered = json.loads(original)
+            altered["selected_checks"]["discovery_sha256"] = "0" * 64
+            path.write_text(json.dumps(altered), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                checks.run(replay, self.root)
+            path.write_bytes(original)
+            with self.assertRaises(ValueError):
+                checks.run(replay, self.root, online=True)
+            with self.assertRaises(ValueError):
+                checks.run(replay, old.directory)
+        self.assertEqual(before, set(self.root.iterdir()))
+
+    def test_recheck_rejects_substitution_of_another_valid_pick_from_the_same_search(self):
+        old, _, _ = self.verify(self.book.select([1, 2]))
+        path = old.report.parent / "run_manifest.json"
+        original = path.read_bytes()
+        saved = json.loads(original)
+        other = self.book.select([3]).choices[0]
+        saved["selected_checks"]["records"][1].update(number=3, doi=other.doi, pmid=other.pmid)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        replay = checks.SavedSelection(old.directory)
+        with self.assertRaises(ValueError):
+            replay.restore()
+        path.write_bytes(original)
+        table = old.report.parent / "selected_checks.csv"
+        table.write_text("编号,题名,DOI,PMID\n", encoding="utf-8-sig")
+        with self.assertRaises(ValueError):
+            replay.restore()
+
+    def test_recheck_refuses_network_paths_before_filesystem_access(self):
+        remote = Path("//files.invalid/archive/verify-old")
+        form = MagicMock()
+        form.job = None
+        form.parent.get.return_value = str(remote)
+        with patch.object(Path, "lstat", side_effect=AssertionError), \
+                patch.object(Path, "is_dir", side_effect=AssertionError):
+            window.SearchWindow._submit(form, checks.SavedSelection(self.original.directory), False)
+            form.worker.submit.assert_not_called()
+            with self.assertRaises(ValueError):
+                checks.run(checks.SavedSelection(remote), self.root)
+            with self.assertRaises(ValueError):
+                checks.run(checks.SavedSelection(self.original.directory), remote)
+
+    def test_recheck_requires_unexpired_snapshots_and_cannot_use_its_own_output(self):
+        old, _, _ = self.verify(self.choose(2))
+        replay = checks.SavedSelection(old.directory)
+        scope = checks.snapshot_scope(old.directory)
+        with patch("litsearch.verification.datetime", wraps=datetime) as clock, \
+                patch.object(search, "HttpClient", side_effect=AssertionError):
+            clock.now.return_value = scope.completed + timedelta(days=8)
+            result = checks.run(replay, self.root)
+        manifest = read(result.report.parent / "run_manifest.json")
+        self.assertEqual(manifest["metadata_cache"]["disk_hits"], 0)
+        self.assertGreater(manifest["metadata_cache"]["offline_misses"], 0)
+        self.assertEqual(manifest["counts"]["identity_verified"], 0)
+        self.assertEqual(manifest["counts"]["review_ready"], 0)
+        self.assertIn("快照", self.detail(result))
+        self.assertIn("没有可用的本地快照", self.detail(result))
+        with self.assertRaises(ValueError):
+            checks.run(checks.SavedSelection(result.directory), self.root)
+
+    def test_recheck_cannot_expand_the_scope_or_read_cache_after_a_changed_replay(self):
+        prior, _, _ = self.verify(self.choose(2))
+        replay = checks.SavedSelection(prior.directory)
+        selected, scope = replay.restore()
+        changed = replace(selected, choices=(replace(selected.choices[0], title="Changed after selection"),))
+        expanded = replace(scope, urls=scope.urls.union(self.choose(3).outgoing()))
+        with patch("litsearch.verification.MetadataStore.get", side_effect=AssertionError), \
+                patch.object(search, "HttpClient", side_effect=AssertionError):
+            for inputs in ((changed, scope), (selected, expanded)):
+                with patch.object(checks.SavedSelection, "restore", return_value=inputs), self.assertRaises(ValueError):
+                    checks.run(replay, self.root)
+
+    def test_recheck_with_a_broken_notice_response_keeps_the_other_pick_independent(self):
+        prior, urls, _ = self.verify(self.book.select([1, 2]))
+        reverse = next(url for url in urls if "updates" in url)
+        snapshot = prior.directory / "cache" / (hashlib.sha256(reverse.encode()).hexdigest() + ".json")
+        self.assertEqual(read(snapshot)["url"], reverse)
+        snapshot.write_text("{}", encoding="utf-8")
+        with patch.object(search, "HttpClient", side_effect=AssertionError):
+            result = checks.run(checks.SavedSelection(prior.directory), self.root)
+        manifest = read(result.report.parent / "run_manifest.json")
+        self.assertCountEqual([r["status"] for r in manifest["selected_checks"]["records"]],
+                              ["verified_updates_unknown", "verified"])
+        self.assertEqual(manifest["metadata_cache"]["offline_misses"], 1)
+        self.assertEqual(result.network, 0)
+        self.assertEqual(read(result.report.parent / "review_ready.json"), [])
 
     def test_offline_replay_rechecks_raw_snapshots_without_importing_old_decisions(self):
         prior, urls, _ = self.verify(self.choose(2))

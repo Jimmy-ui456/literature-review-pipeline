@@ -1,6 +1,8 @@
 """Explicit, small registry checks on a fresh replay of a public search."""
 from __future__ import annotations
 
+import csv
+import io
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
@@ -108,6 +110,10 @@ class Catalog:
 
 def snapshot_scope(folder: Path) -> SnapshotScope:
     """Restrict local rechecks by selected IDs and time. Never consume prior decisions or URLs."""
+    return _snapshot_inputs(folder)[0]
+
+
+def _snapshot_inputs(folder: Path) -> tuple[SnapshotScope, dict]:
     root = folder.absolute()
     cache, screen = root / "cache", root / "screen"
     manifest = screen / "run_manifest.json"
@@ -136,7 +142,7 @@ def snapshot_scope(folder: Path) -> SnapshotScope:
             if doi:
                 urls.update(crossref_urls(doi))
             urls.update(url for _, url in epmc_lookups(doi, pmid))
-        return SnapshotScope(cache, frozenset(urls), start, end)
+        return SnapshotScope(cache, frozenset(urls), start, end), saved
     except (OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
         raise ValueError("请选择由本人保存的完整选篇核验目录，包含 screen 和 cache。") from exc
 
@@ -254,10 +260,55 @@ def _comparison(choice: Choice, rec: Record, rows: list[dict]) -> list[str]:
     return list(dict.fromkeys(hints))[:8]
 
 
+def network_path(path: Path) -> bool:
+    return path.drive.startswith("\\\\") or str(path).startswith("//")
+
+
+def _check_pick_list(path: Path, choices: tuple[Choice, ...]) -> None:
+    """The original comparison sheet can veto a changed list, never supply IDs or decisions."""
+    try:
+        if _redirected(path) or not path.is_file():
+            raise ValueError
+        raw = read_bounded(path, 2 * 1024 * 1024, "oversize selection sheet")
+        rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        if next(rows, [])[:4] != ["编号", "题名", "DOI", "PMID"]:
+            raise ValueError
+        for row, choice in zip(rows, choices, strict=True):
+            if len(row) < 4 or (row[0], row[2], row[3]) != (str(choice.number), choice.doi, choice.pmid):
+                raise ValueError
+    except (OSError, ValueError, csv.Error) as exc:
+        raise ValueError("原选篇核验表缺失或与清单不符，请选择完整的原核验目录。") from exc
+
+
+@dataclass(frozen=True)
+class SavedSelection:
+    """Rebuild the original picks. The old result labels and abstracts are never inputs."""
+    folder: Path
+
+    def restore(self) -> tuple[Selection, SnapshotScope]:
+        if network_path(self.folder):
+            raise ValueError("请选择保存在本机的原选篇核验目录。")
+        scope, saved = _snapshot_inputs(self.folder)
+        original = saved["selected_checks"]
+        digest = original.get("discovery_sha256")
+        if not isinstance(saved.get("input"), dict) or saved["input"].get("sha256") != digest:
+            raise ValueError(_CHANGED)
+        picks = tuple((r.get("number"), r["doi"], r["pmid"]) for r in original["records"])
+        del saved, original
+        book = catalog(self.folder)
+        if book.search.capture != scope.directory.parent / "capture" or digest != book.source_sha256:
+            raise ValueError(_CHANGED)
+        selected = book.select(number for number, _, _ in picks)
+        if tuple((c.number, c.doi, c.pmid) for c in selected.choices) != picks:
+            raise ValueError(_CHANGED)
+        _check_pick_list(self.folder / "screen" / "selected_checks.csv", selected.choices)
+        return selected, scope
+
+
 @dataclass
 class SelectedChecks:
     selection: Selection
-    client: public_search.ConfirmedClient
+    client: public_search.ConfirmedClient | None
 
     def targets(self, merged: list[Record], candidates: list[Record], notices: list[Record]) -> list[Record]:
         # Compare the complete chosen set on a fresh replay before the very first request.
@@ -315,40 +366,51 @@ class SelectedChecks:
         _write_csv(out / "selected_checks.csv", rows, headers)
         if comparisons:
             _write_csv(out / "selected_comparison.csv", comparisons, _DETAILS)
-        detail = write_detail(out, records, rows, bool(comparisons))
-        return {"records": summary, "file": "selected_checks.csv", "requests": self.client.attempts,
+        detail = write_detail(out, records, rows, bool(comparisons), offline=self.client is None)
+        return {"records": summary, "file": "selected_checks.csv",
+                "requests": self.client.attempts if self.client is not None else 0,
+                "maximum_requests": self.client.total if self.client is not None else 0,
                 "detail": detail, "recovered": recovered, "initial_retained": len(candidates) - recovered,
-                "comparison_rows": len(comparisons),
-                "maximum_requests": self.client.total, "index_sha256": self.selection.search.index_hash,
+                "comparison_rows": len(comparisons), "index_sha256": self.selection.search.index_hash,
                 "discovery_sha256": self.selection.source_sha256}
 
 
-def run(selection: Selection, parent: Path, *, online: bool = False, cancelled: Event | None = None,
+def run(selection: Selection | SavedSelection, parent: Path, *, online: bool = False, cancelled: Event | None = None,
         progress: Callable[[str], None] = lambda _: None) -> public_search.Result:
-    if online is not True:
+    scope = None
+    if isinstance(selection, SavedSelection):
+        if online is not False:
+            raise ValueError("原选篇复核只能在本机使用。")
+        if network_path(parent):
+            raise ValueError("请在本机选择保存位置。")
+        selection, scope = selection.restore()
+    elif online is not True:
         raise ValueError("请先确认核验编号和联网范围。")
     target = _output_parent(str(parent)).resolve()
     original = selection.search.capture
     if original is None or target.is_relative_to(original.parent.resolve()):
         raise ValueError("请在原检索目录之外选择保存位置。")
-    if catalog(original).select(c.number for c in selection.choices) != selection:
+    if scope is None and catalog(original).select(c.number for c in selection.choices) != selection:
         raise ValueError(_CHANGED)
     stop = cancelled or Event()
-    directory = _destination(str(target), "verify")
+    directory = _destination(str(target), "recheck" if scope else "verify")
     progress("正在本机重放原始检索结果并核对选择…")
     discovery.execute(selection.search.plan(), directory / "capture", replay_dir=original,
                       online=False, preserve_failures=True, expected_index_hash=selection.search.index_hash)
-    client = public_search.ConfirmedClient(selection.outgoing(), stop, progress)
+    client = None if scope else public_search.ConfirmedClient(selection.outgoing(), stop, progress)
     counts = public_search._screen(directory, SelectedChecks(selection, client),
-                                   local_terms=selection.search.local_terms)
+                                   local_terms=selection.search.local_terms, snapshot_scope=scope)
     rows = counts["selected_checks"]["records"]
     verified = sum(r["status"] == "verified" for r in rows)
     prefix = "已停止后续请求。" if stop.is_set() else ""
-    if client.paused:
+    if client is not None and client.paused:
         prefix += "服务限流、拒绝访问或连续失败，已暂停相应来源。"
     added = counts["selected_checks"]["recovered"]
     recovery = f"补回 {added} 条待审候选。" if any(c.abstract_gap for c in selection.choices) else ""
-    message = (f"{prefix}已选 {len(rows)} 条，发起 {client.attempts} 次请求。"
+    attempts = counts["selected_checks"]["requests"]
+    if scope:
+        prefix = f"原选篇离线复核，读取 {counts['metadata_cache']['disk_hits']} 份有效快照。引用前请联网复查撤稿和更正。"
+    message = (f"{prefix}已选 {len(rows)} 条，发起 {attempts} 次请求。"
                f"通过书目核验 {verified} 条。\n{recovery}请查看每条的更新情况，仍需人工复核。")
     return public_search.Result(directory, directory / "screen" / counts["overview_file"], message,
-                                verified, len(rows), client.attempts, 0, counts["retained"])
+                                verified, len(rows), attempts, 0, counts["retained"])

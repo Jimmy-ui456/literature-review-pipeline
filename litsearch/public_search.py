@@ -876,8 +876,9 @@ def _screen(directory: Path, selection: SelectedChecks | None = None, *,
         "--email", "", "--ncbi-api-key", "", "--openalex-api-key", "",
     ]
     if selection is not None:
-        options.extend(["--verify-online", "--refresh-verification", "--network-retries", "0",
-                        "--verification-workers", "1"])
+        options.extend(["--network-retries", "0", "--verification-workers", "1"])
+        if snapshot_scope is None:
+            options.extend(["--verify-online", "--refresh-verification"])
     args = parser.parse_args(options)
     cli._validate_args(parser, args)
     return cli.run(args, selection=selection, previous_round=previous_round, local_terms=local_terms,

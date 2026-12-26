@@ -391,11 +391,14 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
     if snapshot_scope is not None and not (
         args.from_discovery and args.skip_download and args.skip_pdf_extraction
         and not (args.verify_online or args.refresh_verification or args.review_decisions
-                 or args.supplement_manifest or selection or collection)
+                 or args.supplement_manifest or collection)
+        and (selection is None or (selection.client is None
+                                   and selection.selection.outgoing().keys() == snapshot_scope.urls))
     ):
         raise ValueError("核验快照只用于公开检索的离线重放，不能同时联网或导入审核决定。")
     if selection is not None and not (
-        args.from_discovery and args.verify_online and args.refresh_verification
+        args.from_discovery and (snapshot_scope is not None or
+                                 (args.verify_online and args.refresh_verification and selection.client is not None))
         and args.skip_download and args.skip_pdf_extraction and args.verification_workers == 1
         and not (args.from_library or args.from_json or args.review_decisions or args.supplement_manifest)
     ):
@@ -766,7 +769,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         if failed_outputs:
             raise RuntimeError("有输出文件生成失败，见 events.jsonl")
         manifest["metadata_cache"] = store.stats()
-        if selection is not None:
+        if selection is not None and selection.client is not None:
             stats = manifest["metadata_cache"]
             stats["not_sent"] = stats["network"] - selection.client.attempts
             stats["network"] = selection.client.attempts
