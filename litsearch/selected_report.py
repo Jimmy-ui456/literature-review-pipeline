@@ -169,17 +169,19 @@ def _article(record: Record, row: dict, index: int) -> str:
 {_lookup(record)}{_fields(record)}</article>"""
 
 
-def write_detail(out: Path, records: list[Record], rows: list[dict], compare: bool) -> str:
+def write_detail(out: Path, records: list[Record], rows: list[dict], compare: bool, *, offline: bool = False) -> str:
     """The overview stays free of paper text. No abstracts, local paths or raw diagnostics here."""
     links = "".join(f'<a href="#item-{i}">编号 {r["编号"]}</a>' for i, r in enumerate(rows, 1)) if len(rows) > 1 else ""
     articles = "".join(_article(r, row, i) for i, (r, row) in enumerate(zip(records, rows, strict=True), 1))
     extra = '<a href="selected_comparison.csv">差异明细</a>' if compare else ""
+    reminder = ("<p>本次只用原选篇的本地快照复核，没有联网。引用前请联网复查撤稿和更正。</p>"
+                if offline else "")
     page = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>选篇核验对照单</title><style>{_STYLES}</style></head>
 <body><main id="top"><nav><a href="review_overview.html">← 返回复核首页</a><span>本次选了 {len(rows)} 条</span></nav>
-<h1>选篇核验对照单</h1>
+<h1>选篇核验对照单</h1>{reminder}
 <p>先看“待核对”字段，再查原文和通知。书目匹配后仍需人工复核。</p>
 <p><small>“未提供”表示本栏没有可展示的值。反向查询只查指向原文的更新通知，即使返回零条也要检查其他来源。</small></p>
 <div class="links">{links}</div>{articles}

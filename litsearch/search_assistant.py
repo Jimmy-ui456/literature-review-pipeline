@@ -941,8 +941,11 @@ class SearchWindow:
         self.read.pack(side="right", padx=(10, 0))
         self.verify = self._button(links, "选篇核验…", self._verify)
         self.verify.pack(side="right")
+        self._button(links, "重核原选篇…", self._recheck).pack(side="right", padx=(10, 10))
         self.more = self._button(links, "再查一页…", lambda: self._saved(True, advance=True))
-        self.more.pack(side="right", padx=(0, 10))
+        self.more.pack(side="right")
+        for button in links.winfo_children():
+            button.configure(width=0)
         root.update_idletasks()
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight() - 30)
         self.terms.focus_set()
@@ -1034,6 +1037,17 @@ class SearchWindow:
         self._status("正在本机核对原始响应并合并初筛，不联网…")
         self._start(self.worker.submit(search_collection.run, folders, Path(target)), False)
 
+    def _recheck(self):
+        from tkinter import filedialog
+        if self.job is not None:
+            return
+        folder = filedialog.askdirectory(parent=self.root, mustexist=True,
+                                         title="选择原选篇核验目录（verify-…），仅用 7 天内的本地快照重核原选篇")
+        if folder:
+            self._submit(selected_checks.SavedSelection(Path(folder)), False)
+        else:
+            self._status("已取消重核，没有联网。")
+
     def _saved(self, online, *, advance=False, snapshots=False):
         from tkinter import filedialog
         if self.job is not None:
@@ -1103,6 +1117,9 @@ class SearchWindow:
         if not self.parent.get().strip():
             self._choose()
         parent = self.parent.get()
+        if isinstance(query, selected_checks.SavedSelection) and selected_checks.network_path(Path(parent)):
+            self._status("请在本机选择保存位置。", _ERROR)
+            return
         if not parent.strip() or not Path(parent).is_dir():
             self._status("请先选择保存结果的文件夹。", _ERROR)
             return
@@ -1115,6 +1132,8 @@ class SearchWindow:
             run, status = access_batch.run, "正在核对选择并准备获取开放全文…"
         elif isinstance(query, selected_checks.Selection):
             run, status = selected_checks.run, "正在准备选篇核验…"
+        elif isinstance(query, selected_checks.SavedSelection):
+            run, status = selected_checks.run, "正在本机重核原选篇，不联网…"
         else:
             run, status = public_search.run, "正在准备检索…" if online else "正在核对本地快照，不联网…"
         self.stop.clear()
@@ -1174,7 +1193,7 @@ class SearchWindow:
         for control in self.controls:
             control.configure(state="normal")
         if self.result:
-            label = "查看核验结果" if self.result.directory.name.startswith("verify-") else "查看初筛结果"
+            label = "查看核验结果" if self.result.directory.name.startswith(("verify-", "recheck-")) else "查看初筛结果"
             if self.result.directory.name.startswith("reading-"):
                 label = "查看阅读清单"
             elif self.result.directory.name.startswith("shelf-"):
