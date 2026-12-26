@@ -17,6 +17,7 @@ import stat
 import sys
 import tempfile
 
+from .access_checks import safe_for_discovery
 from .article_ids import IdentifierIssue, valid_orcid
 from .core import article_number, citation_conflicts, doi_url, norm_title, registry_label, standard_numbers, title_key
 from .discovery import (_decode_json, _doi, _epmc_id, _is_doi_seed_observation,
@@ -147,6 +148,63 @@ def _record(payload: dict) -> tuple[Record, list[str]]:
     record = Record.from_dict(vars(record))
     record.clear_derived_fields()
     return record, ids
+
+
+def _reference_year_match(candidate, prepared, links):
+    """Keep only independently usable MED queries, never import a brief reference."""
+    years = candidate["conflicts"]["pubYear"]
+    if (not prepared or len(prepared) == len(links) or not isinstance(years, list) or len(years) != 2
+            or {type(y) for y in years} != {int, str}):
+        return False
+    # Each saved capture numbers its requests independently.
+    batched = "batch" in candidate["observations"][0]
+    for obs in candidate["observations"]:
+        if (not obs.get("request_id") or ("batch" in obs) != batched
+                or (batched and (type(obs["batch"]) is not int or obs["batch"] < 1))):
+            return False
+    identifiers = set(candidate["identifiers"])
+    expected, requests = None, set()
+    for record, ids, link in prepared:
+        obs = link["observation"]
+        route, item = obs["route"], obs["payload"]
+        year = item.get("pubYear")
+        if (route.get("provider") != "europepmc" or route.get("kind") != "query"
+                or not isinstance(route.get("query"), str) or not route["query"].strip()
+                or item.get("source") != "MED" or not record.pmid or item.get("pmid") != item.get("id")
+                or set(ids) != identifiers or candidate["candidate_id"] not in ids
+                or "Journal Article" not in record.publication_types or not safe_for_discovery(record)
+                or not re.fullmatch(r"[1-9][0-9]{3}", year or "") or year not in years or int(year) not in years):
+            return False
+        info = item.get("journalInfo", {})
+        journal = info.get("journal", {})
+        fields = {k: item.get(k) for k in ("source", "id", "title", "authorString", "pageInfo")}
+        fields.update(volume=info.get("volume"), journalAbbreviation=journal.get("medlineAbbreviation"))
+        if any(not isinstance(v, str) or not v.strip() for v in fields.values()):
+            return False
+        for key, data in (("issue", info), ("issn", journal), ("essn", journal)):
+            if not isinstance(data.get(key, ""), str):
+                return False
+            if data.get(key):
+                fields[key] = data[key]
+        fields.update(match="Y", citationType="JOURNAL ARTICLE", pubYear=int(year))
+        if expected and fields != expected:
+            return False
+        expected = fields
+        requests.add((obs.get("batch"), obs["request_id"]))
+    for link in links:
+        if "unresolved_reason" not in link:
+            continue
+        obs = link["observation"]
+        route, item = obs["route"], obs["payload"]
+        seed, order, depth = route.get("seed"), item.get("citedOrder"), route.get("depth")
+        if ((obs.get("batch"), obs["request_id"]) in requests or route.get("provider") != "europepmc"
+                or route.get("kind") != "references" or route.get("direction") != "backward"
+                or type(depth) is not int or depth < 1 or not isinstance(seed, dict) or set(seed) != {"source", "id"}
+                or seed["source"] != "MED" or seed["id"] == expected["id"] or not _epmc_id("MED", seed["id"])
+                or type(order) is not int or order < 1 or type(item.get("pubYear")) is not int
+                or item != dict(expected, citedOrder=order)):
+            return False
+    return True
 
 
 def _equivalent_doi_conflict_fields(observations, candidate_links, identifiers, conflicts, prepared):
@@ -799,7 +857,9 @@ def _convert_result(data: dict, source: str, digest: str, *, held_ids: set[str] 
                 computed[prefix.rstrip(":")] = sorted(values)
         candidate_meta["computed_conflicts"] = computed
         effective_conflicts = conflicts.copy()
-        if not computed and _open_index_display_match(candidate, prepared):
+        if not computed and (_open_index_display_match(candidate, prepared)
+                             or (not unresolved_alert and set(conflicts) == {"pubYear"}
+                                 and _reference_year_match(candidate, prepared, candidate_links))):
             candidate_meta["provider_representation_fields"] = sorted(conflicts) or ["authors"]
             effective_conflicts.clear()
         elif ("source" in conflicts and set(computed) <= {"year"}
