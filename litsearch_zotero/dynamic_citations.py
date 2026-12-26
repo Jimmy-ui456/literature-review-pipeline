@@ -414,6 +414,22 @@ def set_preferences(members: dict[str, bytes], style: str) -> None:
         members["_rels/.rels"] = xml_bytes(rels)
 
 
+_LATER_SECTION = re.compile(
+    r"^(?:(?:Appendix|Appendices|Acknowledg(?:e?ments?)?|Supplement(?:ary|al|s)?|Supporting\s+Information)\b"
+    r"|附录|致谢|补充材料|补充信息)", re.I)
+
+
+def _starts_section(paragraph) -> bool:
+    """Check the whole visible paragraph before removing a reference-list tail."""
+    styles = paragraph.xpath("./w:pPr/w:pStyle/@w:val", namespaces=NS)
+    if any(re.match(r"heading|标题", style, re.I) for style in styles):
+        return True
+    # Outline levels 0–8 denote headings even with a custom style. 9 is body text.
+    if any(level != "9" for level in paragraph.xpath("./w:pPr/w:outlineLvl/@w:val", namespaces=NS)):
+        return True
+    return any(_LATER_SECTION.match(line.lstrip()) for line in paragraph_text(paragraph).splitlines())
+
+
 def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> dict:
     et = xml_module()
     if output.suffix.lower() != ".docx":
@@ -493,10 +509,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         if any(x.tag not in {f"{{{W}}}p", f"{{{W}}}sectPr"} for x in following):
             raise ValueError("Reference-list tail contains non-paragraph content")
         for paragraph in following:
-            text = paragraph_text(paragraph).strip()
-            styles = paragraph.xpath("./w:pPr/w:pStyle/@w:val", namespaces=NS)
-            if any(re.match(r"heading|标题", s, re.I) for s in styles) or re.match(
-                    r"^(?:Appendix|Acknowledg|Supplement|附录|致谢)\b", text, re.I):
+            if _starts_section(paragraph):
                 raise ValueError("Reference-list tail contains another section; do not replace it automatically")
         for child in following:
             if child.tag != f"{{{W}}}sectPr":
