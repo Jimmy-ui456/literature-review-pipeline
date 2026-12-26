@@ -1,0 +1,309 @@
+"""Read-only links from visible draft sentences to rechecked, approved claims."""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .citation_numbers import BRACKETS, bracket_matches, rendered_numbers, trim_doi_punctuation
+from .claim_checks import ISSUE_TEXT, check_quantities
+from .core import norm_doi
+from .engineering import DOI_RE, NS, _document_input, digest, split_document, text_digest
+from .outputs import _write_csv
+from .quantities import QuantitySignal, classify_quantity_signal, readings
+from .synthesis_sources import Catalog, load_catalog
+
+_PMID = re.compile(r"(?i)(?<![A-Za-z])PMID\s*[:：]?\s*([1-9][0-9]{0,9})(?!\d)")
+_BOUNDARY = re.compile(r"[。！？]|[.!?](?=\s|\[|$)")
+_SPACE = re.compile(r"\s*")
+_TERMINAL = re.compile(r"[。.]$")
+_HINTS = {
+    **ISSUE_TEXT,
+    "missing_citation": "未找到本句的方括号引文",
+    "invalid_citation_group": "编号组合无效，未采用部分编号",
+    "undefined_citation": "参考文献表中缺少此编号",
+    "identifier_missing": "请补充可核对的 DOI 或 PMID",
+    "ambiguous_reference": "同一编号存在多个来源或同一来源重复编号",
+    "unapproved_source": "所引来源未在当前已审核材料中找到",
+    "source_mismatch": "已审原句与本句引用的文献不对应",
+    "wording_changed": "本句与所引文献的已审结论不完全相同，核对改写和限定条件",
+    "ambiguous_claim": "可能对应多条已审结论，请人工确认",
+    "multiple_sources": "同一句对应多篇已审文献，请逐篇确认读数归属和条件是否可比",
+    "withheld_source": "其他审核批次有冲突、排除或出版更新提示",
+    "citation_position": "引文位于句中或句首，请核对其所指范围",
+    "word_fields_uncertain": "动态引文、修订或隐藏文字需要在 Word 中核对",
+}
+
+
+def _wording(text: str) -> str:
+    return _TERMINAL.sub("", " ".join(text.split())).rstrip()
+
+
+def _sentences(paragraph: str):
+    """Keep trailing citations with the preceding sentence, before or after the full stop."""
+    start = 0
+    for boundary in _BOUNDARY.finditer(paragraph):
+        if boundary.start() < start:
+            continue
+        end = boundary.end()
+        while marker := BRACKETS.match(paragraph, _SPACE.match(paragraph, end).end()):
+            end = marker.end()
+        if end > boundary.end() and paragraph[end:end + 1] in (".", "。"):
+            end += 1
+        if text := paragraph[start:end].strip():
+            yield text
+        start = end
+    if text := paragraph[start:].strip():
+        yield text
+
+
+def _identifiers(entry: str) -> set[str]:
+    result = {"pmid:" + match[1] for match in _PMID.finditer(entry)}
+    for raw in DOI_RE.findall(entry):
+        if doi := norm_doi(trim_doi_punctuation(raw)):
+            result.add("doi:" + doi)
+    return result
+
+
+def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[str]) -> tuple:
+    """Remove only recognizable markers. Never borrow a citation from another sentence."""
+    cited, markers, issues = [], [], []
+    end = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal end
+        display = match[0]
+        try:
+            numbers = rendered_numbers(display)
+        except ValueError:
+            markers.append(display)
+            issues.append("invalid_citation_group")
+            return " "
+        if numbers:
+            for n in numbers:
+                if n not in references:
+                    issues.append("undefined_citation")
+                elif n in duplicate:
+                    issues.append("ambiguous_reference")
+                elif not references[n]:
+                    issues.append("identifier_missing")
+                else:
+                    cited.append(references[n])
+        else:
+            parts = [s.strip() for s in re.split("[;；]", display[1:-1])]
+            keys = [norm_doi(s) or ("pmid:" + m[1] if (m := _PMID.fullmatch(s)) else "") for s in parts]
+            if not any(keys):
+                return display
+            if any(not k for k in keys):
+                issues.append("identifier_missing")
+            else:
+                cited.extend([{k if k.startswith("pmid:") else "doi:" + k} for k in keys])
+        if end and sentence[end:match.start()].strip():
+            issues.append("citation_position")
+        end = match.end()
+        markers.append(display)
+        return " "
+
+    parts, last = [], 0
+    for match in bracket_matches(sentence):
+        parts.extend((sentence[last:match.start()], replace(match)))
+        last = match.end()
+    parts.append(sentence[last:])
+    body = "".join(parts).strip()
+    if end and _wording(sentence[end:]):
+        issues.append("citation_position")
+    return body, markers, cited, issues
+
+
+class _Index:
+    def __init__(self, catalog: Catalog):
+        self.claims = catalog.claims
+        self.by_source = defaultdict(set)
+        self.by_text = defaultdict(set)
+        for uid, claim in self.claims.items():
+            self.by_text[_wording(claim.text)].add(uid)
+            if doi := norm_doi(claim.paper["doi"]):
+                self.by_source["doi:" + doi].add(uid)
+            if pmid := claim.paper["pmid"]:
+                self.by_source["pmid:" + pmid].add(uid)
+
+    def inspect(self, sentence: str, references: dict, duplicate: set, word_issues: list) -> dict | None:
+        body, markers, cited, issues = _citations(sentence, references, duplicate)
+        exact = self.by_text.get(_wording(body), set())
+        has_reading = bool(readings(body)) or classify_quantity_signal(body) != QuantitySignal.NONE
+        if not markers:
+            if not exact and not has_reading:
+                return None
+            issues.append("missing_citation")
+        if word_issues:
+            issues.append("word_fields_uncertain")
+        associated, candidates = set(), set()
+        for identifiers in cited:
+            sources = [self.by_source.get(k, set()) for k in identifiers]
+            ids = set.intersection(*sources)
+            if len({i.split(":", 1)[0] for i in identifiers}) != len(identifiers):
+                issues.append("ambiguous_reference")
+            matches = ids & exact
+            if not matches:
+                if not ids:
+                    issues.append("unapproved_source")
+                if exact:
+                    issues.append("source_mismatch")
+                elif ids:
+                    issues.append("wording_changed")
+                numeric = {uid for uid in ids if self.claims[uid].data["kind"] == "quantitative"}
+                candidates.update((numeric if has_reading else set()) or ids)
+            elif len(matches) > 1:
+                issues.append("ambiguous_claim")
+                candidates.update(matches)
+            else:
+                uid, = matches
+                if self.claims[uid].caution:
+                    issues.append("withheld_source")
+                if uid in associated:
+                    issues.append("ambiguous_reference")
+                associated.add(uid)
+        # The same words in two studies do not establish that one number
+        # describes both populations, or that their conditions are comparable.
+        if len(associated) > 1:
+            issues.append("multiple_sources")
+        if issues:
+            candidates.update(associated or exact)
+            associated.clear()
+        if len(candidates) > 1 and "multiple_sources" not in issues:
+            issues.append("ambiguous_claim")
+        detail = {}
+        if len(candidates) == 1:
+            claim = self.claims[next(iter(candidates))]
+            if claim.caution:
+                issues.append("withheld_source")
+            data = claim.data
+            if data["kind"] == "quantitative":
+                detail = check_quantities(body, data["context"], data["evidence"], data.get("attribution"))
+                issues.extend(detail.pop("issues"))
+        return {"text": sentence, "markers": markers, "sources": [sorted(group) for group in cited],
+                "status": "needs_review" if issues else "matched", "issues": list(dict.fromkeys(issues)),
+                "claim_ids": sorted(associated), "candidate_ids": sorted(candidates)[:5],
+                "candidate_count": len(candidates), **detail}
+
+
+def _claim_entry(claim) -> dict:
+    """Store source locations once even if a claim occurs repeatedly in a long draft."""
+    cards = []
+    for card in claim.data["evidence"]:
+        cards.append({k: card[k] for k in ("id", "source_kind", "source_text_sha256", "section", "pages",
+                                             "start", "end") if k in card})
+    return {"record_key": claim.key, "review_runs": claim.runs, "evidence": cards,
+            "readings": claim.data.get("quantity_check", {}).get("matches", [])}
+
+
+def audit(document: Path, catalog: Catalog) -> dict:
+    word_issues = []
+
+    def inspect_word(xml, root):
+        codes = "".join(t.text or "" for t in root.findall(".//w:instrText", NS))
+        codes += "".join(t.get("{" + NS["w"] + "}instr", "") for t in root.findall(".//w:fldSimple", NS))
+        if any(root.find(".//w:" + name, NS) is not None for name in ("del", "ins", "vanish", "moveFrom")):
+            word_issues.append("revisions_or_hidden_text")
+        if "EN.CITE" in codes:
+            word_issues.append("endnote_fields_require_review")
+        if "ZOTERO_" in codes:
+            from litsearch_zotero.dynamic_citations import _verify_root, parse_xml
+            fields = _verify_root(parse_xml(xml))
+            if not fields["numeric_correspondence_verified"] or fields["coverage_warnings"]:
+                word_issues.extend(fields["errors"] + fields["coverage_warnings"] or ["verify_zotero_numbers"])
+
+    paragraphs, checksum = _document_input(document, fingerprint=True, inspect_word=inspect_word)
+    if document.suffix.lower() == ".md":
+        paragraphs = [html.unescape(re.sub(r"\\([_\W])", r"\1", p)) for p in paragraphs]
+    body, refs, errors = split_document(paragraphs)
+    # Explicit DOI/PMID markers work without a numbered bibliography.
+    if errors == ["bibliography_heading_missing"]:
+        errors.clear()
+    references = {n: _identifiers(entry) for n, entry in refs.items()}
+    uses = Counter(k for keys in references.values() for k in keys)
+    duplicate = {n for n, ids in references.items() if any(uses[k] > 1 for k in ids)}
+    duplicate.update(e.partition(":")[2] for e in errors if e.startswith("duplicate_reference_number:"))
+    index = _Index(catalog)
+    rows, unassessed = [], 0
+    for p, paragraph in enumerate(body, 1):
+        for n, sentence in enumerate(_sentences(paragraph), 1):
+            result = index.inspect(sentence, references, duplicate, word_issues)
+            if result is None:
+                unassessed += 1
+                continue
+            rows.append({"paragraph": p, "sentence": n, "paragraph_sha256": text_digest(paragraph), **result})
+    flagged = sum(bool(row["issues"]) for row in rows)
+    linked = {uid for row in rows for uid in row["claim_ids"]}
+    return {"schema_version": 1, "scientific_approval": False, "scope": "main_body_visible_text",
+            "document_sha256": checksum, "runs": catalog.runs, "document_issues": errors + word_issues,
+            "status": "needs_review" if flagged or errors or word_issues or not rows else "matched",
+            "counts": {"matched": len(rows) - flagged, "needs_review": flagged, "unassessed": unassessed},
+            "claim_index": {uid: _claim_entry(catalog.claims[uid]) for uid in sorted(linked)},
+            "sentences": rows}
+
+
+def _rows(report, catalog):
+    for row in report["sentences"]:
+        base = {"paragraph": row["paragraph"], "sentence": row["sentence"], "status": row["status"],
+                "引用": " ".join(row["markers"]), "正文": row["text"], "issues": " | ".join(row["issues"]),
+                "核对提示": "，".join(_HINTS[k] for k in row["issues"])}
+        for uid in row["claim_ids"] or row["candidate_ids"] or [""]:
+            if not uid:
+                yield base
+                continue
+            claim = catalog.claims[uid]
+            for card in claim.data["evidence"]:
+                yield {**base, "claim_id": uid if row["claim_ids"] else "",
+                       "候选编号": uid if row["candidate_ids"] else "", "已审结论": claim.text,
+                       "doi": claim.paper["doi"], "pmid": claim.paper["pmid"], "evidence_id": card["id"],
+                       "审核批次": ",".join(map(str, claim.runs)), "区段": card.get("section", ""),
+                       "原句起点": card["start"], "原句终点": card["end"],
+                       "原文指纹": card["source_text_sha256"],
+                       "来源": card["source_kind"], "页码": ",".join(map(str, card.get("pages", []))),
+                       "原句": card["quote"]}
+
+
+def run(document: Path, runs: list[Path], out: Path) -> dict:
+    if out.exists() or out.is_symlink() or any(out.resolve().is_relative_to(p.resolve()) for p in runs):
+        raise ValueError("请在输入目录外使用尚不存在的新输出目录")
+    catalog = load_catalog(runs)
+    report = audit(document, catalog)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent, prefix=".links-") as temp:
+        folder = Path(temp) / "report"
+        folder.mkdir()
+        path = folder / "claim_links.csv"
+        _write_csv(path, _rows(report, catalog), [
+            "paragraph", "sentence", "status", "引用", "正文", "issues", "核对提示", "claim_id", "候选编号",
+            "已审结论", "doi", "pmid", "evidence_id", "审核批次", "来源", "页码", "区段",
+            "原句起点", "原句终点", "原文指纹", "原句"])
+        report["csv_sha256"] = digest(path)
+        (folder / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        folder.rename(out)
+    return report
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="离线核对正文与已审结论的逐句关联，不改稿件，不评定科学支持度")
+    parser.add_argument("--run", type=Path, action="append", required=True, help="已审核的主管线输出目录，可重复")
+    parser.add_argument("--document", type=Path, required=True, help="现有 DOCX、Markdown 或 TXT 稿件")
+    parser.add_argument("--out-dir", type=Path, required=True, help="新的核对结果目录")
+    args = parser.parse_args(argv)
+    try:
+        report = run(args.document, args.run, args.out_dir)
+    except (ValueError, OSError) as exc:
+        print(f"正文核对未完成。{exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({**report["counts"], "status": report["status"], "scientific_approval": False,
+                      "report": str((args.out_dir / "claim_links.csv").resolve())}, ensure_ascii=False))
+    return 0 if report["status"] == "matched" else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

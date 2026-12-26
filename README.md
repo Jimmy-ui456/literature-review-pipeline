@@ -108,6 +108,8 @@ python -m litsearch --topic pantothenate --source europepmc --out-dir outputs/pa
 
 ## 输出与人审
 
+已有综述稿和完整审核目录时，可用 `python -m litsearch.claim_links` [逐句核对引文与证据](docs/CLAIM_LINKS.md)。核对报告另存，保留原稿。
+
 先打开输出目录中的 `review_overview.html`。这张离线总览页会列出需要暂停引用、补做核验和回查原文的数量，点击链接就能打开对应清单。请保留整个输出目录。通过 `--from-discovery` 导入独立关键词检索时，`query_coverage.csv` 还会告诉你每个词和来源带来了多少候选。有导入异常时，另看 `import_issues.csv`。
 
 打开 `review_queue.csv`，按“建议操作”处理。先核查撤稿和更正，再读可复核的原文，最后抽查未保留记录。更改清单不会批准引用。操作示例见[从专业词到人工复核](docs/REVIEW_QUICKSTART.md)。

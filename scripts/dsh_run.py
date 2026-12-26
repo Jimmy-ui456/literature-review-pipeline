@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINTS = (
     "litsearch", "litsearch.discovery", "litsearch.discovery_bridge", "litsearch.engineering",
     "litsearch.document_parse", "litsearch.screening_benchmark", "litsearch.service_probe",
+    "litsearch.claim_links",
     "litsearch_zotero.dynamic_citations", "litsearch_zotero.word_plugin",
 )
 

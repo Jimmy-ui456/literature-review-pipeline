@@ -52,6 +52,7 @@ MODULES = (
     "litsearch/review_overview.py", "litsearch/screening_sheet.py", "litsearch/screening_report.py",
     "litsearch/reading_groups.py",
     "litsearch/evidence.py", "litsearch/claim_checks.py",
+    "litsearch/claim_links.py", "litsearch/synthesis_sources.py",
     "litsearch/quantities.py", "litsearch/citation_numbers.py", "litsearch/pdf_notation.py",
     "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
     "litsearch/pubmed_text.py",

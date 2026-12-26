@@ -12,6 +12,7 @@ DSH_REQUIRED = {*DSH_FILES, "LICENSE", "README.md", "pyproject.toml", "docs/DEEP
                 "litsearch/cli.py", "litsearch/document_parse.py", "litsearch/discovery.py",
                 "litsearch/discovery_bridge.py", "litsearch/service_probe.py", "litsearch/engineering.py",
                 "litsearch/citation_numbers.py", "litsearch/quantities.py", "litsearch/claim_checks.py",
+                "litsearch/claim_links.py", "litsearch/synthesis_sources.py",
                 "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py",
                 *(f"litsearch/profiles/{p}.json" for p in ("pantothenate", "lysine", "glutathione")),
                 *(f"skills/{skill}/{member}" for skill in DSH_SKILLS for member in ("SKILL.md", "references/workflows.md"))}
@@ -270,6 +271,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
                       "litsearch/evidence_diff.py",
                       "litsearch/evidence.py", "litsearch/quantities.py", "litsearch/citation_numbers.py",
                       "litsearch/claim_checks.py",
+                      "litsearch/claim_links.py", "litsearch/synthesis_sources.py",
                       "litsearch/models.py", "litsearch/net.py", "litsearch/outputs.py", "litsearch/pdfs.py",
                       "litsearch/pdf_identity.py", "litsearch/pdf_notation.py",
         "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
