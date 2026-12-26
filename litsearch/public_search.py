@@ -704,23 +704,30 @@ def _summary(report: dict, counts: dict, online: bool, stopped: bool) -> tuple[s
 
 
 @dataclass(frozen=True)
-class SnapshotReplay:
-    """Two user-selected local directories, never a request to contact a provider."""
+class LocalReplay:
+    """A local folder picked for offline use without a separate preview."""
     folder: Path
+
+
+@dataclass(frozen=True)
+class SnapshotReplay(LocalReplay):
+    """Limit verification to snapshots in a second user-selected directory."""
     verification_run: Path
 
 
-def run(query: Search | SpellingSelection | Supplement | SourceExpansion | RetrySelection | SnapshotReplay,
+def run(query: Search | SpellingSelection | Supplement | SourceExpansion | RetrySelection | LocalReplay,
         parent: Path, *,
         online: bool = False, cancelled: Event | None = None,
         progress: Callable[[str], None] = lambda _: None) -> Result:
     """Recheck consent scope and input integrity before creating a result directory."""
     scope = None
-    if isinstance(query, SnapshotReplay):
+    from_local_folder = isinstance(query, LocalReplay)
+    if from_local_folder:
         if online is not False:
-            raise ValueError("旧核验快照只用于离线重放已有检索。")
-        from .selected_checks import snapshot_scope
-        scope = snapshot_scope(query.verification_run)
+            raise ValueError("本地重放只能离线使用。")
+        if isinstance(query, SnapshotReplay):
+            from .selected_checks import snapshot_scope
+            scope = snapshot_scope(query.verification_run)
         query = from_folder(query.folder)
     additions = ()
     supplement = None
@@ -781,8 +788,8 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
         if query.more:
             canonical, previous = _advance(query.capture, keep_failures=bool(query.paused_sources))
         else:
-            # A snapshot replay is built here from the folder, not from a previously previewed query.
-            canonical = query if scope is not None else from_folder(query.capture)
+            # Only folder requests were just built here. Recheck every caller-supplied preview.
+            canonical = query if from_local_folder else from_folder(query.capture)
         if target.is_relative_to(query.capture.parent.resolve()):
             raise ValueError("请在原检索目录之外选择保存位置。")
     if canonical != query:
