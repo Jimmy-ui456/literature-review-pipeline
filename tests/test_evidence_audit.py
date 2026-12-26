@@ -120,7 +120,8 @@ class EvidenceAuditTests(unittest.TestCase):
             write_json(evidence, {"evidence": cards})
             for sep in (", ", "，", "、", ";", "；\r\n"):
                 with self.subTest(sep=sep):
-                    draft.write_text(f"One [E01]. Two [ E02{sep}E03{sep}E02 ].", encoding="utf-8")
+                    # Keep the intended single CRLF even on Windows, where text mode adds another CR.
+                    draft.write_bytes(f"One [E01]. Two [ E02{sep}E03{sep}E02 ].".encode())
                     report = gate(evidence, draft)
                     self.assertEqual((report["status"], report["linked_evidence"]), ("structural_pass", 3))
             draft.write_text("[label](file) [E01 result] [E01] [E02, E03] [E02，E99]", encoding="utf-8")
@@ -146,6 +147,28 @@ class EvidenceAuditTests(unittest.TestCase):
                         gate(evidence, draft)
             draft.write_text("Label [E01 result](file) [examples] [E01] [ E99 ]", encoding="utf-8")
             self.assertEqual(gate(evidence, draft)["issues"], ["E99: missing evidence"])
+
+    def test_raw_line_endings_agree_on_group_boundaries_and_error_locations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            write_json(evidence, {"evidence": [CARD, {**CARD, "id": "E02"}]})
+            prefix = b"\xef\xbb\xbf[E01]\r\nx\ry\n[E01,"
+            for br in (b"\r", b"\r\n", b"\n"):
+                with self.subTest(line_break=br):
+                    raw = prefix + br + b"  E02]"
+                    draft.write_bytes(raw)
+                    report = evidence_audit.review_map(evidence, draft)
+                    self.assertEqual(report["gate"]["draft_sha256"], hashlib.sha256(raw).hexdigest())
+                    self.assertEqual([c["draft_lines"] for c in report["unbound"]], [{"1": 1, "4": 1}, {"5": 1}])
+            for gap in (b"\n\r", b"\r\r", b"\r\n\r", b"\r\r\n", b"\r \n", b"\n\n", b"\r\n\t\r\n"):
+                with self.subTest(gap=gap):
+                    draft.write_bytes(prefix + gap + b"E02]")
+                    with self.assertRaisesRegex(ValueError, "explicitly on line 4,"):
+                        gate(evidence, draft)
+            draft.write_bytes(b"[E01]\r[E01-E02]")
+            with self.assertRaisesRegex(ValueError, "explicitly on line 2,"):
+                gate(evidence, draft)
 
     def test_revision_cannot_reuse_an_unchecked_card_or_another_version(self):
         with tempfile.TemporaryDirectory() as temporary:
