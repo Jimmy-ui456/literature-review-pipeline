@@ -110,6 +110,13 @@ def write_manuscript(folder: Path, title: str, blocks: list[Block]) -> dict:
     md = ["# " + _md_text(title), "", "> " + note, ""]
     body = []
     tex = [r"\documentclass[UTF8,11pt]{ctexart}", r"\usepackage[margin=25mm]{geometry}",
+           # Some XeTeX builds omit the default Fandol fonts' Unicode maps.
+           # Use the mapped pair when available, leaving ctex in charge elsewhere.
+           r"\ifdefined\XeTeXversion",
+           r"  \IfFontExistsTF{SimSun}{%",
+           r"    \IfFontExistsTF{SimHei}{\setCJKmainfont[BoldFont=SimHei]{SimSun}}{}%",
+           r"  }{}",
+           r"\fi",
            r"\setlength{\emergencystretch}{3em}", r"\pagestyle{plain}", r"\begin{document}",
            r"\section*{" + _tex(title) + "}", note, ""]
     references: dict[str, _Reference] = {}
