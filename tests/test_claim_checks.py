@@ -279,6 +279,46 @@ class NumericBoundaryTests(unittest.TestCase):
 
 
 class ReviewLinkTests(unittest.TestCase):
+    def test_shared_quotes_preserve_all_card_ids_and_ambiguity(self):
+        cards = [{"id": f"card-{i}", "quote": TEXT} for i in range(4)]
+        with patch("litsearch.claim_checks.readings", wraps=readings) as parse:
+            result = check_quantities(TEXT, {"value": "82.1", "unit": "%"}, cards)
+        self.assertEqual(parse.call_count, 1)
+        self.assertIn("ambiguous_attribution", result["issues"])
+        self.assertEqual([m["evidence_id"] for m in result["matches"]], [c["id"] for c in cards])
+        for m in result["matches"]:
+            self.assertEqual(TEXT[m["start"]:m["end"]], "82.1%")
+        explicit = {"evidence_id": cards[-1]["id"], "excerpt": TEXT, "subject": "Model A"}
+        with patch("litsearch.claim_checks.readings", wraps=readings) as parse:
+            chosen = check_quantities(TEXT, {"value": "82.1", "unit": "%"}, cards, explicit)
+        self.assertEqual(parse.call_count, 1)
+        self.assertFalse(chosen["issues"])
+        self.assertEqual([m["evidence_id"] for m in chosen["matches"]], [cards[-1]["id"]])
+
+    def test_reuse_never_transfers_offsets_between_similar_quotes(self):
+        cards = [{"id": f"card-{i}", "quote": (" " * i) + TEXT} for i in range(40)]
+        cards.append({"id": "again", "quote": TEXT})
+        detail = check_quantities(TEXT, {"value": "82.1", "unit": "%"}, cards)
+        self.assertIn("ambiguous_attribution", detail["issues"])
+        self.assertEqual(len(detail["matches"]), len(cards))
+        for card, match in zip(cards, detail["matches"]):
+            self.assertEqual(card["id"], match["evidence_id"])
+            self.assertEqual(card["quote"][match["start"]:match["end"]], "82.1%")
+
+    def test_the_same_raw_text_is_reused_only_within_one_record_review(self):
+        rec, payload, claim = reviewed()
+        claims = payload["decisions"][0]["claims"]
+        claims.append({**claim, "text": "Overall, " + TEXT})
+        with patch("litsearch.claim_checks.readings", wraps=readings) as parse:
+            initial = apply_review_decisions([rec], TOPIC, payload=payload)
+            self.assertEqual(len(initial[0]["claims"]), 2)
+            self.assertEqual(parse.call_count, 2)
+            claims[-1]["text"] = TEXT.replace("82.1", "92.1")
+            self.assertFalse(apply_review_decisions([rec], TOPIC, payload=payload))
+            self.assertEqual(parse.call_count, 4)
+            self.assertEqual(rec.review_status, "blocked_quantity")
+        self.assertFalse(initial[0]["claims"][1]["quantity_check"]["issues"])
+
     def test_inconsistent_claim_context_or_card_holds_the_whole_record(self):
         for text, value, unit in ((TEXT, "92.1", "%"), (TEXT.replace("82", "92"), "82.1", "%"),
                                   (TEXT.replace("82", "92"), "92.1", "%"), (TEXT, "82.1", "ms"),

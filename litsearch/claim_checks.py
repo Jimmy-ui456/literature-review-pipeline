@@ -5,8 +5,12 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
+from functools import lru_cache
 
-from .quantities import SCORE_METRICS, normalize_scientific_text, reading_key, readings
+from .quantities import SCORE_METRICS, Reading, normalize_scientific_text, reading_key, readings
+
+_Reader = Callable[[str], list[Reading]]
 
 
 def claim_id(record_hash: str, claim: dict) -> str:
@@ -134,7 +138,7 @@ def _contains(text: str, value: str) -> bool:
     return re.search(left + re.escape(value) + right, " ".join(normalize_scientific_text(text).split())) is not None
 
 
-def _excerpt(card: dict, attribution: dict, text: str) -> tuple[str, int] | None:
+def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[str, int] | None:
     """Resolve a unique literal span, without turning the tail of a number into evidence."""
     fragment, subject = attribution.get("excerpt"), attribution.get("subject")
     if not all(isinstance(s, str) and s.strip() for s in (fragment, subject)):
@@ -149,7 +153,7 @@ def _excerpt(card: dict, attribution: dict, text: str) -> tuple[str, int] | None
         return None
     if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
         return None
-    for r in readings(quote):
+    for r in parse(quote):
         if r.start < start < r.end or r.start < end < r.end:
             return None
         if start <= r.start and r.end <= end:
@@ -160,7 +164,7 @@ def _excerpt(card: dict, attribution: dict, text: str) -> tuple[str, int] | None
     return fragment, start
 
 
-def _context_checks(text: str, quote: str, context: dict, local: set) -> tuple[list, list, list, bool]:
+def _context_checks(text: str, quote: str, context: dict, local: set, parse: _Reader) -> tuple[list, list, list, bool]:
     conflicts, unchecked, missing = [], [], []
     text, quote = normalize_scientific_text(text), normalize_scientific_text(quote)
     given, source = _labels(text), _labels(quote)
@@ -199,7 +203,7 @@ def _context_checks(text: str, quote: str, context: dict, local: set) -> tuple[l
             continue
         # Legacy notes may be prose, translations or interpretations. Expose
         # them as unchecked rather than asserting a semantic equivalence.
-        values = readings(value)
+        values = parse(value)
         if values:
             if any(r.key not in local for r in values):
                 conflicts.append(field)
@@ -231,25 +235,48 @@ def _shared_value(text: str, values: list) -> bool:
     return False
 
 
+def _record_reader() -> _Reader:
+    # Only the raw text determines offsets. Never cache a card, a match,
+    # a review decision or normalized text. Nothing survives this record.
+    return lru_cache(maxsize=32)(readings)
+
+
+def check_record_quantities(claims: list[dict]) -> None:
+    """Attach independent checks to the current eligible claims of one paper."""
+    parse = _record_reader() if len(claims) > 1 else None
+    for claim in claims:
+        if claim["kind"] == "quantitative":
+            claim["quantity_check"] = _check_quantities(
+                claim["text"], claim["context"], claim["evidence"], claim.get("attribution"), parse)
+
+
 def check_quantities(text: str, context: dict, cards: list[dict], attribution: dict | None = None) -> dict:
+    """Check an isolated claim without retaining any evidence between calls."""
+    return _check_quantities(text, context, cards, attribution, None)
+
+
+def _check_quantities(text: str, context: dict, cards: list[dict], attribution: dict | None,
+                      parse: _Reader | None) -> dict:
     """Check the claim, its structured reading, and only its explicitly cited cards.
 
     Offsets in matches are relative to the complete, unchanged card quotation.
     A reviewer can narrow a multi-arm quotation; never pick a convenient number
     from a second arm, an unrelated card or a unit conversion.
     """
+    if parse is None:
+        parse = _record_reader() if len(cards) > 1 or attribution is not None else readings
     issues: list[str] = []
     result = {"issues": issues, "matches": [], "conflicting_fields": [], "unchecked_fields": []}
     if attribution is not None:
         selected = [card for card in cards if isinstance(attribution, dict)
                     and card["id"] == attribution.get("evidence_id")]
-        if len(selected) != 1 or not (span := _excerpt(selected[0], attribution, text)):
+        if len(selected) != 1 or not (span := _excerpt(selected[0], attribution, text, parse)):
             issues.append("invalid_attribution")
             return result
         sources = [(selected[0]["id"], *span)]
     else:
         sources = [(card["id"], card["quote"], 0) for card in cards]
-    claim = readings(text)
+    claim = parse(text)
     unit = context["unit"].strip()
     primary = reading_key(context["value"], "" if unit == "not_applicable" else unit)
     keys = {r.key for r in claim}
@@ -259,7 +286,7 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
     units = Counter()
     targets = []
     for uid, quote, offset in sources:
-        values = readings(quote)
+        values = claim if quote == text else parse(quote)
         local = {r.key for r in values}
         available.update(local)
         units.update(_dimension(r.key) for r in values)
@@ -282,7 +309,7 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
         quote, local, values = targets[0]
         if (keys & available) - local:
             issues.append("unlinked_condition")
-        conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local)
+        conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local, parse)
         stated, reported = _qualifiers(text, claim, primary), _qualifiers(quote, values, primary)
         conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
         missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
