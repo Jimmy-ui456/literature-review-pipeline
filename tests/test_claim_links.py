@@ -191,6 +191,25 @@ class DraftLinkTests(unittest.TestCase):
         self.assertEqual([len(r["claim_ids"]) for r in separate["sentences"]], [1, 1])
         self.assertEqual(separate["sentences"][0]["claim_ids"], [self.uid])
 
+    def test_bibliography_punctuation_is_resolved_against_all_known_identifiers(self):
+        other = fixture(self.root / "other", title="An independent benchmark", doi=DOI + ".")
+        catalog = load_catalog([self.source, other])
+        self.doc.write_text(CLAIM + " [1]" + BIB, encoding="utf8")
+        uncertain = claim_links.audit(self.doc, catalog)
+        row, = uncertain["sentences"]
+        self.assertIn("ambiguous_reference", row["issues"])
+        self.assertFalse(uncertain["claim_index"])
+        self.assertFalse(row["claim_ids"])
+        only_dotted = load_catalog([other])
+        uid = next(c.uid for c in only_dotted.claims.values() if c.data["kind"] == "quantitative")
+        self.assertEqual(claim_links.audit(self.doc, only_dotted)["sentences"][0]["claim_ids"], [uid])
+        for doi, expected in ((DOI, self.uid), (DOI + ".", uid)):
+            with self.subTest(doi=doi):
+                self.doc.write_text(f"{CLAIM} [DOI: {doi}]", encoding="utf8")
+                exact = claim_links.audit(self.doc, catalog)
+                self.assertEqual(exact["status"], "matched")
+                self.assertEqual(exact["sentences"][0]["claim_ids"], [expected])
+
     def test_inconsistent_secondary_identifier_cannot_be_ignored(self):
         report = self.audit(CLAIM + " [1]" + BIB.rstrip() + " PMID: 99999999.\n")
         row, = report["sentences"]
@@ -244,7 +263,6 @@ class DraftLinkTests(unittest.TestCase):
         self.assertEqual(report["csv_sha256"], digest(self.out / "claim_links.csv"))
         self.assertEqual(report["document_sha256"], before[self.doc])
 
-    @unittest.skipUnless(importlib.util.find_spec("litsearch.synthesis"), "requires the optional draft exporter")
     def test_existing_markdown_and_word_exports_round_trip_without_new_search(self):
         from litsearch import synthesis
 

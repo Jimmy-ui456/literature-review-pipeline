@@ -10,10 +10,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .citation_numbers import BRACKETS, bracket_matches, rendered_numbers, trim_doi_punctuation
+from .citation_numbers import BRACKETS, DOI_RE, bibliography_dois, bracket_matches, rendered_numbers
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import norm_doi
-from .engineering import DOI_RE, NS, _document_input, digest, split_document, text_digest
+from .engineering import NS, _document_input, digest, split_document, text_digest
 from .outputs import _write_csv
 from .quantities import QuantitySignal, classify_quantity_signal, readings
 from .synthesis_sources import Catalog, load_catalog
@@ -83,11 +83,10 @@ def _sentences(paragraph: str):
         yield text
 
 
-def _identifiers(entry: str) -> set[str]:
+def _identifiers(entry: str, known_dois: set[str]) -> set[str]:
     result = {"pmid:" + match[1] for match in _PMID.finditer(entry)}
     for raw in DOI_RE.findall(entry):
-        if doi := norm_doi(trim_doi_punctuation(raw)):
-            result.add("doi:" + doi)
+        result.update("doi:" + doi for doi in bibliography_dois(raw, known_dois) if doi)
     return result
 
 
@@ -264,11 +263,12 @@ def audit(document: Path, catalog: Catalog) -> dict:
         errors.clear()
     if unclosed:
         errors.append("unclosed_markdown_fence")
-    references = {n: _identifiers(entry) for n, entry in refs.items()}
+    index = _Index(catalog)
+    known_dois = {k[4:] for k in index.by_source if k.startswith("doi:")}
+    references = {n: _identifiers(entry, known_dois) for n, entry in refs.items()}
     uses = Counter(k for keys in references.values() for k in keys)
     duplicate = {n for n, ids in references.items() if any(uses[k] > 1 for k in ids)}
     duplicate.update(e.partition(":")[2] for e in errors if e.startswith("duplicate_reference_number:"))
-    index = _Index(catalog)
     rows, unassessed = [], 0
     for p, paragraph in enumerate(body, 1):
         fingerprint = None
