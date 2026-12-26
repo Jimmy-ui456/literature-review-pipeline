@@ -380,7 +380,9 @@ def _source_replay(request: SourceExpansion, parent: Path) -> discovery.Discover
         added += (_PUBLISHER_EXTRA,)
     if choices.select(added, journal_only="crossref" in added and combined.journal_only) != request:
         raise ValueError("检索来源或原始内容有变化，请重新核对。")
-    _, runner = _inspect(prior.capture, advancing=True)
+    replayed, runner = _inspect(prior.capture, advancing=True)
+    if replayed != prior:
+        raise ValueError("检索来源或原始内容有变化，请重新核对。")
     return runner
 
 
@@ -433,7 +435,8 @@ def _review_forms(folder: Path) -> tuple[Spellings, discovery.Discovery]:
 
     search = from_folder(folder)
     try:
-        runner = discovery.Discovery(search.plan(), None, replay_dir=search.capture, preserve_failures=True)
+        runner = discovery.Discovery(search.plan(), None, replay_dir=search.capture, preserve_failures=True,
+                                     expected_index_hash=search.index_hash)
         raw = replay_records(runner.run())
         original = keyword_topic(list(search.terms))
         merged = merge_records((r for r in raw if SOURCE_QUARANTINE not in r.processing_warnings),
