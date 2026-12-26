@@ -583,6 +583,95 @@ class DiscoveryBridgeTests(unittest.TestCase):
         original = provenance["observations"][0]["observation"]["payload"]
         self.assertEqual(original["pubTypeList"]["pubType"], ["Journal Article"])
 
+    def reference_pair(self):
+        data = self.provider_pair()
+        candidate, = data["candidates"]
+        query = candidate["observations"][1]
+        item = query["payload"]
+        item.update(authorString="Example A.", pageInfo="61", pubTypeList={"pubType": ["Journal Article"]},
+                    journalInfo={"volume": "9", "journal": {"medlineAbbreviation": "J Testing"}})
+        ref = {key: item[key] for key in ("source", "id", "title", "authorString", "pageInfo")}
+        ref.update(pubYear=2025, journalAbbreviation="J Testing", volume="9",
+                   match="Y", citationType="JOURNAL ARTICLE", citedOrder=2)
+        route = {"provider": "europepmc", "kind": "references", "direction": "backward",
+                 "seed": {"source": "MED", "id": "182"}, "depth": 1}
+        candidate.update(candidate_id="epmc:MED:172", conflicts={"pubYear": ["2025", 2025]},
+                         observations=[query, {"route": route, "payload": ref, "request_id": 3}])
+        return data
+
+    def test_reference_year_representation_preserves_only_the_query(self):
+        for reverse in (False, True):
+            data = self.reference_pair()
+            candidate, = data["candidates"]
+            if reverse:
+                candidate["observations"].reverse()
+                candidate["conflicts"]["pubYear"].reverse()
+            rows, info = convert_discovery(self.save(data))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["pmid"], rows[0]["year"], rows[0]["identity_status"]),
+                             ("172", "2025", "unverified"))
+            meta, = info["candidates"]
+            self.assertEqual(meta["conflicts"], candidate["conflicts"])
+            self.assertEqual(meta["provider_representation_fields"], ["pubYear"])
+            link = info["observations"][0 if reverse else 1]
+            self.assertIsNone(link["record_index"])
+            self.assertEqual(link["unresolved_reason"], "Expected string: pubYear")
+            self.assertIs(type(link["observation"]["payload"]["pubYear"]), int)
+            self.assertNotIn(link["source_id"], rows[0]["source_ids"])
+
+    def test_reference_year_representation_never_removes_other_concerns(self):
+        for change in ({"pubYear": 2024}, {"pubYear": 2025.0}, {"id": "183"}, {"authorString": "Other A."},
+                       {"volume": "8"}, {"title": "Other"}, {"match": "N"}, {"pmcid": "PMC222"},
+                       {"doi": "10.1000/other"}, {"commentCorrectionList": {}}, {"pubType": "Retracted Publication"}):
+            with self.subTest(change=change):
+                data = self.reference_pair()
+                data["candidates"][0]["observations"][1]["payload"].update(change)
+                rows, info = convert_discovery(self.save(data))
+                self.assertEqual(rows, [])
+                self.assertTrue(info["candidates"][0]["withheld"])
+        for change in ({"seed": {"source": "MED", "id": "172"}}, {"kind": "citations"}, {"provider": "other"},
+                       {"seed": {"source": "MED", "id": "182", "doi": "10.1000/other"}}, {"depth": True}):
+            data = self.reference_pair()
+            data["candidates"][0]["observations"][1]["route"].update(change)
+            self.assertEqual(convert_discovery(self.save(data))[0], [])
+
+    def test_reference_year_representation_requires_valid_independent_inputs(self):
+        for request_id in (None, 0, 2):
+            with self.subTest(request_id=request_id):
+                data = self.reference_pair()
+                data["candidates"][0]["observations"][1]["request_id"] = request_id
+                self.assertEqual(convert_discovery(self.save(data))[0], [])
+        data = self.reference_pair()
+        query, ref = data["candidates"][0]["observations"]
+        ref["payload"]["issn"] = query["payload"]["journalInfo"]["journal"]["issn"] = {"bad": 1}
+        self.assertEqual(convert_discovery(self.save(data))[0], [])
+
+    def test_reference_year_representation_does_not_clear_query_alerts(self):
+        types = ("Retracted Publication", "Published Erratum", "Expression of Concern",
+                 "Corrected and Republished Article", "Retraction of Publication")
+        for change in (*({"pubTypeList": {"pubType": ["Journal Article", kind]}} for kind in types),
+                       {"commentCorrectionList": {"commentCorrection": [
+                           {"source": "MED", "type": "Erratum in", "id": "12345"}]}}):
+            with self.subTest(change=change):
+                data = self.reference_pair()
+                data["candidates"][0]["observations"][0]["payload"].update(change)
+                self.assertEqual(convert_discovery(self.save(data))[0], [])
+        data = self.reference_pair()
+        for obs in data["candidates"][0]["observations"]:
+            obs["payload"]["title"] = "Expression of concern: a paper"
+        self.assertEqual(convert_discovery(self.save(data))[0], [])
+
+    def test_reference_year_representation_respects_capture_boundaries(self):
+        data = self.reference_pair()
+        query, ref = data["candidates"][0]["observations"]
+        query["batch"] = 1
+        ref["request_id"] = query["request_id"]
+        self.assertEqual(convert_discovery(self.save(data))[0], [])
+        for batch, expected in ((1, 0), (2, 1), (False, 0), ([], 0)):
+            with self.subTest(batch=batch):
+                ref["batch"] = batch
+                self.assertEqual(len(convert_discovery(self.save(data))[0]), expected)
+
     def test_readable_copy_cannot_hide_an_unresolved_identity_or_notice(self):
         for extra in ({"updated-by": {"unexpected": True}},
                       {"title": "broken", "update-to": [{"DOI": "10.1000/original", "type": "erratum"}]},
