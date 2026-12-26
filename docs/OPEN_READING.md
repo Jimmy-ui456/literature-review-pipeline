@@ -95,6 +95,12 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --find "vali
 python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-anchor "body/sec[1]/p[3]" --source-sha256 "<原报告的完整校验值>"
 ```
 
+回查本工具输出的 `xml_path` 时用 `--xml-path`。每次指定一个路径，结果按 `part` 列出该节点的正文片段。两种路径看起来一样，却可能命中不同的真实段落。请按原报告的字段选用，来源不清时先用 `--find` 核对原句。文件校验值只能确认原件相同。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --xml-path "body/sec[1]/p[2]" --source-sha256 "<原报告的完整校验值>"
+```
+
 - `source_anchor` 沿用远程命令的编号，计入同级所有元素。`xml_path` 只计同名元素，可从原文的 `article` 根节点查找。标题后面的第一段可能分别是 `p[2]` 和 `p[1]`。
 - `part` 从 1 开始，区分同一段中被表格、列表等隔开的文字。`reading_line` 也从 1 开始。全文不一致、内容重复或无法对应原始节点时不报行号。列表中的多段可能共用阅读文本的一行。
 - `preview` 是定位预览。引用、上下标和公式单独标记，不跨标记拼接检索。只在公式中出现的值、表格、图注、脚注和补充材料请另查原件。`references` 最多列出 64 个交叉引用，`references_complete` 为假时请回查全部引用。
