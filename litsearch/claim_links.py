@@ -6,16 +6,16 @@ import html
 import json
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .citation_numbers import BRACKETS, DOI_RE, bibliography_dois, bracket_matches, rendered_numbers
-from .claim_checks import ISSUE_TEXT, check_quantities
+from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
 from .outputs import _write_csv
-from .quantities import QuantitySignal, classify_quantity_signal, readings
+from .quantities import QuantitySignal, Reading, classify_quantity_signal, readings
 from .synthesis_sources import Catalog, load_catalog
 
 _PMID = re.compile(r"(?i)(?<![A-Za-z])PMID\s*[:：]?\s*([1-9][0-9]{0,9})(?!\d)")
@@ -142,12 +142,11 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
     return body, markers, cited, issues
 
 
-def _has_reading(text: str) -> bool:
-    return bool(readings(text)) or classify_quantity_signal(text) != QuantitySignal.NONE
-
-
 class _Index:
     def __init__(self, catalog: Catalog):
+        # One audit only. Reuse exact text and its readings, never candidates,
+        # card identities or decisions.
+        self._parsed: OrderedDict[str, list[Reading]] = OrderedDict()
         self.claims = catalog.claims
         self.by_source = defaultdict(set)
         self.by_text = defaultdict(set)
@@ -158,11 +157,29 @@ class _Index:
             if pmid := claim.paper["pmid"]:
                 self.by_source["pmid:" + pmid].add(uid)
 
+    def _parse(self, text: str) -> list[Reading]:
+        if len(text) > 2048:
+            return readings(text)
+        if (values := self._parsed.get(text)) is not None:
+            self._parsed.move_to_end(text)
+            return values
+        values = readings(text)
+        # Bound both the number of text keys and the retained measurements.
+        # Dense tables still get the complete check on every occurrence.
+        if len(values) <= 32:
+            if len(self._parsed) == 128:
+                self._parsed.popitem(last=False)
+            self._parsed[text] = values
+        return values
+
+    def _has_reading(self, text: str) -> bool:
+        return bool(self._parse(text)) or classify_quantity_signal(text) != QuantitySignal.NONE
+
     def inspect(self, sentence: str, references: dict, duplicate: set, word_issues: list) -> dict | None:
         body, markers, cited, issues = _citations(sentence, references, duplicate)
         exact = self.by_text.get(_wording(body), set())
         if not markers:
-            if not exact and not _has_reading(body):
+            if not exact and not self._has_reading(body):
                 return None
             issues.append("missing_citation")
         if word_issues:
@@ -187,7 +204,7 @@ class _Index:
                 numeric = {uid for uid in ids if self.claims[uid].data["kind"] == "quantitative"}
                 if numeric and numeric != ids:
                     if has_reading is None:
-                        has_reading = _has_reading(body)
+                        has_reading = self._has_reading(body)
                     if has_reading:
                         ids = numeric
                 candidates.update(ids)
@@ -217,7 +234,8 @@ class _Index:
                 issues.append("withheld_source")
             data = claim.data
             if data["kind"] == "quantitative":
-                detail = check_quantities(body, data["context"], data["evidence"], data.get("attribution"))
+                detail = _check_quantities(body, data["context"], data["evidence"], data.get("attribution"),
+                                           self._parse)
                 issues.extend(detail.pop("issues"))
         return {"text": sentence, "markers": markers, "sources": [sorted(group) for group in cited],
                 "status": "needs_review" if issues else "matched", "issues": list(dict.fromkeys(issues)),
