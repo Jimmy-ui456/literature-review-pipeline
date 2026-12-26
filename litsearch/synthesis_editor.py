@@ -11,7 +11,10 @@ from .synthesis_sources import Catalog
 def editor(outline: dict, catalog: Catalog, blocks: list[Block]) -> str:
     choices = [{"id": c.uid, "title": c.paper["title"], "doi": c.paper["doi"] or c.key, "role": c.paper["role"],
                 "text": c.text, "where": c.location, "pdf": c.pdf, "quantitative": c.data["kind"] == "quantitative",
-                "caution": c.caution, "runs": c.runs} for c in catalog.claims.values()]
+                "caution": c.caution, "runs": c.runs,
+                "quotes": [] if c.caution else [{"id": card["id"], "quote": card["quote"]}
+                                                for card in c.data["evidence"] if card.get("eligible") is True]}
+               for c in catalog.claims.values()]
     payload = {"outline": outline, "choices": choices, "roles": ROLES,
                "locked": [block.item.uid for block in blocks if block.locked],
                "suggested": {block.item.uid: block.item.suggestions for block in blocks}}
@@ -24,7 +27,7 @@ _FORM = """
 <form id="planner">
 <div class="spread"><h2 id="editor-label">编辑下一版大纲</h2>
 <button type="button" id="close">返回报告</button></div>
-<p class="hint">这里的改动只写入下载的大纲。本页报告仍显示本次核对结果。下载后在文献库助手中重新生成。</p>
+<p class="hint">改动只写入下载的大纲。下载后在文献库助手中重新生成报告。本页可含已审原句，分享前请检查授权。</p>
 <label>综述题目<input id="title" required maxlength="500"></label>
 <div class="spread"><label class="wide">选择问题<select id="point"></select></label>
 <div class="actions"><button type="button" id="up">上移</button><button type="button" id="down">下移</button>
@@ -72,6 +75,21 @@ function resetChoices(){
   redrawChoices();
   $('candidates').scrollTop=0;
 }
+function quotePreview(c){
+  const panel=document.createElement('details'), title=document.createElement('summary');
+  panel.className='hint';
+  title.textContent='核对原句 · '+c.quotes.length+' 条';
+  panel.append(title);
+  panel.addEventListener('toggle',()=>{
+    for(const card of c.quotes){
+      const quote=document.createElement('blockquote'), id=document.createElement('small');
+      quote.textContent=card.quote;
+      id.textContent=card.id;
+      quote.append(id); panel.append(quote);
+    }
+  },{once:true});
+  return panel;
+}
 function redrawChoices(){
   const box=$('candidates'), term=$('filter').value.toLowerCase().trim();
   box.replaceChildren();
@@ -99,6 +117,11 @@ function redrawChoices(){
     wrap.textContent=(label?'【'+label+'】':'')+(c?c.text:id);
     meta.textContent=c?roles[c.role]+' · 来源 '+c.runs.join(', ')+' · '+c.title+' · '+c.doi+' · '+c.where:'';
     wrap.append(meta); el.append(cb,wrap); box.append(el);
+    // Keep the disclosure outside the label so opening a source never checks its box.
+    if(c?.quotes?.length && allowed(c)){
+      el.className='with-quotes';
+      box.append(quotePreview(c));
+    }
   }
   assigned.forEach(row); list.slice(0,visible).forEach(c=>row(c.id));
   if(!list.length&&!assigned.size) box.textContent=choices.length?'没有符合条件的论点。请更换关键词或核对条件。':'尚无通过人工审核的论点，可以先规划问题和检索词。';

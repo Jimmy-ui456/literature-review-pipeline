@@ -1,17 +1,54 @@
 """Offline preview and editor behavior on synthetic report data."""
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from litsearch.synthesis import prepare
-from litsearch.synthesis_sources import Catalog
-from tests.synthesis_fixture import outline, save
+from litsearch.synthesis_editor import editor
+from litsearch.synthesis_sources import Catalog, load_catalog
+from tests.synthesis_fixture import fixture, outline, save
 from tests.test_synthesis_reading import pointer
 
 
+def editor_data(html):
+    return json.loads(html.split('id="data">', 1)[1].split('</script>', 1)[0])
+
+
 class ReportTests(unittest.TestCase):
+    def test_unlinked_approved_quotes_can_be_checked_before_choosing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            run = fixture(root / "source")
+            out = root / "out"
+            summary = prepare(out, runs=(run,))
+            self.assertEqual((summary["unused"], summary["exported_points"], summary["network_requests"]), (2, 0, 0))
+            data = editor_data((out / "index.html").read_text(encoding="utf-8"))
+            claims = load_catalog([run]).claims
+            self.assertEqual(len(data["choices"]), 2)
+            for choice in data["choices"]:
+                cards = claims[choice["id"]].data["evidence"]
+                self.assertEqual(choice["quotes"], [{"id": c["id"], "quote": c["quote"]} for c in cards])
+            self.assertNotIn("another synthetic test set", str(data))
+            self.assertTrue(all(not q["claims"] for q in data["outline"]["points"]))
+
+    def test_preview_excludes_held_sources_and_keeps_literal_markup_in_json(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            catalog = load_catalog([fixture(Path(tmp) / "source")])
+            held, safe = catalog.claims.values()
+            held.caution = "需核对"
+            held.data["evidence"][0]["quote"] = "Held quotation"
+            literal = "</script><em>literal text</em>"
+            safe.data["evidence"][0]["quote"] = literal
+            html = editor(outline(), catalog, [])
+            self.assertNotIn(literal, html)
+            self.assertNotIn("Held quotation", html)
+            rows = {c["id"]: c for c in editor_data(html)["choices"]}
+            self.assertEqual(rows[held.uid]["quotes"], [])
+            self.assertEqual(rows[safe.uid]["quotes"][0]["quote"], literal)
+
     def test_shared_doi_warning_names_only_the_question_without_a_matching_search(self):
         value = outline()
         for point in value["points"]:
