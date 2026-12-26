@@ -28,7 +28,7 @@ from .models import SOURCE_QUARANTINE, AuditEvent, Record
 from .net import HttpClient
 from .outputs import (
     CheckpointError, RawRecordCheckpoints, _atomic_text_writer, _atomic_write_text, _write_csv, write_outputs,
-    write_records_json, write_run_audit,
+    write_discovery_provenance, write_records_json, write_run_audit,
 )
 from .pdfs import PdfTextCache, _sha256_file, download_pdfs, enrich_from_pdfs, link_existing_pdfs
 from .reference_export import REFERENCE_FILES
@@ -555,8 +555,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
                     _write_csv(out_dir / "library_import_issues.csv", issues, columns)
                     events.append(AuditEvent("library_import", "rejected", f"跳过 {len(issues)} 条，见 library_import_issues.csv"))
             elif provenance is not None:
-                _atomic_write_text(out_dir / "discovery_provenance.json", json.dumps(
-                    provenance, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+                write_discovery_provenance(out_dir / "discovery_provenance.json", provenance)
                 if provenance["counts"]["unresolved_observations"] or provenance["original_unresolved_references"]:
                     manifest["import_issues"] = write_import_issues(out_dir, provenance)
                 if count := write_publication_dates(out_dir, provenance, raw_records):
