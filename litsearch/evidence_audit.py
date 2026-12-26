@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .core import norm_doi
+from .jsonio import JSONReader
 
 _ID = re.compile(r"E\d+")
 # Match ordinary [E01] directly. Leave non-citations such as [E01 result](file) alone.
@@ -117,6 +118,8 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
 def verify_round(round_dir: Path) -> dict[str, Any]:
     """Recheck a saved review package and its optional correction."""
     root = round_dir.resolve()
+    review_checks = {}
+    reader = JSONReader()
 
     def confined(base, relative):
         if not isinstance(relative, str) or not relative.strip():
@@ -124,24 +127,69 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
         path = Path(relative)
         if path.anchor or ".." in path.parts:
             raise ValueError(f"Path must stay within the round: {relative}")
-        resolved = (base / path).resolve()
+        # These entries must exist. Fail on resolution errors before opening them.
+        resolved = (base / path).resolve(strict=True)
         if not resolved.is_relative_to(root):
             raise ValueError(f"Path must stay within the round: {relative}")
         return resolved
 
     def read_json(path):
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        try:
+            data = reader.loads(path.read_bytes(), diagnostic_keys=frozenset())
+        except ValueError as exc:
+            raise ValueError(f"{path.relative_to(root)}: {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"Expected a JSON object: {path.name}")
         return data
 
-    def check_verdict(path, expected):
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    def review_digest(path, declared, additional, *, legacy_role=False):
+        if not additional:
+            return None
+        relative = path.relative_to(root)
+        names = {relative, Path(declared)}
+        if legacy_role:
+            names.add(Path("source_review"))  # Early manifests used a role name.
+        # Match only the review being read. Do not open paths supplied in the hash map.
+        digest = None
+        for name, value in additional.items():
+            if Path(name.rstrip(" .")) not in names:
+                continue
+            if name != name.rstrip(" .") or not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+                raise ValueError(f"Invalid review SHA256 entry: {relative}")
+            if digest is not None:
+                raise ValueError(f"Duplicate review SHA256: {relative}")
+            digest = value.lower()
+        return digest
+
+    def check_verdict(path, expected, digest):
+        relative = path.relative_to(root)
+        raw = path.read_bytes()
+        if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(f"SHA256 mismatch: {relative}")
+        text = raw.decode("utf-8-sig")
+        del raw
         opening = next(
-            (line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")), "",
+            (line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")), "",
         )
         if not re.match(rf"(?:\*\*)?{expected}(?=\s|[。.,，:：!*]|$)", opening):
-            raise ValueError(f"Opening verdict must be {expected}: {path.relative_to(root)}")
+            raise ValueError(f"Opening verdict must be {expected}: {relative}")
+        review_checks[relative.as_posix()] = "sha256_and_verdict" if digest is not None else "verdict_only"
+
+    def check_receipts(directory, draft, computed):
+        names = (f"{draft}-gate.json", f"gate-{draft}.json")
+        found = False
+        for name in names:
+            try:
+                (directory / name).lstat()
+            except FileNotFoundError:
+                continue
+            receipt = confined(directory, name)
+            saved = read_json(receipt)
+            if type(saved.get("linked_evidence")) is not int or saved != computed:
+                raise ValueError(f"Gate receipt mismatch or conflict: {receipt.relative_to(root)}")
+            found = True
+        if not found:
+            raise ValueError(f"Missing gate receipt: {directory.relative_to(root)} / {draft}")
 
     def check_version(directory, hashes):
         if not isinstance(hashes, dict):
@@ -168,22 +216,19 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
                 raise ValueError(f"SHA256 mismatch: {files[draft].relative_to(root)}")
             if computed["status"] != "structural_pass":
                 raise ValueError(f"Recomputed gate failed: {files[draft].relative_to(root)}")
-            names = (f"{draft}-gate.json", f"gate-{draft}.json")
-            receipts = [confined(directory, name) for name in names if (directory / name).exists()]
-            if not receipts:
-                raise ValueError(f"Missing gate receipt: {directory.relative_to(root)} / {draft}")
-            for receipt in receipts:
-                if read_json(receipt) != computed:
-                    raise ValueError(f"Gate receipt mismatch or conflict: {receipt.relative_to(root)}")
+            check_receipts(directory, draft, computed)
         return files
 
     try:
         run = read_json(confined(root, "run.json"))
         if run.get("stage") != "validated":
             raise ValueError("Round stage must be validated")
+        additional = run.get("additional", {})
+        if not isinstance(additional, dict):
+            raise ValueError("Expected an additional SHA256 map")
         review = confined(root, run.get("independent_review"))
-        check_verdict(review, "PASS")
-        check_version(root, run.get("sha256"))
+        check_verdict(review, "PASS", review_digest(review, run["independent_review"], additional, legacy_role=True))
+        hashes = run.get("sha256")
         correction = run.get("correction")
         if correction is not None or review.parent != root:
             if not isinstance(correction, dict) or correction.get("status") != "passed" or review.parent == root:
@@ -191,10 +236,19 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
             for key in ("directory", "path"):
                 if key in correction and confined(root, correction[key]) != review.parent:
                     raise ValueError(f"Correction {key} disagrees with the independent review directory")
-            initial_review = confined(root, correction.get("initial_review", "independent-review.md"))
+            original = correction.get("initial_review", "independent-review.md")
+            initial_review = confined(root, original)
             if initial_review.parent != root:
                 raise ValueError("Original REWORK review must be in the round root")
-            check_verdict(initial_review, "REWORK")
+            initial_digest = review_digest(initial_review, original, additional)
+        for field in ("original_fulltext_files", "original_pdf_files_retained", "pdf_originals_archived"):
+            if field in run and (type(run[field]) is not int or run[field] != 0):
+                raise ValueError(f"Reported original archive count is not zero: {field}")
+        # Do not keep unrelated attachment entries alive while decoding the evidence.
+        del run, additional
+        check_version(root, hashes)
+        if correction is not None:
+            check_verdict(initial_review, "REWORK", initial_digest)
             corrected_hashes = correction.get("sha256")
             corrected_files = check_version(review.parent, corrected_hashes)
             for key, expected in corrected_files.items():
@@ -206,16 +260,14 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
                 for key in corrected_files:
                     if str(recorded.get(key, "")).lower() != str(corrected_hashes[key]).lower():
                         raise ValueError(f"Correction SHA256 manifest disagrees with run.json: {key}")
-        for field in ("original_fulltext_files", "original_pdf_files_retained", "pdf_originals_archived"):
-            if field in run and (type(run[field]) is not int or run[field] != 0):
-                raise ValueError(f"Reported original archive count is not zero: {field}")
         pdfs = [path.relative_to(root).as_posix() for path in root.rglob("*")
                 if path.suffix.lower() == ".pdf" and (path.is_file() or path.is_symlink())]
         if pdfs:
             raise ValueError("PDF files are present: " + ", ".join(sorted(pdfs)))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         return {"status": "fail", "issues": [str(exc)]}
-    return {"status": "verified", "independent_review": review.relative_to(root).as_posix(), "issues": []}
+    return {"status": "verified", "independent_review": review.relative_to(root).as_posix(),
+            "review_checks": review_checks, "issues": []}
 
 
 def main(argv: list[str] | None = None) -> int:

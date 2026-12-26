@@ -44,3 +44,9 @@ literature-evidence-audit verify-round --round-dir audit-package
 `verify-round` 用于有审核留档的工作。目录内需有 `run.json`、`evidence.json`、`baseline.md`、`revised.md`、两份 `gate` 输出（`baseline-gate.json`、`revised-gate.json`）和独立审核 Markdown。`run.json` 记录 `stage: "validated"`、`independent_review` 相对路径和以 `evidence`、`baseline`、`revised` 为键的 `sha256` 映射。独立审核首个正文行应以 `PASS` 开头。
 
 有正式修订时，保留根目录的原始版本及首行标为 `REWORK` 的审核，在修订子目录保存同样的证据、两份稿件及两份校验报告。`run.json` 的 `correction` 记录 `status: "passed"` 和修订后的 `sha256`，`independent_review` 指向子目录的新审核。校验器重算两版稿件的校验报告和哈希，检查审核结论及相对路径，并检查包内是否有 PDF 文件。两个命令成功退出码为 0，失败为 2。
+
+### 核对审核意见的版本
+
+如需确认审核意见有没有变动，请在留档时把审核文件相对包根目录的路径及其原始字节的 SHA-256 写入 `run.json` 的 `additional` 对象。修订前后的审核意见各用自己的路径，例如 `independent-review.md` 和 `correction/independent-review.md`。旧包中的 `source_review` 仅指最终审核意见。同一文件只能登记一次。重复字段、等价路径重复登记、摘要格式错误或不匹配都会导致核验失败。即使正文看起来相同，换行或 BOM 变化也会影响摘要。
+
+成功报告的 `review_checks` 按路径列出审核范围。标为 `sha256_and_verdict` 时，文件摘要与开头的结论均已核对。标为 `verdict_only` 时，原包未登记该审核文件的摘要，只核对了开头的结论。请保留旧记录并另外确认审核意见的版本。校验器不会根据 `additional` 遍历读取其余附件。`verified` 无法证明留档清单的来源、读者稿版本或结论的科学正确性。
