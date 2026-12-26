@@ -79,6 +79,14 @@ _CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|d
 # Limit comparisons to the words immediately before the specified reading.
 # No inference about whether a metric such as loss should go up or down.
 _CONTRACTION = re.compile(r"\b(?:is|are|was|were|do|does|did|has|have|had|could|would)n['’]t\b", re.I)
+_STATEMENT_BREAK = re.compile(r"[;；。？?]|[!！](?![=＝])|(?<!\b[a-z]\.[a-z])(?<!\bfig)\.(?=\s|$)", re.I)
+_STATEMENT_CUE = re.compile(
+    r"(?P<initial>\b(?-i:IF)(?=\s)|倘若|若(?!干)|假设(?![\"'’”」』]?\s*检验)|并非)"
+    r"|\b(?:if|unless|suppose\s+that|assuming\s+that|provided\s+that"
+    r"|it\s+(?:is|was)\s+(?:false|incorrect|untrue|not\s+(?:true|the\s+case))\s+that"
+    r"|the\s+rejected\s+hypothesis\s+(?:stated|was)\s+that)(?=[\s,，])"
+    r"|如果|假如", re.I
+)
 _LIMIT = re.compile(
     rf"(?:(?P<negated>\b(?:not|never|{_NEGATED_RESULT} reach(?:ed|ing)?)|不为|不是|不等于|并非|{_NOT_ZH}达到?)"
     r"|(?P<maximum>\b(?:at most|up to|(?:no|not) (?:more|higher|greater) than|not above|not over)"
@@ -128,13 +136,37 @@ def _labels(text: str) -> dict[str, set[str]]:
     return result
 
 
-def _qualifiers(text: str, values: list, primary: tuple[str, str]) -> dict:
-    """Only compare explicit words directly attached to the primary reading."""
+def _statement_cues(text: str, start: int, end: int) -> list[str]:
+    """Retain explicit assumptions and denials around a reading, even across a second report."""
+    if not _STATEMENT_CUE.search(text):
+        return []
+    left = 0
+    for boundary in _STATEMENT_BREAK.finditer(text, 0, start):
+        left = boundary.end()
+    stop = _STATEMENT_BREAK.search(text, end)
+    right = stop.start() if stop else len(text)
+    # IF can name a signal and 假设 can be a noun. Only treat those forms
+    # as a frame at the opening of the statement.
+    opening = left
+    while opening < right and text[opening] in " \t\r\n\"'“‘(（":
+        opening += 1
+    cues = []
+    for m in _STATEMENT_CUE.finditer(text, left, right):
+        if m["initial"] and m.start() != opening:
+            continue
+        if m[0] == "IF" and re.match(r"\s*[=:<>≈≠≤≥]", text[m.end():right]):
+            continue
+        cues.append(" ".join(m[0].lower().split()))
+    return cues
+
+
+def _qualifiers(text: str, values: list, primary: tuple[str, str]) -> tuple[dict, list[str]]:
+    """Keep local reading modifiers separate from the surrounding statement."""
     matches = [r for r in values if r.key == primary]
     if len(matches) != 1:
-        return {}
+        return {}, []
     r, = matches
-    return _modifiers(text, r.start, r.end)
+    return _modifiers(text, r.start, r.end), _statement_cues(text, r.start, r.end)
 
 
 def _modifiers(text: str, start: int, end: int) -> dict:
@@ -216,6 +248,8 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
     if start < 0 or quote.find(fragment, start + 1) >= 0:
         return None
     end = start + len(fragment)
+    if _statement_cues(quote, start, end) != _statement_cues(fragment, 0, len(fragment)):
+        return None
     if ((start and re.fullmatch(r"[A-Za-z0-9_]{2}", quote[start - 1:start + 1]))
             or re.fullmatch(r"[A-Za-z0-9_]{2}", quote[end - 1:end + 1])):
         return None
@@ -392,7 +426,10 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         if (keys & available) - local:
             issues.append("unlinked_condition")
         conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local, parse)
-        stated, reported = _qualifiers(text, claim, primary), _qualifiers(quote, values, primary)
+        stated, claim_cues = _qualifiers(text, claim, primary)
+        reported, quote_cues = _qualifiers(quote, values, primary)
+        if claim_cues != quote_cues:
+            conflicts.append("condition")
         conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
         missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
         if "value_relation" in reported and "value_relation" not in stated:
