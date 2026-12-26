@@ -38,6 +38,44 @@ class History:
     interrupted: frozenset[int] = frozenset()
     other_pdf: frozenset[int] = frozenset()
     alerts: frozenset[int] = frozenset()
+    not_started: frozenset[int] = frozenset()
+    resume_hold: frozenset[int] = frozenset()
+    pending_lists: frozenset[tuple[Path, frozenset[int]]] = frozenset()
+
+    def check_pending(self) -> History:
+        """Probe for newer results only when the user requests the unfinished view."""
+        if not self.pending_lists:
+            return self
+        pending, hold = set(self.not_started), set(self.resume_hold)
+        skip = self.skip | self.unchecked
+        for directory, numbers in self.pending_lists:
+            remaining = numbers - skip - hold
+            if not remaining:
+                continue
+            try:
+                local = _local_directory(directory)
+            except OSError:
+                local = False
+            if not local:
+                hold.update(remaining)
+                continue
+            for number in remaining:
+                # A crash may leave a newer paper directory beside the last durable inventory.
+                try:
+                    (directory / f"paper-{number:04d}").lstat()
+                except FileNotFoundError:
+                    pending.add(number)
+                    continue
+                except OSError:
+                    pass
+                hold.add(number)
+        return replace(self, pending_lists=frozenset(), not_started=frozenset(pending - hold) - self.interrupted,
+                       resume_hold=frozenset(hold))
+
+    @property
+    def unfinished(self) -> frozenset[int]:
+        """Only unresolved choices from the selected same-screen lists, never a retry request."""
+        return (self.interrupted | self.not_started) - self.other_pdf - self.resume_hold
 
     @property
     def pdf_attention(self) -> frozenset[int]:
@@ -57,8 +95,10 @@ class History:
             message += f"另有 {len(self.pdf_attention)} 篇 PDF 需手动核对。"
         if copies := (self.archives | self.manuscripts) - self.published:
             message += f"另有 {len(copies)} 篇只有作者稿或存档，可手选重查出版版。"
-        if self.interrupted:
-            message += f"有 {len(self.interrupted)} 篇未查完，仍可选。"
+        if remaining := self.unfinished:
+            message += f"有 {len(remaining)} 篇未查完，仍可选。"
+        if self.resume_hold:
+            message += f"另有 {len(self.resume_hold)} 篇中断状态待核对。"
         if self.unchecked:
             message += f"另有 {len(self.unchecked)} 篇凭据或文件待核对，仍可选。"
         return message
@@ -80,8 +120,12 @@ class History:
             return "已有存档，未取得出版版"
         if number in self.manuscripts:
             return "已有作者稿，未取得出版版"
+        if number in self.resume_hold:
+            return "中断状态待核对"
         if number in self.interrupted:
             return "先前查询未完成"
+        if number in self.not_started:
+            return "先前未开始"
         if number in self.attempted:
             return "已试未取得出版版"
         if number in self.unchecked:
@@ -281,6 +325,13 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict, *, inclu
 
         caveat = publication_caveat(data) if data.get("attempts") == row.get("attempts") else ""
         if reason in {"cancelled", "provider_paused", "outside_selection"}:
+            attempts = data.get("attempts")
+            pdf = data.get("pdf")
+            if (not isinstance(pdf, dict) or pdf != row.get("pdf") or pdf.get("reason") in PUBLICATION_ALERTS
+                    or type(row.get("requests")) is not int or not isinstance(attempts, list)
+                    or attempts != row.get("attempts")
+                    or any(not isinstance(a, dict) or a.get("reason") in PUBLICATION_ALERTS for a in attempts)):
+                caveat = "请先核对中断前的查询记录。"
             return Checked(number, "interrupted", reason=reason, caveat=caveat)
         if count:
             return Checked(number, "attempted", reason=reason, caveat=caveat)
@@ -317,7 +368,11 @@ def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
             if (row.get("doi"), row.get("title"), row.get("year")) != (choice.doi, choice.title, choice.year):
                 raise ValueError(_MISMATCH)
             if row.get("status") == "not_started":
-                checked[number] = Checked(number, "pending")
+                stopped = manifest.get("stopped")
+                valid = (type(stopped) is bool and row.get("files") == []
+                         and row.get("reason") == ("cancelled" if stopped else "pending")
+                         and set(row) == {"number", "doi", "title", "year", "files", "status", "reason"})
+                checked[number] = Checked(number, "pending", caveat="" if valid else "请先核对清单中的未开始记录。")
                 continue
             try:
                 checked[number] = _status(directory, row, choice, manifest)
@@ -427,8 +482,16 @@ def inspect(catalog: Catalog, folder: Path, previous: History = History()) -> Hi
     accounted = published | archives | manuscripts | alerts
     uncertain = (previous.unchecked | numbers("unchecked")) - accounted
     tried = (previous.attempted | numbers("attempted")) - accounted - uncertain
-    interrupted = (previous.interrupted | numbers("interrupted")) - accounted - uncertain - tried
+    resolved = accounted | uncertain | tried
+    interrupted = (previous.interrupted | numbers("interrupted")) - resolved
+    hold = previous.resume_hold | frozenset(item.number for item in items
+                                             if item.state in ("interrupted", "pending") and item.caveat)
+    pending_lists = previous.pending_lists
+    if pending := numbers("pending") - resolved - hold:
+        pending_lists |= {(Path(folder).absolute(), pending)}
     return History(published=published, attempted=tried, unchecked=uncertain, with_pdf=complete,
                    missing_pdf=missing - held - complete, archives=archives - alerts,
                    manuscripts=manuscripts - alerts, interrupted=interrupted,
-                   other_pdf=previous.other_pdf - alerts, alerts=alerts)
+                   other_pdf=previous.other_pdf - alerts, alerts=alerts,
+                   not_started=previous.not_started - resolved - interrupted,
+                   resume_hold=hold - resolved, pending_lists=pending_lists)

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -150,10 +151,128 @@ class HistoryTests(ReadingLists):
         data["items"][1]["status"] = "not_started"
         self.index.write_text(json.dumps(data), encoding="utf-8")
         self.assertEqual(self.inspect().skip, {2})
+        self.assertFalse(self.inspect().unfinished)  # Contradictory receipt and request fields.
         receipt = self.directory / "paper-0003" / "access.json"
         for reason in ("provider_paused", "cancelled", "outside_selection"):
             self._set_reason(receipt, reason)
             self.assertEqual(self.inspect().skip, {2})
+            self.assertEqual(self.inspect().unfinished, {3})
+
+    def _pending(self, numbers=(2, 3, 4), *, stopped=True):
+        folder = self.parent / "stopped"
+        folder.mkdir(exist_ok=True)
+        data = access_batch._summary(self.catalog.select(numbers), [], stopped)
+        (folder / "summary.json").write_text(json.dumps(data), encoding="utf-8")
+        return folder
+
+    def test_unfinished_follows_selected_rows_and_respects_later_results_in_either_order(self):
+        for stopped in (False, True):
+            folder = self._pending(stopped=stopped)
+            pending = access_history.inspect(self.catalog, folder).check_pending()
+            self.assertEqual(pending.unfinished, {2, 3, 4})
+            self.assertIn("未开始", pending.label(4))
+            self.assertFalse(pending.skip)
+            self.assertEqual(self.catalog.suggest(history=pending), self.catalog.suggest())
+            for first, second in ((folder, self.directory), (self.directory, folder)):
+                history = access_history.inspect(self.catalog, first)
+                history = access_history.inspect(self.catalog, second, history)
+                self.assertEqual(history.check_pending().unfinished, {4})
+                self.assertEqual(history.skip, {2, 3})
+                self.assertEqual(history.missing_pdf, {2})
+                self.assertEqual(history.attempted, {3})
+
+    def test_unfinished_excludes_cross_batch_copies_alerts_and_unchecked_files(self):
+        past = self._pdf_variant("past", {"status": "matched_pending_review"}, raw=b"%PDF-checked")
+        folder = self._pending()
+        pending = access_history.inspect(self.catalog, folder)
+        other = access_history.skip_existing_pdfs(self.catalog, past)
+        self.assertEqual(access_history.inspect(self.catalog, folder, other).check_pending().unfinished, {3, 4})
+        self.assertEqual(access_history.skip_existing_pdfs(self.catalog, past, pending).check_pending().unfinished, {3, 4})
+        self._set_reason(self.directory / "paper-0003" / "access.json", "retracted")
+        self.receipt.write_bytes(b"bad")
+        for first, second in ((folder, self.directory), (self.directory, folder)):
+            history = access_history.inspect(self.catalog, second, access_history.inspect(self.catalog, first))
+            self.assertEqual(history.check_pending().unfinished, {4})
+            self.assertEqual(history.alerts, {3})
+            self.assertEqual(history.unchecked, {2})
+
+    def test_unfinished_does_not_turn_a_malformed_pending_row_into_a_retry(self):
+        folder = self._pending()
+        index = folder / "summary.json"
+        data = json.loads(index.read_bytes())
+        for change in ({"files": ["article.pdf"]}, {"requests": 0}, {"reason": "notice"},
+                       {"receipt": "paper-0003/access.json"}, {"attempts": []}):
+            with self.subTest(change=change):
+                changed = deepcopy(data)
+                changed["items"][1].update(change)
+                index.write_text(json.dumps(changed), encoding="utf-8")
+                self.assertEqual(access_history.inspect(self.catalog, folder).check_pending().unfinished, {2, 4})
+                for first, second in ((folder, self.directory), (self.directory, folder)):
+                    history = access_history.inspect(self.catalog, second, access_history.inspect(self.catalog, first))
+                    self.assertEqual(history.skip, {2, 3})
+                    self.assertEqual(history.check_pending().unfinished, {4})
+
+    def test_unfinished_holds_orphan_results_without_opening_them(self):
+        folder = self._pending()
+        before = access_history.inspect(self.catalog, folder)
+        self.assertEqual(access_history.inspect(self.catalog, folder, before), before)
+        self.assertFalse(before.unfinished)
+        orphan = folder / "paper-0003"
+        orphan.mkdir()
+        (orphan / "access.json").write_bytes(b"partial")
+        with patch.object(access_history, "_status", side_effect=AssertionError):
+            history = before.check_pending()
+        self.assertEqual(history.unfinished, {2, 4})
+        self.assertIn("待核对", history.label(3))
+        self.assertFalse(history.skip)
+        self.assertIs(history.check_pending(), history)
+        with patch.object(access_history, "_local_directory", return_value=False):
+            self.assertFalse(before.check_pending().unfinished)
+
+    def test_unfinished_holds_incomplete_or_contradictory_interruption_details(self):
+        receipt = self.directory / "paper-0003" / "access.json"
+        self._set_reason(receipt, "provider_paused")
+        original = json.loads(receipt.read_bytes())
+        summary = json.loads(self.index.read_bytes())
+        folder = self._pending((3,))
+        for changes in ({"pdf": {"status": "unavailable", "reason": "removed"}},
+                        {"attempts": [{"reason": "notice"}]},
+                        {"attempts": [{"status": "unconfirmed", "stage": "manifest",
+                                       "reason": "license_unconfirmed"}]}):
+            with self.subTest(changes=changes):
+                receipt.write_text(json.dumps({**original, **changes}), encoding="utf-8")
+                data = deepcopy(summary)
+                data["items"][1].update(**changes, receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest())
+                self.index.write_text(json.dumps(data), encoding="utf-8")
+                for first, second in ((folder, self.directory), (self.directory, folder)):
+                    history = access_history.inspect(self.catalog, second, access_history.inspect(self.catalog, first))
+                    self.assertFalse(history.check_pending().unfinished)
+                    self.assertIn("待核对", history.label(3))
+
+    def test_unfinished_cli_filters_display_and_suggestions_only_and_empty_means_empty(self):
+        folder = self._pending((2, 4))
+        args = ["--run", str(self.run), "--unfinished"]
+        previous = ["--previous", str(folder)]
+        with patch("litsearch.access_batch.ReadingClient", side_effect=AssertionError):
+            for extra in ([], ["--list"], [*previous, "--shelf"], [*previous, "--list", "--online"],
+                          [*previous, "--list", "--missing-pdf"], [*previous, "--numbers", "2", "--online"]):
+                with self.subTest(args=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main([*args, *extra])
+            for number, wanted in ((4, "4"), (3, "")):
+                self._pending((2, number))
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main([*args, *previous, "--list", "--previous", str(self.directory),
+                                           "--suggest-count", "1", "--with-pdf", "--prefer-open"]), 0)
+                message = output.getvalue()
+                self.assertNotIn(" 2. ", message)
+                self.assertNotIn(" 3. ", message)
+                if wanted:
+                    self.assertIn("★ 4. ", message)
+                    self.assertIn("--numbers 4 --with-pdf", message)
+                else:
+                    self.assertNotIn(" 4. ", message)
+                    self.assertNotIn("--numbers", message)
 
     def test_pdf_suggestions_are_separate_offline_and_keep_original_selection(self):
         history = self.inspect()

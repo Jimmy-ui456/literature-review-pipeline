@@ -150,6 +150,8 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     def reset_history():
         nonlocal history
         history = access_history.History()
+        unfinished.set(False)
+        unfinished_filter.pack_forget()
         histories.clear()
         other_lists.clear()
         undo.configure(state="disabled")
@@ -166,6 +168,12 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         if not loading and histories:
             answer = access_shelf.Request(catalog, tuple(histories))
             dialog.destroy()
+
+    def show_history():
+        note = f"本批 {len(histories)} 份清单。{history.note()}" if histories else ""
+        if other_lists:
+            note += f"跨批对照 {len(other_lists)} 份清单，跳过 {len(history.other_pdf)} 篇已有出版版 PDF。"
+        summary.configure(text=note, foreground=_INK)
 
     def load_history(*, across=False):
         from tkinter import filedialog
@@ -200,10 +208,9 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
                 history = task.result()
                 if Path(folder) not in folders:
                     folders.append(Path(folder))
-                note = f"本批 {len(histories)} 份清单。{history.note()}" if histories else ""
-                if other_lists:
-                    note += f"跨批对照 {len(other_lists)} 份清单，跳过 {len(history.other_pdf)} 篇已有出版版 PDF。"
-                summary.configure(text=note, foreground=_INK)
+                if histories:
+                    unfinished_filter.pack(side="right", padx=(12, 0))
+                show_history()
             except (OSError, ValueError):
                 summary.configure(text="清单不匹配或已损坏，仍保留原选择。", foreground=_ERROR)
             skip.configure(state="normal")
@@ -221,6 +228,9 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         refresh(position=(listing.curselection() or [0])[0])
 
     if reading:
+        unfinished = tk.BooleanVar(dialog)
+        unfinished_filter = ttk.Checkbutton(fields, text="只看未完成", variable=unfinished,
+                                            state="disabled", command=lambda: refresh())
         ttk.Checkbutton(fields, text="补查作者稿和存档", variable=repositories).pack(side="right", padx=(12, 0))
         ttk.Checkbutton(fields, text="同时获取公开 PDF", variable=pdf).pack(side="right", padx=(12, 0))
         actions = ttk.Frame(body)
@@ -313,7 +323,9 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         if reading:
             clear.configure(state="normal" if suggested and not loading else "disabled")
             hint_note = "清除推荐会保留手选。切换选项后可重新补齐。"
-            if spread.get() and chosen:
+            if unfinished.get() and not only.get():
+                hint_note = "保留全部已选项。请先确认原任务已停止。"
+            elif spread.get() and chosen:
                 platforms = {labels[n, pdf.get()].platform for n in chosen} - {""}
                 hint_note = f"已选含 {len(platforms)} 个平台线索，实际获取结果待查。"
             spread_note.configure(text=hint_note)
@@ -327,11 +339,22 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             shelf.configure(state="normal" if histories and not loading else "disabled")
 
     def refresh(*_, position=0):
+        nonlocal history
         needle = normalize_search_text(term.get()).strip().casefold()
         selected_only, show_gaps = only.get(), missing.get()
-        gap_filter.configure(state="disabled" if selected_only or gaps == len(index) else "normal")
+        subset = None
+        if reading:
+            if unfinished.get() and not selected_only:
+                if history.pending_lists:
+                    history = history.check_pending()
+                    show_history()
+                subset = history.unfinished
+            unfinished_filter.configure(state="normal" if histories and not selected_only else "disabled")
+        gap_filter.configure(state="disabled" if selected_only or subset is not None or gaps == len(index) else "normal")
+        if selected_only:
+            subset = chosen
         visible[:] = [c for c, text in index if needle in text
-                      and (c.number in chosen if selected_only else c.abstract_gap == show_gaps)]
+                      and (c.number in subset if subset is not None else c.abstract_gap == show_gaps)]
         listing.delete(0, "end")
         for c in visible:
             flag = "已选" if c.number in chosen else "　　"
@@ -342,7 +365,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
                     flag = "已选·推荐"
                 kind = "需手选 · " if prefer.get() and c.manual else f"{hint}线索 · " if hint else ""
                 if label := history.label(c.number):
-                    kind = label + " · "
+                    kind = label + " · " + ("需手选 · " if unfinished.get() and prefer.get() and c.manual else "")
             listing.insert("end", f"{flag}  {c.number}　{c.year or '—'}  {kind}{c.title}")
         if visible:
             pos = min(position, len(visible) - 1)

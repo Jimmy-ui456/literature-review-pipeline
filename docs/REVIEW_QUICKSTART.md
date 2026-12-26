@@ -255,6 +255,14 @@ python -m litsearch --from-discovery runs/search --review-decisions first.json -
 python -m litsearch.open_access --run runs/screen --list --prefer-open
 ```
 
+如果一批查询中途停止，先确认原任务已经结束。在“获取全文”中点“跳过已查…”，选同一次初筛的阅读清单，再勾选“只看未完成”。可以添加多份清单。列表只显示其中尚未开始或中断且没有其他结果的原序号。已有出版版、作者稿、存档、已尝试未取得及需核对的记录都不进入此筛选。跨批去重发现的出版版 PDF 也会排除。
+
+筛选不会自动选篇或联网。“补齐”只从当前列表推荐，保留手选。点“只看已选”可检查全部已选项，再决定是否发送。命令行可用以下命令在本地查看，把 `runs/reading` 换成旧阅读清单目录。
+
+```text
+python -m litsearch.open_access --run runs/screen --previous runs/reading --list --unfinished --prefer-open
+```
+
 阅读清单中有正文时，可用 `reading.txt` 浏览段落，用 `article.xml` 或 `article.pdf` 核对表格、公式和图注。只有链接时需要自行查看原文。获取全文不会替你核验撤稿和更正，也不会批准引用。详见[多平台检索和获取全文](OPEN_READING.md)。
 
 ## 4. 表格单独逐格看
