@@ -115,8 +115,16 @@ def _word(path: Path, title: str, note: str, body: list[tuple[str, str]]) -> boo
             border.getparent().remove(border)
     document.add_paragraph(title, "Title")
     document.add_paragraph(note)
+    # Style ids belong to this document. Resolve each name through python-docx
+    # once, including the implicit default (None), then reuse its XML value.
+    style_ids: dict[str, str | None] = {}
     for style, text in body:
-        document.add_paragraph(_clean(text), style)
+        paragraph = document.add_paragraph(_clean(text))
+        if style not in style_ids:
+            paragraph.style = style
+            style_ids[style] = paragraph._p.style
+        else:
+            paragraph._p.style = style_ids[style]
     document.save(str(path))
     return True
 
