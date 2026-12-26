@@ -109,6 +109,23 @@ VALUE_RE = re.compile(
 
 # Recognize common cross-disciplinary measurements on human-written claims.
 # Preserve case for symbols. These cues neither convert units nor assign numbers to targets.
+# The versioned card hints above have their own grammar. During review, read
+# the original quotation, including comparisons, small signs and Word hyphens.
+_REVIEW_RANGE_SEP = rf"(?:{_RANGE_SEP}|[‐‑‒])"
+_REVIEW_RANGE = rf"{_VALUE_WITH_ERROR}(?:\s*{_REVIEW_RANGE_SEP}\s*{_VALUE_WITH_ERROR})?"
+_RELATION_SYMBOLS = "<>≤≥≈≠≦≧≪≫≲≳≃≅∼≮≯≰≱≉⩽⩾"
+_RELATION = rf"(?:[!~<>]=|<>|[=<>]\u0338|[{_RELATION_SYMBOLS}])"
+_COMPARISON = rf"(?:{_RELATION}|~)"
+_OPERATOR_START = rf"(?<![0-9_.^−⁻/⁄+~{_RELATION_SYMBOLS}\u0338-])(?<!\d,)"
+_NUMBER_START = rf"(?<![A-Za-z]){_OPERATOR_START}"
+_SMALL_SIGNS = str.maketrans("﹢﹣﹤﹥﹦", "+-<>=")
+_SIGN_GAP = re.compile(rf"(?<=[+−~{_RELATION_SYMBOLS}\u0338=-])\s*\u200b[\s\u200b]*")
+_INVISIBLE_GAP = r"\s*\u200b[\s\u200b]*"
+_BROKEN_NUMBER = re.compile(
+    rf"(?<=\d)(?:{_INVISIBLE_GAP}(?:\.[\s\u200b]*)?|\.{_INVISIBLE_GAP}|\s*[eE]\s*[‐‑‒–—]\s*)(?=\d)|"
+    rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*[~∼]\s*(?=\.?\d)"
+)
+_DETACHED_SIGN = re.compile(rf"(?:[{_RELATION_SYMBOLS}\u0338~+−-]|[!<>~]=)\s*$")
 _PHYSICAL_UNIT = (
     r"(?-i:(?:[fpnμµumkMGT]?(?:W|V|Hz|J|A|Ω|eV)|[fpnμµum]s|s|min|h|dBm?|[kmMG]?Pa|"
     r"(?:k|c|m|µ|μ|u|n|p)?m(?:[²³]|[23]|\^[23])?|[μµum]?L|K|ppm|℃|°(?:\s*[CF])?|"
@@ -125,7 +142,7 @@ _MEASURE_UNIT = (
 _UNIT_END = r"(?:(?![A-Za-z0-9_Ωμµ])|(?<=%)(?=CI\b))"
 _KNOWN_QUANTITY_UNIT = rf"(?:{_PERCENT_ERROR}|{_MEASURE_UNIT})"
 _KNOWN_QUANTITY_RE = re.compile(
-    rf"{_CHINESE_RATIO}|(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*{_KNOWN_QUANTITY_UNIT}"
+    rf"{_CHINESE_RATIO}|(?<![A-Za-z0-9_.]){_REVIEW_RANGE}\s*{_KNOWN_QUANTITY_UNIT}"
     rf"{_UNIT_END}", re.I
 )
 _REPEATED_REVIEW_UNIT = re.compile(
@@ -137,14 +154,15 @@ _POWER_SUFFIX = re.compile(
     rf"\s*(?:[⁺⁻]?[{_SUP_DIGITS}]|\^\s*[\(\{{]?\s*[-+−]?\s*\d|"
     rf"[−-]\s*1(?!\d|\.\d|\s*{_MEASURE_UNIT}{_UNIT_END}))", re.I
 )
-_STAT_PREFIX = r"(?<![A-Za-z0-9_])(?:p(?:[- ]?value|\s+for\s+trend)?|n|r(?:²|\^2)?)\s*(?:[<>]=?|[=≤≥≈])\s*"
+_STAT_PREFIX = rf"(?<![A-Za-z0-9_])(?:p(?:[- ]?value|\s+for\s+trend)?|n|r(?:²|\^2)?)\s*(?:{_RELATION}|=)\s*"
 _STATISTIC = re.compile(rf"{_STAT_PREFIX}{_SIGNED}(?![A-Za-z0-9_])", re.I)
 _STAT_COMMA = re.compile(rf"{_STAT_PREFIX}[+−-]?\d+,\d", re.I)
 _RATIO = re.compile(rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*:\s*{_DECIMAL}(?![A-Za-z0-9_:]|\.\d)")
 _LITERAL_CONTINUATION = re.compile(
-    rf"[.,]\d|\s*(?:{_RANGE_SEP}\s*[+−-]?\s*\.?\d|{_MEASURE_UNIT}{_UNIT_END}|[/⁄]\s*\d)", re.I
+    rf"[.,]\d|\s*(?:{_REVIEW_RANGE_SEP}\s*[+−-]?\s*\.?\d|{_MEASURE_UNIT}{_UNIT_END}|[/⁄]\s*\d)", re.I
 )
 _LITERAL_ENDPOINT = re.compile(rf"\d\s*{_RANGE_SEP}\s*$", re.I)
+_RATIO_ENDPOINT = re.compile(r"\d\s*[‐‑‒]\s*$")
 _SPLIT_EXPONENT = re.compile(rf"(?<![\d.]){_DECIMAL}\s+[eE]\s*\d+\s*{_KNOWN_QUANTITY_UNIT}{_UNIT_END}")
 SCORE_METRICS = {
     "accuracy": r"(?<![A-Za-z])accuracy(?![A-Za-z])|准确率",
@@ -163,16 +181,16 @@ SCORE_METRICS = {
 # percentage, a model/year label, or the first operand of an incomplete error.
 _SCORE_NAME = rf"(?:{'|'.join(SCORE_METRICS.values())})"
 _SCORE_PREFIX = rf"{_SCORE_NAME}(?:\s*(?:of|is|was|为|达到?|=|:))?\s*"
-_SCORE_NUMBER = rf"(?:(?:[<>]=?|[≤≥≈~])\s*)?{_VALUE_RANGE}"
+_SCORE_NUMBER = rf"(?:{_COMPARISON}\s*)?{_REVIEW_RANGE}"
 _SCORE = re.compile(
     rf"{_SCORE_PREFIX}(?P<score>{_SCORE_NUMBER})"
-    rf"(?![0-9A-Za-z_]|[.,][\d{_SUP_DIGITS}]|\s*(?:{_MEASURE_UNIT}{_UNIT_END}|{_PLUS_MINUS}|[/⁄]|{_RANGE_SEP}\s*\d))",
+    rf"(?![0-9A-Za-z_]|[.,][\d{_SUP_DIGITS}]|\s*(?:{_MEASURE_UNIT}{_UNIT_END}|{_PLUS_MINUS}|[/⁄]|{_REVIEW_RANGE_SEP}\s*\d))",
     re.I,
 )
 _SCORE_AFTER = re.compile(
-    rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)(?P<score>{_SCORE_NUMBER})\s+{_SCORE_NAME}", re.I
+    rf"{_NUMBER_START}(?P<score>{_SCORE_NUMBER})\s+{_SCORE_NAME}", re.I
 )
-_SUSPECT_SCORE = re.compile(rf"{_SCORE_PREFIX}(?:[<>]=?|[≤≥≈~])?\s*[+−-]?(?:\d*[.]\d+|\d+,\d+)", re.I)
+_SUSPECT_SCORE = re.compile(rf"{_SCORE_PREFIX}{_COMPARISON}?\s*[+−-]?(?:\d*[.]\d+|\d+,\d+)", re.I)
 
 
 def _scores(text: str):
@@ -247,6 +265,11 @@ def _comparable(text: str, *, review: bool = False) -> str:
     # the original sentence when it contains mixed-width numbers or units.
     if not text.isascii() and _WIDTH_CHANGE.search(text):
         text = text.translate(_FULLWIDTH_ASCII)
+    if review and not text.isascii():
+        if re.search("[﹢-﹦]", text):
+            text = text.translate(_SMALL_SIGNS)
+        if "\u200b" in text:
+            text = _SIGN_GAP.sub(lambda m: m[0].replace("\u200b", " "), text)
     if "±" in text or ("+" in text and "/" in text):
         # Mask only a byte-for-byte identical repeated unit in the matching
         # view. Keep the original offsets and spelling in the evidence.
@@ -274,8 +297,10 @@ def _incomplete(match: re.Match, *, hint: bool = False) -> bool:
 
 def _partial_literal(match: re.Match) -> bool:
     """A statistic or ratio must not stand in for a longer quantity or a range endpoint."""
+    before = match.string[max(0, match.start() - 48):match.start()]
     return bool(_LITERAL_CONTINUATION.match(match.string, match.end())
-                or _LITERAL_ENDPOINT.search(match.string, max(0, match.start() - 48), match.start()))
+                or _LITERAL_ENDPOINT.search(before)
+                or (match[0][0].isdigit() and _RATIO_ENDPOINT.search(before)))
 
 
 def quantity_candidates(text: str) -> list[str]:
@@ -296,11 +321,13 @@ def quantity_candidates(text: str) -> list[str]:
 _REVIEW_UNIT = (
     rf"(?:{_MEASURE_UNIT}|(?:[-‐‑–—]\s*)?folds?|倍){_UNIT_END}"
 )
+# A Word hyphen between two complete measurements may separate unrelated
+# results. Join them only if both units are identical, including symbol case.
+_AFTER_UNIT = rf"(?:{_RANGE_SEP}|[‐‑‒](?=\s*{_VALUE_WITH_ERROR}\s*(?-i:(?P=first_unit)){_UNIT_END}))"
 _REVIEW_RE = re.compile(
     rf"(?P<literal>{_CHINESE_RATIO}|{_STATISTIC.pattern}|{_RATIO.pattern})|"
-    rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)"
-    rf"(?P<value>(?:(?:[<>]=|[<>≤≥≈~])\s*)?{_VALUE_WITH_ERROR}"
-    rf"(?:\s*(?:(?P<first_unit>{_REVIEW_UNIT})\s*)?{_RANGE_SEP}\s*{_VALUE_WITH_ERROR})?)"
+    rf"(?P<value>{_OPERATOR_START}(?:{_COMPARISON}\s*|(?<![A-Za-z])){_VALUE_WITH_ERROR}"
+    rf"(?:\s*(?:(?P<first_unit>{_REVIEW_UNIT})\s*{_AFTER_UNIT}|{_REVIEW_RANGE_SEP})\s*{_VALUE_WITH_ERROR})?)"
     rf"\s*(?P<unit>{_REVIEW_UNIT})",
     re.I,
 )
@@ -310,7 +337,7 @@ def reading_key(value: str, unit: str) -> tuple[str, str]:
     """Permit typography changes only. Do not convert units or ignore SI case."""
     def compact(text: str) -> str:
         view = normalize_scientific_text(text).strip().replace("−", "-")
-        view = re.sub(r"\s+", " ", view)
+        view = re.sub(r"[\s\u200b]+", " ", view)
         # In particular, 8 2.1 cannot become 82.1.
         return re.sub(r"(?<!\d) | (?!\d)", "", view)
 
@@ -333,11 +360,17 @@ def readings(text: str) -> list[Reading]:
     if not _NUMERAL.search(text):
         return []
     view = _comparable(text, review=True)
+    if "~" in view or (not view.isascii() and re.search("[\u200b‐‑‒–—∼]", view)):
+        # Do not lift a partial decimal, exponent or tilde range out of context.
+        # An underscore prevents a numeric boundary on both sides without
+        # concatenating digits or moving any source offsets.
+        view = _BROKEN_NUMBER.sub(lambda m: "_" * len(m[0]), view)
     labels = _Covered(m.span() for m in _LABEL.finditer(view))
     unclear = _Covered(m.span() for m in _UNCLEAR_PRODUCT.finditer(view)) if _HAS_PRODUCT.search(view) else None
     result = []
     for match in _REVIEW_RE.finditer(view):
         if (labels.contains(match) or (unclear and unclear.overlaps(match))
+                or _DETACHED_SIGN.search(view, max(0, match.start() - 48), match.start())
                 or _incomplete(match, hint=True) or _POWER_SUFFIX.match(view, match.end())):
             continue
         start, end = match.span()
