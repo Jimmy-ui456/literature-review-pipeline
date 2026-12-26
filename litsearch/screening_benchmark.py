@@ -60,10 +60,11 @@ def _run_info(folder: Path) -> tuple[Topic, dict]:
     return topic, manifest
 
 
-def _records(folder: Path, manifest: dict, stage: str) -> list[Record]:
+def _records(folder: Path, manifest: dict, stage: str, *,
+             comparison_alerts: dict[int, str] | None = None) -> list[Record]:
     name = _STAGES[stage]
     source = {}
-    rows = _load_records(folder / name, manifest=source)
+    rows = _load_records(folder / name, manifest=source, comparison_alerts=comparison_alerts)
     count = manifest["counts"].get(stage)
     if type(count) is not int or count != len(rows):
         raise ValueError(f"{name} 行数与运行清单不一致")
@@ -256,12 +257,15 @@ def _compare(runs: list[Path], path: Path) -> None:
     from .candidate_diff import write_comparison
     if path.suffix.lower() != ".csv":
         raise ValueError("候选对照请使用新的 .csv 文件名")
-    records, info = [], []
+    records, info, alerts = [], [], []
     for folder in runs:
         topic, manifest = _run_info(folder)
-        records.append(_records(folder, manifest, "retained"))
+        # Legacy snapshots without checksums supply bibliographic signals only.
+        labels = {} if "record_files_sha256" in manifest else None
+        records.append(_records(folder, manifest, "retained", comparison_alerts=labels))
+        alerts.append(labels)
         info.append(_input_summary(topic, manifest))
-    counts = write_comparison(path, *records)
+    counts = write_comparison(path, *records, first_alerts=alerts[0], second_alerts=alerts[1])
     print(f"第一轮保留 {len(records[0])} 条，第二轮保留 {len(records[1])} 条。")
     print("，".join(f"{label} {count}" for label, count in counts.items()) + "。")
     if info[0]["topic_hash"] != info[1]["topic_hash"]:

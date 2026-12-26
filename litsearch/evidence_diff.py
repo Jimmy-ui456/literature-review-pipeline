@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .candidate_diff import _check_reason, _identifiers, _paired_indices
+from .candidate_diff import _alert_note, _alerts, _check_reason, _identifiers, _paired_indices
 from .evidence import _reference_fields, _reference_hash, text_hash
 from .models import Record
 from .outputs import checked_screen_rows, excel_safe
@@ -22,6 +22,7 @@ _GROUPS = {
     "提取版本": ("extractor_version",), "书目校验值": ("reference_sha256",), "卡编号": ("id",),
 }
 _TECHNICAL = {"提取版本", "书目校验值", "卡编号"}
+_ENCODER = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 @dataclass(slots=True)
@@ -29,14 +30,19 @@ class _Summary:
     identifiers: dict[str, str]
     fields: tuple
     signatures: dict[str, str]
-    count: int
+    alerts: str
+
+    @property
+    def has_cards(self) -> bool:
+        # Rows without cards still carry identifiers and possible source alerts.
+        return bool(self.signatures)
 
 
 def _summarize(row: Record, index: int, topic_hash: str) -> _Summary:
     cards = row.evidence
     common = (index, row.title, row.doi, row.pmid, row.pmcid)
     if not cards:
-        return _Summary(_identifiers(row), (*common, 0, 0, "", ""), {}, 0)
+        return _Summary(_identifiers(row), (*common, 0, 0, "", ""), {}, _alerts(row))
     seen, pages, versions = set(), set(), set()
     for card in cards:
         uid = card.get("id")
@@ -55,11 +61,14 @@ def _summarize(row: Record, index: int, topic_hash: str) -> _Summary:
     # pages, eligibility swaps or repeated quotations from different places.
     signatures = {"课题": topic_hash, "引用书目": _reference_hash(_reference_fields(row))}
     for name, keys in _GROUPS.items():
-        values = [[card.get(k) for k in keys] for card in cards]
-        signatures[name] = text_hash(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        # These comparisons are local to this invocation. A single field
+        # needs no additional per-card wrapper to preserve its order.
+        values = ([card.get(keys[0]) for card in cards] if len(keys) == 1
+                  else [[card.get(k) for k in keys] for card in cards])
+        signatures[name] = text_hash(_ENCODER.encode(values))
     fields = (*common, len(cards), sum(c["eligible"] for c in cards),
               "、".join(map(str, sorted(pages))), "、".join(sorted(versions)))
-    return _Summary(_identifiers(row), fields, signatures, len(cards))
+    return _Summary(_identifiers(row), fields, signatures, _alerts(row))
 
 
 def _snapshot(folder: Path, manifest: dict) -> list[_Summary]:
@@ -76,15 +85,15 @@ def write_evidence_comparison(path: Path, runs: list[tuple[Path, dict]]) -> Coun
     for i, j, ambiguous in _paired_indices(a, b):
         old = first[i] if i is not None else None
         new = second[j] if j is not None else None
-        if not ((old and old.count) or (new and new.count)):
+        if not ((old and old.has_cards) or (new and new.has_cards)):
             continue
         changes, reason = [], ""
         if ambiguous:
             label = "需核对编号"
             reason = _check_reason(a[i] if i is not None else b[j])
-        elif not old or not old.count:
+        elif not old or not old.has_cards:
             label = "仅第二轮有证据"
-        elif not new or not new.count:
+        elif not new or not new.has_cards:
             label = "仅第一轮有证据"
         else:
             changes = [k for k, v in old.signatures.items() if new.signatures[k] != v]
@@ -94,6 +103,7 @@ def write_evidence_comparison(path: Path, runs: list[tuple[Path, dict]]) -> Coun
                 label = "仅版本或校验变化"
             else:
                 label = "证据有变化"
+        reason += _alert_note(old.alerts if old else "", new.alerts if new else "")
         groups[label].append(("、".join(changes), reason, old, new))
 
     blank = ("",) * len(_COLUMNS)
@@ -103,5 +113,5 @@ def write_evidence_comparison(path: Path, runs: list[tuple[Path, dict]]) -> Coun
         for label in _ORDER:
             for changes, reason, old, new in groups[label]:
                 fields = (*(old.fields if old else blank), *(new.fields if new else blank))
-                writer.writerow([label, changes, reason, *map(excel_safe, fields)])
+                writer.writerow([label, changes, reason, *(excel_safe(v) if v else v for v in fields)])
     return Counter({label: len(groups[label]) for label in _ORDER})
