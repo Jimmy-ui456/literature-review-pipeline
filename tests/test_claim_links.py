@@ -321,6 +321,38 @@ class DraftLinkTests(unittest.TestCase):
                 self.assertEqual(result["counts"]["matched"], 2)
                 self.assertEqual(digest(folder / name), before)
 
+    def test_multiple_runs_resolve_the_new_destination_once_and_guard_every_input(self):
+        sources = [shutil.copytree(self.source, self.root / name) for name in ("one", "two", "three")]
+        self.doc.write_text(CLAIM + " [1]" + BIB, encoding="utf8")
+        resolve = Path.resolve
+        resolved = []
+
+        def track(path, *args, **kwargs):
+            resolved.append(path)
+            return resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", track):
+            result = claim_links.run(self.doc, sources, self.out)
+        self.assertEqual(result["counts"]["matched"], 1)
+        self.assertEqual(resolved.count(self.out), 1)
+        for source in sources:
+            nested = self.root / "one" / ".." / source.name / "new" / "output"
+            with self.subTest(source=source.name), self.assertRaisesRegex(ValueError, "输入目录外"):
+                claim_links.run(self.doc, sources, nested)
+            self.assertFalse((source / "new").exists())
+
+    def test_existing_output_or_symbolic_link_stops_before_resolving_the_target(self):
+        self.doc.write_text("Original draft", encoding="utf8")
+        self.out.mkdir()
+        with patch.object(Path, "resolve", side_effect=AssertionError("must not follow existing paths")):
+            for target in (self.out, self.doc):
+                with self.assertRaisesRegex(ValueError, "新输出目录"):
+                    claim_links.run(self.doc, [self.source], target)
+            with patch.object(Path, "is_symlink", return_value=True), self.assertRaisesRegex(ValueError, "新输出目录"):
+                claim_links.run(self.doc, [self.source], self.root / "link")
+        self.assertEqual(self.doc.read_text(encoding="utf8"), "Original draft")
+        self.assertFalse(list(self.out.iterdir()))
+
     def test_changed_review_cannot_be_resurrected_by_replacing_the_export_hash(self):
         for key in ("claim_id", "quantity_check", "quote"):
             with self.subTest(key=key):
