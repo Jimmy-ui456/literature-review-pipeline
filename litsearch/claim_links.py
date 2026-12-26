@@ -241,10 +241,11 @@ def _claim_entry(claim) -> dict:
 
 
 def _ordinary_field_markers(root) -> dict[int, list[int]]:
-    """Locate citation markers that borrow visible text from non-citation fields."""
+    """Locate citations from ordinary fields and measurements containing page numbers."""
     from .citation_numbers import NUMERIC_GROUPS, ordinary_field_text_nodes, word_field_mask, word_text
 
-    ordinary = ordinary_field_text_nodes(root)
+    page_numbers = set()
+    ordinary = ordinary_field_text_nodes(root, page_numbers=page_numbers)
     if not ordinary:
         return {}
 
@@ -261,11 +262,19 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
             continue
         mask = word_field_mask(paragraph, ordinary, strip_zero_width=True)
         leading = len(raw) - len(raw.lstrip())
+        offsets = []
         for mark in bracket_matches(raw):
             if mask.find(b"\x01", mark.start(), mark.end()) < 0:
                 continue
             if NUMERIC_GROUPS.fullmatch(mark[0]) or any(_inline_keys(mark[0])):
-                affected.setdefault(number, []).append(mark.start() - leading)
+                offsets.append(mark.start() - leading)
+        if page_numbers and any(el in page_numbers for el in paragraph.iter()):
+            # Repagination can change a displayed score without editing the text.
+            pages = word_field_mask(paragraph, page_numbers, strip_zero_width=True)
+            offsets.extend(r.start - leading for r in readings(raw)
+                           if pages.find(b"\x01", r.start, r.end) >= 0)
+        if offsets:
+            affected[number] = sorted(offsets)
     return affected
 
 

@@ -57,13 +57,18 @@ def word_text(element) -> str:
     return "".join(word_piece(node) for node in element.iter())
 
 
-def ordinary_field_text_nodes(root) -> set:
+_PAGE_CODE = re.compile(r"^\s*(?:PAGE|PAGEREF|NUMPAGES|SECTIONPAGES)\b", re.I | re.ASCII)
+
+
+def ordinary_field_text_nodes(root, *, page_numbers: set | None = None) -> set:
     """Find text in simple or non-Zotero fields, including nested and multi-paragraph results."""
     ordinary = set()
     stack = []
     for el in root.iter():
         if el.tag == _W + "fldSimple":
             ordinary.update(el.iter(_W + "t"))
+            if page_numbers is not None and _PAGE_CODE.match(el.get(_W + "instr", "")):
+                page_numbers.update(el.iter(_W + "t"))
         elif el.tag == _W + "fldChar":
             kind = el.get(_W + "fldCharType")
             if kind == "begin":
@@ -75,6 +80,8 @@ def ordinary_field_text_nodes(root) -> set:
             stack[-1] = (stack[-1] + (el.text or "")).lstrip()[:32]
         elif el.tag == _W + "t" and stack and any(not code.startswith("ADDIN ZOTERO_") for code in stack):
             ordinary.add(el)
+            if page_numbers is not None and any(_PAGE_CODE.match(code) for code in stack):
+                page_numbers.add(el)
     return ordinary
 
 

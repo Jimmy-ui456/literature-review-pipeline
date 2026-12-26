@@ -20,6 +20,6 @@ python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-
 
 普通链接如 `[1](https://example.org)` 不能充当编号引文。Markdown 的围栏代码块及其中的参考文献示例不参与计数或匹配。`excluded_markdown_lines` 记录略过的行数，围栏未闭合时需检查文稿。
 
-若 Word 正文方括号里的编号、DOI 或 PMID 使用了页码、计数或普通交叉引用域的显示文字，受影响的句子会提示 `word_fields_uncertain`。请在 Word 中核对该域实际指向的内容。正文其他位置的普通页码不会单独触发这项提示。
+若 Word 正文方括号里的编号、DOI 或 PMID 使用了页码、计数或普通交叉引用域的显示文字，受影响的句子会提示 `word_fields_uncertain`。页码或页数参与组成读数时也需复核。例如“82.1%”的最后一位来自自动页码，重新分页就可能改变数值。请在 Word 中核对该域实际指向的内容。正文其他位置的普通页码不会单独触发这项提示。
 
 该检查只覆盖正文可读文字及所支持的标记。未识别到引用、定量信号或已审原句的文字计入 `unassessed`。作者年份引文、脚注、文本框、图像、公式、复杂 Markdown 和跨句论证需另查。检查不会联网刷新出版状态、修改稿件或批准科学结论。
