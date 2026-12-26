@@ -89,6 +89,27 @@ class Catalog:
     leads: list[Lead] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class _SingleIdReview:
+    run: int
+    key: str
+    signature: str
+    quantity_hold: bool
+
+
+def _review_signature(row: Record) -> str:
+    """Require four complete, exact fields. Never substitute an unverified abstract."""
+    if row.identity_status != "verified" or not row.verified_abstract.strip():
+        return ""
+    reference = _reference_fields(row)
+    title, year, authors = reference["title"], reference["year"], reference["authors"]
+    if not isinstance(authors, list) or not authors:
+        return ""
+    if any(not isinstance(s, str) or not s.strip() for s in (title, year, *authors)):
+        return ""
+    return digest([title, year, authors, text_hash(row.verified_abstract)])
+
+
 @dataclass
 class _SourceChecks:
     """Index holds across runs without retaining full records or changing their identifiers."""
@@ -96,8 +117,9 @@ class _SourceChecks:
     blocked: set[str] = field(default_factory=set)
     signatures: _RowSignatures = field(default_factory=_RowSignatures)
     aliases: dict[str, str] = field(default_factory=dict)
+    separate_reviews: list[_SingleIdReview] = field(default_factory=list)
 
-    def observe(self, row: Record, step: str) -> None:
+    def observe(self, row: Record, step: str, *, run: int | None = None) -> None:
         # Replay only forward links, including notices from runs with no decisions.
         # Incoming links and synthetic batch warnings must never relay a hold.
         for link in _outgoing(row, use_checks=True):
@@ -120,6 +142,11 @@ class _SourceChecks:
         if not hold and row.identity_status != "verified":
             return
         ids = {f"{kind}:{value}" for kind, value in _checked_ids(row, use_checks=True)}
+        if (run is not None and len(ids) == 1 and bool(row.doi) != bool(row.pmid)
+                and row.review_status in {"approved", "blocked_quantity"}):
+            if signature := _review_signature(row):
+                self.separate_reviews.append(_SingleIdReview(
+                    run, next(iter(ids)), signature, row.review_status == "blocked_quantity"))
         if hold or len(ids) > 2:
             self.blocked.update(ids)
         elif len(ids) == 2:
@@ -133,6 +160,26 @@ class _SourceChecks:
 
     def expand(self, ids: set[str]) -> set[str]:
         return ids | {self.aliases[key] for key in ids if key in self.aliases}
+
+    def possible_quantity_copies(self) -> set[str]:
+        """Flag only an opposite identifier from another run. Never create an alias."""
+        # A later run can establish either a common identity or two distinct
+        # identities. Let verified links take precedence over text similarity.
+        held_in: dict[tuple[str, str], set[int]] = {}
+        for row in self.separate_reviews:
+            if row.quantity_hold and row.key not in self.aliases:
+                other = "pmid" if row.key.startswith("doi:") else "doi"
+                held_in.setdefault((row.signature, other), set()).add(row.run)
+        suspects = set()
+        if not held_in:
+            return suspects
+        for row in self.separate_reviews:
+            if row.quantity_hold or row.key in self.aliases:
+                continue
+            runs = held_in.get((row.signature, row.key.partition(":")[0]))
+            if runs and (row.run not in runs or len(runs) > 1):
+                suspects.add(row.key)
+        return suspects
 
 
 def _decision(item: dict) -> dict:
@@ -229,7 +276,7 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, 
         step = _step(row, candidate is not None, cards)
         if row.relevance_score <= 0 and has_retraction_label(row):
             step = "retraction_label"
-        checks.observe(row, step)
+        checks.observe(row, step, run=n if compare_copies else None)
         if step != "approved":
             if row.review_status == "approved":
                 raise ValueError("审核记录仍有身份、候选资格或通知问题")
@@ -286,12 +333,16 @@ def load_catalog(folders: list[Path]) -> Catalog:
         for key in checks.expand(_identifiers(claim.paper["doi"], claim.paper["pmid"])):
             versions.setdefault(key, set()).add(claim.paper["reference_sha256"])
 
+    possible_copies = checks.possible_quantity_copies()
+
     def caution(doi: str, pmid: str) -> str:
         ids = checks.expand(_identifiers(doi, pmid))
         if ids & checks.blocked:
             return "同一编号另有排除、冲突或更新通知，需核对"
         if any(len(versions.get(i, ())) > 1 for i in ids):
             return "同一编号存在不同书目版本，需核对"
+        if ids & possible_copies:
+            return "与另一批数值存疑的论文可能是同一篇，请核对编号和原文"
         return ""
 
     for claim in catalog.claims.values():
