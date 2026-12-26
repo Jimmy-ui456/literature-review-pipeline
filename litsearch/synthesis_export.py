@@ -26,6 +26,23 @@ def _tex(value: str) -> str:
     return _clean(value).translate(_TEX)
 
 
+def _tex_doi(doi: str) -> str:
+    """Keep short DOIs intact and let long ones wrap within the bibliography."""
+    # With the 11pt layout, 34 full-width characters fit on a line. Aim for
+    # 24 per chunk and leave room to move a break past a run of hyphens.
+    # PDF readers may drop a line-final hyphen and TeX combines adjacent ones.
+    chunks = []
+    start = 0
+    while len(doi) - start > 34:
+        end = start + 24
+        while end < start + 34 and doi[end - 1] == "-":
+            end += 1
+        chunks.append(doi[start:end])
+        start = end
+    chunks.append(doi[start:])
+    return r"\allowbreak{}".join(r"\mbox{" + re.sub("-(?=-)", "-{}", _tex(c)) + "}" for c in chunks)
+
+
 def _heading(value: str) -> str:
     """Do not let a heading supply a citation or terminate the existing citation scanners."""
     value = _clean(value)
@@ -148,12 +165,14 @@ def write_manuscript(folder: Path, title: str, blocks: list[Block]) -> dict:
             keys = ",".join(references[key].key for key in papers)
             tex.extend([_tex(text) + r"\cite{" + keys + "}", ""])
     tex.append(r"\begin{thebibliography}{" + str(len(references)) + "}")
+    tex.append(r"\raggedright")
     for entry in references.values():
         parts = [v for v in (", ".join(a for a, _ in entry.names), entry.title, entry.container,
                              entry.year, entry.doi or "PMID " + entry.pmid) if v]
         description = " ".join(v if v.endswith((".", "。", "?", "？", "!", "！")) else v + "."
-                               for v in parts[:-1]) + " " + parts[-1]
-        tex.append(r"\bibitem{" + entry.key + "} " + _tex(description))
+                               for v in parts[:-1])
+        identifier = _tex_doi(entry.doi) if entry.doi else _tex(parts[-1])
+        tex.append(r"\bibitem{" + entry.key + "} " + _tex(description) + " " + identifier)
     tex.extend([r"\end{thebibliography}", r"\end{document}", ""])
     (folder / "manuscript.md").write_text("\n".join(md), encoding="utf-8")
     (folder / "manuscript.tex").write_text("\n".join(tex), encoding="utf-8")
