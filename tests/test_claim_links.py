@@ -124,6 +124,29 @@ class DraftLinkTests(unittest.TestCase):
                                                           "(https://doi.org/" + DOI + ")"))
         self.assertEqual(report["status"], "matched")
 
+    def test_markdown_links_and_fenced_examples_are_not_evidence_for_the_body(self):
+        for token in ("[1](https://example.org/a)", "[1][guide]", "[1](#target)"):
+            for claim in (CLAIM, CLAIM.rstrip("。")):
+                with self.subTest(claim=claim, token=token):
+                    result = self.audit(claim + " " + token + BIB)
+                    self.assertEqual(result["status"], "needs_review")
+                    self.assertFalse(result["claim_index"])
+                    self.assertFalse(any(row["claim_ids"] for row in result["sentences"]))
+        for fence in ("```", "~~~", "````"):
+            with self.subTest(fence=fence):
+                code = f"{fence}text\n{CLAIM} [1]\nReferences\n[1] 10.1234/not-real\n{fence}\n"
+                result = self.audit(code + CLAIM + " [1]" + BIB)
+                self.assertEqual(result["status"], "matched")
+                self.assertEqual(result["excluded_markdown_lines"], 5)
+                self.assertEqual(len(result["sentences"]), 1)
+                self.assertEqual(result["sentences"][0]["claim_ids"], [self.uid])
+                only_code = self.audit(code)
+                self.assertEqual(only_code["status"], "needs_review")
+                self.assertFalse(only_code["claim_index"])
+        result = self.audit(CLAIM + " [1]\n```\n" + BIB)
+        self.assertIn("unclosed_markdown_fence", result["document_issues"])
+        self.assertFalse(result["claim_index"])
+
     def test_displaying_a_qualitative_source_keeps_its_location_without_making_up_readings(self):
         other = next(c for c in self.catalog.claims.values() if c.uid != self.uid)
         result = self.audit(other.text + " [1]" + BIB)

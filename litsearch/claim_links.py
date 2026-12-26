@@ -22,6 +22,7 @@ _PMID = re.compile(r"(?i)(?<![A-Za-z])PMID\s*[:：]?\s*([1-9][0-9]{0,9})(?!\d)")
 _BOUNDARY = re.compile(r"[。！？]|[.!?](?=\s|\[|$)")
 _SPACE = re.compile(r"\s*")
 _TERMINAL = re.compile(r"[。.]$")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _HINTS = {
     **ISSUE_TEXT,
     "missing_citation": "未找到本句的方括号引文",
@@ -44,6 +45,22 @@ def _wording(text: str) -> str:
     return _TERMINAL.sub("", " ".join(text.split())).rstrip()
 
 
+def _markdown_lines(lines: list[str]) -> tuple[list[str], bool]:
+    """Exclude fenced examples before looking for a bibliography heading."""
+    kept = []
+    fence = ""
+    for line in lines:
+        marker = _FENCE.fullmatch(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            kept.append(html.unescape(re.sub(r"\\([_\W])", r"\1", line)))
+    return kept, bool(fence)
+
+
 def _sentences(paragraph: str):
     """Keep trailing citations with the preceding sentence, before or after the full stop."""
     start = 0
@@ -52,6 +69,10 @@ def _sentences(paragraph: str):
             continue
         end = boundary.end()
         while marker := BRACKETS.match(paragraph, _SPACE.match(paragraph, end).end()):
+            if paragraph.startswith("(", marker.end()):
+                # Keep a link label attached to its destination. Its number
+                # cannot be borrowed by the preceding sentence.
+                break
             end = marker.end()
         if end > boundary.end() and paragraph[end:end + 1] in (".", "。"):
             end += 1
@@ -78,6 +99,8 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
     def replace(match: re.Match) -> str:
         nonlocal end
         display = match[0]
+        if sentence.startswith("(", match.end()):
+            return display
         try:
             numbers = rendered_numbers(display)
         except ValueError:
@@ -219,12 +242,17 @@ def audit(document: Path, catalog: Catalog) -> dict:
                 word_issues.extend(fields["errors"] + fields["coverage_warnings"] or ["verify_zotero_numbers"])
 
     paragraphs, checksum = _document_input(document, fingerprint=True, inspect_word=inspect_word)
+    excluded, unclosed = 0, False
     if document.suffix.lower() == ".md":
-        paragraphs = [html.unescape(re.sub(r"\\([_\W])", r"\1", p)) for p in paragraphs]
+        original_count = len(paragraphs)
+        paragraphs, unclosed = _markdown_lines(paragraphs)
+        excluded = original_count - len(paragraphs)
     body, refs, errors = split_document(paragraphs)
     # Explicit DOI/PMID markers work without a numbered bibliography.
     if errors == ["bibliography_heading_missing"]:
         errors.clear()
+    if unclosed:
+        errors.append("unclosed_markdown_fence")
     references = {n: _identifiers(entry) for n, entry in refs.items()}
     uses = Counter(k for keys in references.values() for k in keys)
     duplicate = {n for n, ids in references.items() if any(uses[k] > 1 for k in ids)}
@@ -241,6 +269,7 @@ def audit(document: Path, catalog: Catalog) -> dict:
     flagged = sum(bool(row["issues"]) for row in rows)
     linked = {uid for row in rows for uid in row["claim_ids"]}
     return {"schema_version": 1, "scientific_approval": False, "scope": "main_body_visible_text",
+            "excluded_markdown_lines": excluded,
             "document_sha256": checksum, "runs": catalog.runs, "document_issues": errors + word_issues,
             "status": "needs_review" if flagged or errors or word_issues or not rows else "matched",
             "counts": {"matched": len(rows) - flagged, "needs_review": flagged, "unassessed": unassessed},

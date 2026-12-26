@@ -14,4 +14,6 @@ python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-
 
 如需回到原文，在 `result.json` 里取本句的 `claim_ids`，用其查 `claim_index`。每条结论只存一份定位记录。`review_runs` 按命令行指定的目录从 1 编号。`evidence` 给出每张卡的编号、区段、页码和所在原文的指纹。`start`、`end` 是证据卡在所用原文文本中的字符位置，`readings` 中的同名字段则对应该卡的原句。均从 0 算起，不含结束位置。可在 CSV 的“原句”列对照读数。候选关系不会创建本句的 `claim_ids`。
 
+普通链接如 `[1](https://example.org)` 不能充当编号引文。Markdown 的围栏代码块及其中的参考文献示例不参与计数或匹配。`excluded_markdown_lines` 记录略过的行数，围栏未闭合时需检查文稿。
+
 该检查只覆盖正文可读文字及所支持的标记。未识别到引用、定量信号或已审原句的文字计入 `unassessed`。作者年份引文、脚注、文本框、图像、公式、复杂 Markdown 和跨句论证需另查。检查不会联网刷新出版状态、修改稿件或批准科学结论。
