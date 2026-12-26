@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_dois, bracket_matches,
-                               rendered_numbers, word_citation_types)
+                               markdown_citation_mask, rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
@@ -66,15 +66,16 @@ def _markdown_lines(lines: list[str]) -> tuple[list[str], bool]:
     return kept, bool(fence)
 
 
-def _sentences(paragraph: str):
+def _sentences(paragraph: str, excluded: bytes = b"", numeric_links: dict[int, int] | None = None):
     """Keep trailing citations with the preceding sentence, before or after the full stop."""
     start = 0
     for boundary in _BOUNDARY.finditer(paragraph):
-        if boundary.start() < start:
+        if boundary.start() < start or (excluded and excluded[boundary.start()]):
             continue
         end = boundary.end()
         while marker := BRACKETS.match(paragraph, _SPACE.match(paragraph, end).end()):
-            if paragraph.startswith("(", marker.end()):
+            if (paragraph.startswith("(", marker.end())
+                    or excluded.find(b"\x01", marker.start(), marker.end()) >= 0):
                 # Keep a link label attached to its destination. Its number
                 # cannot be borrowed by the preceding sentence.
                 break
@@ -84,6 +85,11 @@ def _sentences(paragraph: str):
         if text := paragraph[start:end].strip():
             yield text
         start = end
+        if marker and numeric_links and marker.start() in numeric_links:
+            # A numeric link after a full stop belongs to neither assertion.
+            # Keep it intact, without attaching its destination to the next sentence.
+            start = numeric_links[marker.start()]
+            yield paragraph[marker.start():start]
     if text := paragraph[start:].strip():
         yield text
 
@@ -107,7 +113,8 @@ def _identifiers(entry: str, known_dois: set[str]) -> _Reference:
     return _Reference(result, invalid)
 
 
-def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[str]) -> tuple:
+def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[str],
+               excluded: bytes = b"") -> tuple:
     """Remove only recognizable markers. Never borrow a citation from another sentence."""
     cited, markers, issues = [], [], []
     end = 0
@@ -150,7 +157,7 @@ def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[
         return " "
 
     parts, last = [], 0
-    for match in bracket_matches(sentence):
+    for match in bracket_matches(sentence, excluded=excluded):
         parts.extend((sentence[last:match.start()], replace(match)))
         last = match.end()
     parts.append(sentence[last:])
@@ -199,12 +206,19 @@ class _Index:
     def _has_reading(self, text: str) -> bool:
         return bool(self._parse(text)) or classify_quantity_signal(text) != QuantitySignal.NONE
 
-    def inspect(self, sentence: str, references: dict, duplicate: set, word_issues: list) -> dict | None:
-        body, markers, cited, issues = _citations(sentence, references, duplicate)
+    def inspect(self, sentence: str, references: dict, duplicate: set, word_issues: list,
+                excluded: bytes = b"") -> dict | None:
+        body, markers, cited, issues = _citations(sentence, references, duplicate, excluded)
         exact = self.by_text.get(_wording(body), set())
         if not markers:
             if not exact and not self._has_reading(body):
-                return None
+                # A link can obscure an otherwise exact qualitative claim.
+                # The stripped view can request review, never establish a match.
+                if not excluded:
+                    return None
+                plain = "".join(" " if flag else c for c, flag in zip(sentence, excluded, strict=True))
+                if _wording(plain) not in self.by_text:
+                    return None
             issues.append("missing_citation")
         if word_issues:
             issues.append("word_fields_uncertain")
@@ -336,7 +350,8 @@ def audit(document: Path, catalog: Catalog) -> dict:
 
     paragraphs, checksum = _document_input(document, fingerprint=True, inspect_word=inspect_word)
     excluded, unclosed = 0, False
-    if document.suffix.lower() == ".md":
+    markdown = document.suffix.lower() == ".md"
+    if markdown:
         original_count = len(paragraphs)
         paragraphs, unclosed = _markdown_lines(paragraphs)
         excluded = original_count - len(paragraphs)
@@ -358,15 +373,18 @@ def audit(document: Path, catalog: Catalog) -> dict:
         markers = iter(field_markers.get(p, ()))
         suspect = next(markers, None)
         cursor = 0
-        for n, sentence in enumerate(_sentences(paragraph), 1):
+        numeric_links = {}
+        mask = markdown_citation_mask(paragraph, numeric_links=numeric_links) if markdown else b""
+        for n, sentence in enumerate(_sentences(paragraph, mask, numeric_links), 1):
             local_issues = word_issues
-            if suspect is not None:
+            if suspect is not None or mask:
                 cursor = paragraph.index(sentence, cursor) + len(sentence)
-                if suspect < cursor:
+                if suspect is not None and suspect < cursor:
                     local_issues = ["ordinary_field_in_citation"]
                     while suspect is not None and suspect < cursor:
                         suspect = next(markers, None)
-            result = index.inspect(sentence, references, duplicate, local_issues)
+            label_mask = mask[cursor - len(sentence):cursor] if mask else b""
+            result = index.inspect(sentence, references, duplicate, local_issues, label_mask)
             if result is None:
                 unassessed += 1
                 continue

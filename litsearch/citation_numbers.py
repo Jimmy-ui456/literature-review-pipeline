@@ -98,10 +98,66 @@ def word_field_mask(paragraph, ordinary: set, *, strip_zero_width: bool = False)
     return bytes(mask)
 
 
-def bracket_matches(text: str):
+_MD_TICKS = re.compile(r"`+")
+
+
+def _citation_label(label: str) -> bool:
+    return bool(NUMERIC_GROUPS.fullmatch(label) or norm_doi(label[1:-1])
+                or re.fullmatch(r"(?ai:\[PMID\s*[:：]?\s*[0-9]+\])", label))
+
+
+def markdown_citation_mask(text: str, *, numeric_links: dict[int, int] | None = None) -> bytes:
+    """Exclude inline code and link labels without changing the paragraph or its coordinates."""
+    if "[" not in text or not ("`" in text or "](" in text or "][" in text):
+        return b""
+    mask = bytearray(len(text))
+    # Only equally long runs can delimit a code span. A stray backtick
+    # must not hide the remaining citations in the paragraph.
+    last = {len(t[0]): t.start() for t in _MD_TICKS.finditer(text)}
+    pending = None
+    for t in _MD_TICKS.finditer(text):
+        if pending is None:
+            if t.start() < last[len(t[0])]:
+                pending = t
+        elif t[0] == pending[0]:
+            mask[pending.start():t.end()] = b"\x01" * (t.end() - pending.start())
+            pending = None
+    # Pair delimiters once. Both the label and the destination may nest.
+    openings = {"[": [], "(": []}
+    closing = {"]": "[", ")": "("}
+    ends = {}
+    for mark in re.finditer(r"[][()]", text):
+        if mask[mark.start()]:
+            continue
+        if mark[0] in openings:
+            openings[mark[0]].append(mark.start())
+        elif stack := openings[closing[mark[0]]]:
+            ends[stack.pop()] = mark.end()
+    for label in re.finditer(r"\[", text):
+        start = label.start()
+        middle = ends.get(start)
+        end = ends.get(middle)
+        if mask[start] or end is None:
+            continue
+        if (text[middle] == "[" and _citation_label(text[start:middle])
+                and _citation_label(text[middle:end])):
+            # Adjacent numeric markers such as [1][2] are citations.
+            continue
+        mask[start:end] = b"\x01" * (end - start)
+        if numeric_links is not None and NUMERIC_GROUPS.fullmatch(text[start:middle]):
+            numeric_links[start] = end
+    return bytes(mask) if 1 in mask else b""
+
+
+def bracket_matches(text: str, *, excluded: bytes = b""):
     """Return original offsets, excluding brackets embedded in URLs or DOI names."""
+    if excluded and ("/" in text or "%" in text):
+        # A link destination or code sample must not swallow the adjacent
+        # citation. Break its URL and DOI prefixes only in the scan view.
+        # Use a valid path character so a surrounding URL is never split.
+        text = "".join("_" if flag and c in "/%" else c for c, flag in zip(text, excluded, strict=True))
     for match in _INLINE.finditer(text):
-        if match.lastgroup == "bracket":
+        if match.lastgroup == "bracket" and (not excluded or excluded.find(b"\x01", match.start(), match.end()) < 0):
             yield match
 
 
