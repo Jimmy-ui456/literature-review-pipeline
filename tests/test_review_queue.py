@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import copy
 import csv
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from litsearch.core import key_for, record_fingerprint
+from litsearch.evidence import write_review_bundle
 from litsearch.models import Record
 from litsearch.pdf_identity import PDF_ISSUES
 from litsearch.review_queue import preprint_links, write_import_issues, write_review_queue
+from litsearch.topics import keyword_topic
 from litsearch.verification import verify_record
 
 
@@ -70,6 +73,35 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual(rows[4]["题名"], "'=Pending")
         self.assertEqual((rows[4]["可核对正文卡"], rows[4]["可核对摘要卡"]), ("1", "1"))
         self.assertTrue(all(row["人工审核"] == "pending" for row in rows))
+        for row in rows[4:]:
+            self.assertIn("record_hash", row["下一步"])
+            self.assertIn("record_key", row["下一步"])
+        self.assertIn("页码", rows[4]["下一步"])
+        self.assertIn("摘要", rows[5]["下一步"])
+
+    def test_queue_order_is_not_a_card_or_decision_index(self):
+        article = Record("Sensor", doi="10.5555/a", identity_status="verified",
+                         evidence=[{"id": "card-a", "source_kind": "verified_abstract", "eligible": True}])
+        alert = Record("Sensor", doi="10.5555/b", identity_status="retracted")
+        duplicate = Record("Same identifier", doi="10.5555/c", review_status="blocked_ambiguous_identity")
+        records = [article, alert, duplicate, copy.deepcopy(duplicate)]
+        _, queue = self.queue(records, records)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            templates = write_review_bundle(out, records, keyword_topic(["sensor"]), [])
+            cards = json.loads((out / "evidence_cards.json").read_bytes())
+            decisions = json.loads((out / templates[0]["file"]).read_bytes())["decisions"]
+        self.assertEqual(len(decisions), 3)
+        self.assertIn("review_warning", decisions[-1])
+        self.assertNotIn("reference_sha256", decisions[-1])
+        self.assertNotEqual(queue[0]["record_hash"], cards[0]["record_hash"])
+        item = next(row for row in queue if row["DOI"] == article.doi)
+        for group in (cards, decisions):
+            matches = [r for r in group if r["record_hash"] == item["record_hash"]
+                       and r["record_key"] == item["record_key"]]
+            self.assertEqual(matches, group[:1])
+        self.assertEqual(cards[0]["cards"][0]["id"], "card-a")
+        self.assertIn("record_hash", item["下一步"])
 
     def test_diagnostics_name_the_check_without_echoing_exception_text_or_user_paths(self):
         checks = [{"source": "crossref", "status": "unavailable", "failure_category": "cache_miss"},
