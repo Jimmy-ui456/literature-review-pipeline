@@ -192,7 +192,7 @@ def _decision(item: dict) -> dict:
             "decision": "include"}
 
 
-def _check_approvals(rows: list[Record], items: list[dict], topic: Topic) -> None:
+def _check_approvals(rows: list[Record], items: list[dict], topic: Topic, *, batch: int) -> None:
     """Replay the *same* review checks against the checksummed screened snapshot.
 
     This is a consistency check, not authentication of a reviewer or a fresh
@@ -217,6 +217,15 @@ def _check_approvals(rows: list[Record], items: list[dict], topic: Topic) -> Non
     payload = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": [_decision(i) for i in items]}
     checked = apply_review_decisions(rows, topic, payload=payload)
     if len(checked) != len(items):
+        # Replay updates the in-memory records. Locate only papers that were
+        # approved in this file and now fail the numerical check.
+        held = [i for i, item in enumerate(items, 1)
+                if actual[item["record_key"], item["record_hash"]].review_status == "blocked_quantity"]
+        if held:
+            positions = "、".join(map(str, held[:5]))
+            raise ValueError(f"第 {batch} 批有 {len(held)} 篇已审论文的数值或归属需复核。"
+                             f"请先看 review_ready.json 第 {positions} 篇，对照原文核实人工决定。"
+                             "重新运行该批审核，在新目录的 review_claim_checks.csv 查看逐条结果。")
         raise ValueError("已审论点、引用材料或证据原句与筛选快照不一致，请重新核对")
     for original, rebuilt in zip(items, checked):
         # Earlier exports omitted generated IDs and numeric checks. Only fill
@@ -290,7 +299,7 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, 
                 catalog.leads[-1].copy_key = _copy_key(row, signature)
         if items or row.review_status == "approved":
             rows.append(row)
-    _check_approvals(rows, items, topic)
+    _check_approvals(rows, items, topic, batch=n)
     info = {"topic": topic.name, "topic_hash": topic.fingerprint, "status": manifest["status"],
             "approved": len(items), "review_sha256": checksum,
             "screened_sha256": manifest["record_files_sha256"]["all_screened_records.json"],

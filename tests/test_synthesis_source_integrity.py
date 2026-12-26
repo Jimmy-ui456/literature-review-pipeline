@@ -143,6 +143,34 @@ class SourceIntegrityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_catalog([history])
 
+    def test_replay_of_an_old_numeric_claim_locates_the_batch_and_paper(self):
+        old = shutil.copytree(self.source, self.root / "prior")
+        path = old / "review_ready.json"
+        reviewed = read(path)
+        claim = reviewed[0]["claims"][1]
+        claim["text"] = claim["text"].replace("82.1", "92.1")
+        claim["context"]["value"] = "92.1"
+        claim.pop("quantity_check")
+        claim.pop("claim_id")
+        before = checksum(save(path, reviewed))
+
+        # A changed file must still fail its checksum before any numerical advice.
+        with self.assertRaisesRegex(ValueError, "校验值不一致"):
+            load_catalog([self.source, old])
+        manifest = read(old / "run_manifest.json")
+        manifest["reference_exports"]["sha256"][path.name] = before
+        save(old / "run_manifest.json", manifest)
+        for folders, batch in (([self.source, old], 2), ([old, self.source], 1), ([old], 1)):
+            with self.subTest(batch=batch, size=len(folders)):
+                with self.assertRaises(ValueError) as raised:
+                    load_catalog(folders)
+                message = str(raised.exception)
+                self.assertIn(f"第 {batch} 批有 1 篇", message)
+                self.assertIn("review_ready.json 第 1 篇", message)
+                self.assertIn("数值或归属", message)
+                self.assertIn("新目录的 review_claim_checks.csv", message)
+                self.assertEqual(checksum(path), before)
+
     def test_replay_upgrades_missing_derived_fields_but_rejects_substituted_ids(self):
         history = shutil.copytree(self.source, self.root / "legacy")
         manifest = read(history / "run_manifest.json")
