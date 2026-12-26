@@ -175,6 +175,86 @@ class OutputSafetyTests(unittest.TestCase):
                 expected = json.dumps([r.to_dict() for r in batch], ensure_ascii=False, indent=2) + "\n"
                 self.assertEqual(path.read_bytes(), expected.replace("\n", os.linesep).encode())
 
+    def test_ordered_screen_outputs_encode_shared_rows_once_and_keep_original_bytes(self) -> None:
+        rows = [Record(title=f"Study {i}：α\n [{{,}}]", evidence=[{"quote": "text"}] * (i % 6))
+                for i in range(277)]
+        candidates = rows[1:137] + rows[143:-1]
+        encoded = []
+        original = json.dumps
+
+        def counted(value, *args, **kwargs):
+            if isinstance(value, list) and value and isinstance(value[0], dict) and "identity_checks" in value[0]:
+                encoded.extend(item["title"] for item in value)
+            return original(value, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with patch("litsearch.outputs.json.dumps", new=counted), patch("litsearch.outputs._write_workbook"):
+                write_outputs(candidates, output, all_screened_records=rows)
+            for filename, records in (("literature_records.json", candidates), ("all_screened_records.json", rows)):
+                expected = json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2) + "\n"
+                self.assertEqual((output / filename).read_bytes(), expected.replace("\n", os.linesep).encode())
+            self.assertEqual(len(encoded), len(rows))
+            self.assertEqual(encoded, [r.title for r in rows])
+
+    def test_screen_outputs_keep_reordered_different_and_repeated_objects(self) -> None:
+        a, b, c = Record("A"), Record("B"), Record("C")
+        separate = Record("A", review_notes="different")
+        with tempfile.TemporaryDirectory() as directory, patch("litsearch.outputs._write_workbook"):
+            output = Path(directory)
+            for candidates, rows in (([a, c, b], [a, b, c]), ([separate], [a, b, c]),
+                                     ([a, a], [a, b]), ([a, a], [a, b, a]), ([], [a]), ([b], [])):
+                write_outputs(candidates, output, all_screened_records=rows)
+                for filename, records in (("literature_records.json", candidates), ("all_screened_records.json", rows)):
+                    expected = json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2) + "\n"
+                    self.assertEqual((output / filename).read_bytes(), expected.replace("\n", os.linesep).encode())
+
+    def test_screen_outputs_propagate_a_second_replace_failure_and_remove_partial_files(self) -> None:
+        replace = os.replace
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            full = output / "all_screened_records.json"
+            full.write_bytes(b"prior")
+            record = Record("New record")
+
+            def busy(source, destination):
+                if destination == full:
+                    raise OSError("screen busy")
+                replace(source, destination)
+
+            with patch("litsearch.outputs.os.replace", new=busy), self.assertRaisesRegex(OSError, "screen busy"):
+                write_outputs([record], output, all_screened_records=[record])
+            self.assertEqual(full.read_bytes(), b"prior")
+            self.assertEqual(json.loads((output / "literature_records.json").read_bytes()), [record.to_dict()])
+            self.assertFalse(list(output.glob("*.part")))
+
+    def test_report_failure_does_not_publish_a_staged_full_screen(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            full = output / "all_screened_records.json"
+            full.write_bytes(b"prior")
+            record = Record("Candidate")
+            with patch("litsearch.outputs._write_csv", side_effect=OSError("report unavailable")), \
+                    self.assertRaisesRegex(OSError, "report unavailable"):
+                write_outputs([record], output, all_screened_records=[record, Record("Other")])
+            self.assertEqual(full.read_bytes(), b"prior")
+            self.assertEqual(json.loads((output / "literature_records.json").read_bytes()), [record.to_dict()])
+            self.assertFalse(list(output.glob("*.part")))
+
+    def test_first_replacement_failure_keeps_both_previous_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            full = output / "all_screened_records.json"
+            kept = output / "literature_records.json"
+            full.write_bytes(b"prior screen")
+            kept.write_bytes(b"prior candidates")
+            record = Record("Candidate")
+            with patch("litsearch.outputs.os.replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+                write_outputs([record], output, all_screened_records=[record, Record("Other")])
+            self.assertEqual(full.read_bytes(), b"prior screen")
+            self.assertEqual(kept.read_bytes(), b"prior candidates")
+            self.assertFalse(list(output.glob("*.part")))
+
     def test_failed_json_replace_keeps_previous_file_without_part_files(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "records.json"
