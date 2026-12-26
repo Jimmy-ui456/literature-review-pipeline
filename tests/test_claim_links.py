@@ -71,6 +71,19 @@ class DraftLinkTests(unittest.TestCase):
                 self.assertEqual(reading["evidence_id"], card["id"])
                 self.assertEqual(self.card["quote"][reading["start"]:reading["end"]], "82.1%")
 
+    def test_repeated_exact_sentences_reuse_one_paragraph_hash_and_reviewed_readings(self):
+        text = " ".join([CLAIM + " [1]"] * 30)
+        with patch.object(claim_links, "text_digest", wraps=claim_links.text_digest) as hashes, \
+             patch.object(claim_links, "readings", wraps=claim_links.readings) as reads:
+            report = self.audit(text + BIB)
+        self.assertEqual(hashes.call_count, 1)
+        self.assertEqual(reads.call_count, 0)
+        self.assertEqual(report["counts"], {"matched": 30, "needs_review": 0, "unassessed": 0})
+        self.assertEqual([r["sentence"] for r in report["sentences"]], list(range(1, 31)))
+        for row in report["sentences"]:
+            self.assertEqual(row["paragraph_sha256"], claim_links.text_digest(text))
+            self.assertEqual(row["claim_ids"], [self.uid])
+
     def test_bad_source_or_reading_is_never_associated_by_doi_alone(self):
         for text, error in [
             (CLAIM.replace("82.1", "2.1") + " [1]" + BIB, "numeric_hint_not_in_evidence_quote"),

@@ -143,6 +143,10 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
     return body, markers, cited, issues
 
 
+def _has_reading(text: str) -> bool:
+    return bool(readings(text)) or classify_quantity_signal(text) != QuantitySignal.NONE
+
+
 class _Index:
     def __init__(self, catalog: Catalog):
         self.claims = catalog.claims
@@ -158,14 +162,14 @@ class _Index:
     def inspect(self, sentence: str, references: dict, duplicate: set, word_issues: list) -> dict | None:
         body, markers, cited, issues = _citations(sentence, references, duplicate)
         exact = self.by_text.get(_wording(body), set())
-        has_reading = bool(readings(body)) or classify_quantity_signal(body) != QuantitySignal.NONE
         if not markers:
-            if not exact and not has_reading:
+            if not exact and not _has_reading(body):
                 return None
             issues.append("missing_citation")
         if word_issues:
             issues.append("word_fields_uncertain")
         associated, candidates = set(), set()
+        has_reading = None
         for identifiers in cited:
             sources = [self.by_source.get(k, set()) for k in identifiers]
             ids = set.intersection(*sources)
@@ -179,8 +183,15 @@ class _Index:
                     issues.append("source_mismatch")
                 elif ids:
                     issues.append("wording_changed")
+                # Only a mixed candidate list needs a signal to narrow it.
+                # Exact matches already have revalidated readings in the catalog.
                 numeric = {uid for uid in ids if self.claims[uid].data["kind"] == "quantitative"}
-                candidates.update((numeric if has_reading else set()) or ids)
+                if numeric and numeric != ids:
+                    if has_reading is None:
+                        has_reading = _has_reading(body)
+                    if has_reading:
+                        ids = numeric
+                candidates.update(ids)
             elif len(matches) > 1:
                 issues.append("ambiguous_claim")
                 candidates.update(matches)
@@ -260,12 +271,15 @@ def audit(document: Path, catalog: Catalog) -> dict:
     index = _Index(catalog)
     rows, unassessed = [], 0
     for p, paragraph in enumerate(body, 1):
+        fingerprint = None
         for n, sentence in enumerate(_sentences(paragraph), 1):
             result = index.inspect(sentence, references, duplicate, word_issues)
             if result is None:
                 unassessed += 1
                 continue
-            rows.append({"paragraph": p, "sentence": n, "paragraph_sha256": text_digest(paragraph), **result})
+            if fingerprint is None:
+                fingerprint = text_digest(paragraph)
+            rows.append({"paragraph": p, "sentence": n, "paragraph_sha256": fingerprint, **result})
     flagged = sum(bool(row["issues"]) for row in rows)
     linked = {uid for row in rows for uid in row["claim_ids"]}
     return {"schema_version": 1, "scientific_approval": False, "scope": "main_body_visible_text",
