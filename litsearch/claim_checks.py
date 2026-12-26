@@ -136,15 +136,26 @@ def _labels(text: str) -> dict[str, set[str]]:
     return result
 
 
+def _statement_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Include the character after a possible decimal point in the boundary check."""
+    # A snapshot may contain the whole paper. Walk backwards in blocks
+    # until the preceding boundary, preserving lookaround across blocks.
+    left, cursor = 0, start
+    while cursor and not left:
+        block = max(0, cursor - 512)
+        for boundary in _STATEMENT_BREAK.finditer(text, block, cursor + 1):
+            if boundary.end() <= cursor:
+                left = boundary.end()
+        cursor = block
+    stop = _STATEMENT_BREAK.search(text, max(start, end - 1))
+    return left, max(end, stop.start()) if stop else len(text)
+
+
 def _statement_cues(text: str, start: int, end: int) -> list[str]:
     """Retain explicit assumptions and denials around a reading, even across a second report."""
     if not _STATEMENT_CUE.search(text):
         return []
-    left = 0
-    for boundary in _STATEMENT_BREAK.finditer(text, 0, start):
-        left = boundary.end()
-    stop = _STATEMENT_BREAK.search(text, end)
-    right = stop.start() if stop else len(text)
+    left, right = _statement_bounds(text, start, end)
     # IF can name a signal and 假设 can be a noun. Only treat those forms
     # as a frame at the opening of the statement.
     opening = left
@@ -203,7 +214,7 @@ def _contains(text: str, value: str) -> bool:
     return re.search(left + re.escape(value) + right, " ".join(normalize_scientific_text(text).split())) is not None
 
 
-def _reports_meet_at_unit(quote: str, joint: re.Match, fragment: str, subject: str,
+def _reports_meet_at_unit(quote: str, joint: re.Match, fragment: str, subject: str | None,
                           values: list[Reading], parse: _Reader) -> bool:
     """In 'model A measured 3 V and model B measured 2 V', V is not an owner."""
     unit_end = joint.start() + 1
@@ -219,9 +230,9 @@ def _reports_meet_at_unit(quote: str, joint: re.Match, fragment: str, subject: s
     measured = next((r for r in values if r.start == right.end() and r.key[1]), None)
     if not measured or quote[measured.end:].strip() not in ("", ".", "。"):
         return False
-    if (fragment, subject) not in ((quote[:unit_end], left["owner"]),
-                                  (quote[right.start():measured.end], right["owner"]),
-                                  (quote[right.start():], right["owner"])):
+    reports = ((quote[:unit_end], left["owner"]), (quote[right.start():measured.end], right["owner"]),
+               (quote[right.start():], right["owner"]))
+    if not any(fragment == report and (subject is None or subject == owner) for report, owner in reports):
         return False
     unit = quote[joint.start()]
     if any(r.start == left.end() and r.end == unit_end and r.key[1] == unit for r in values):
@@ -247,37 +258,60 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
     start = quote.find(fragment)
     if start < 0 or quote.find(fragment, start + 1) >= 0:
         return None
+    if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
+        return None
+    if not _intact_excerpt(quote, fragment, start, parse, subject):
+        return None
+    return fragment, start
+
+
+def snapshot_contains_quote(source: str, fragment: str) -> bool:
+    """Check a normalized engineering quotation against the original statement."""
+    start = source.find(fragment)
+    if not fragment or start < 0:
+        return False
+    left, right = _statement_bounds(source, start, start + len(fragment))
+    while left < start and source[left].isspace():
+        left += 1
+    return _intact_excerpt(source[left:right], fragment, start - left, readings)
+
+
+def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None) -> bool:
+    """Check the selected span, keeping offsets in the caller's coordinate system."""
     end = start + len(fragment)
     if _statement_cues(quote, start, end) != _statement_cues(fragment, 0, len(fragment)):
-        return None
+        return False
     if ((start and re.fullmatch(r"[A-Za-z0-9_]{2}", quote[start - 1:start + 1]))
             or re.fullmatch(r"[A-Za-z0-9_]{2}", quote[end - 1:end + 1])):
-        return None
+        return False
+    if subject is None:
+        # Snapshots can be entire documents. Check the full statement above
+        # but keep the original limit on the extra text parsed for numbers.
+        left = max(0, start - 128)
+        quote = quote[left:end + 128]
+        start -= left
+        end -= left
     # "A and B achieved ..." cannot become "B achieved ..." by trimming
     # a quotation. A separate result between the two owners breaks the list.
     values = parse(quote)
     if any((m.start() < start < m.end() or m.start() < end < m.end())
            and not _reports_meet_at_unit(quote, m, fragment, subject, values, parse)
            for m in _JOINT_OWNERS.finditer(quote)):
-        return None
-    if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
-        return None
+        return False
     original = set()
     for r in values:
         if r.start < start < r.end or r.start < end < r.end:
-            return None
+            return False
         if start <= r.start and r.end <= end:
             # An excerpt must not turn "at most 82%" into "82%" or
             # "did not increase by" into "increase by".
             if _modifiers(quote, r.start, r.end) != _modifiers(fragment, r.start - start, r.end - start):
-                return None
+                return False
             original.add((r.start - start, r.end - start, r.key))
     # Removing the prefix of "1,250 ms" or the power in "3 s⁻¹" may create
     # a reading where the full quote had none. The same value elsewhere in
     # the quote cannot support the selected text.
-    if any((r.start, r.end, r.key) not in original for r in parse(fragment)):
-        return None
-    return fragment, start
+    return all((r.start, r.end, r.key) in original for r in parse(fragment))
 
 
 def _context_checks(text: str, quote: str, context: dict, local: set, parse: _Reader) -> tuple[list, list, list, bool]:
