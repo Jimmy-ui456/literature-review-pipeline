@@ -19,6 +19,12 @@
 python -m litsearch.synthesis --title "图神经网络的跨域评估" --keyword "graph neural network" --out-dir runs/outline-01
 ```
 
+继续规划时，打开报告，修改问题并下载 `outline.next.json`。没有检索结果也可以继续。只改措辞时请保留问题编号，换编号会记作移除旧问题和新增问题。
+
+```text
+python -m litsearch.synthesis --previous runs/outline-01 --outline outline.next.json --out-dir runs/outline-02
+```
+
 已有筛选或人工审核结果时，使用 `--run`。下例中的 `runs/screen` 是已有目录。使用上一版并不会自动查找或信任原始资料，后续各轮都要传入仍需使用的来源。多组目录重复写 `--run`。
 
 ```text

@@ -13,6 +13,12 @@ python -m litsearch.synthesis --run runs/screen --out-dir runs/review-01
 
 打开 `index.html` 和 `outline.json`，把通用问题改成可用文献回答的具体问题。保存大纲副本。每个问题保留唯一 `id`，填写 `section`、`question`、`terms`。可设 `role` 为 `primary`、`background`、`method` 或 `any`，用 `min_papers`、`pdf`、`quantitative` 和 `dois` 表达证据要求。不要为了配齐篇数放宽用户的限制。
 
+还没有检索结果时，可以只用上版目录和大纲副本继续。修改同一问题请保留原编号，否则会记作移除旧问题和新增问题。
+
+```text
+python -m litsearch.synthesis --previous runs/plan-01 --outline outline.next.json --out-dir runs/plan-02
+```
+
 ## 先分配已有材料
 
 - 按 `reading_leads.csv` 的来源组和总表序号回查记录。先核对撤稿、更正和身份冲突。题名或摘要出现检索词不保证能回答问题。

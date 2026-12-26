@@ -49,6 +49,7 @@ def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None
     changes = revision_notes(outline, blocks, older)
     linked = {row.uid for item in items for row in item.linked}
     groups = Counter(lead["复核分组"] for lead in leads)
+    revisions = Counter(row["状态"] for row in changes)
     summary = {
         "runs": len(runs), "claims": len(catalog.claims), "linked": len(linked),
         "unused": sum(not row.caution and uid not in linked for uid, row in catalog.claims.items()),
@@ -61,7 +62,8 @@ def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None
         "network_requests": 0, "locked": sum(block.locked for block in blocks),
         "lead_rows": len(leads), "lead_matches": sum(sum(item.next_steps.values()) for item in items),
         "lead_groups": {key: groups[label] for key, label in LEAD_GROUPS.items()},
-        "changed_points": len(changes), "removed_points": sum(r["状态"] == "移除" for r in changes),
+        "change_rows": len(changes), "added_points": revisions["新增"],
+        "changed_points": revisions["变更"], "removed_points": revisions["移除"],
     }
     lines = {block.item.uid: block.lines for block in blocks}
     state = {"outline": digest(outline), "draft": digest(lines), "locked": sorted(b.item.uid for b in blocks if b.locked),

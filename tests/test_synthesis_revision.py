@@ -89,6 +89,24 @@ class RevisionTests(unittest.TestCase):
         repeated = self.build("repeat", third)
         self.assertEqual(read(repeated / "synthesis_manifest.json")["summary"]["changed_points"], 0)
 
+    def test_planning_only_revisions_distinguish_changed_questions_and_replaced_ids(self):
+        first, second, third = (self.root / name for name in ("plan-a", "plan-b", "plan-c"))
+        synthesis.prepare(first, title="模型验证", terms=["domain shift"])
+        plan = read(first / "outline.json")
+        plan["points"][0]["question"] = "训练集和验证集是否独立？"
+        for n, point in enumerate(plan["points"][1:], 1):
+            point["id"] = f"replacement-{n}"
+        summary = synthesis.prepare(second, previous=first, outline_file=save(self.root / "next.json", plan))
+        self.assertEqual((summary["added_points"], summary["changed_points"], summary["removed_points"]),
+                         (3, 1, 3))
+        self.assertEqual(summary["change_rows"], 7)
+        self.assertIn("新增 3 · 修改 1 · 移除 3", (second / "index.html").read_text(encoding="utf-8"))
+        repeated = synthesis.prepare(third, previous=second)
+        for key in ("change_rows", "added_points", "changed_points", "removed_points", "runs",
+                    "claims", "exported_points", "network_requests"):
+            self.assertEqual(repeated[key], 0, key)
+        self.assertEqual(read(third / "outline.json"), plan)
+
     def test_reorder_and_field_changes_can_be_reviewed_independently(self):
         first = self.build("first")
         self.plan["points"].reverse()

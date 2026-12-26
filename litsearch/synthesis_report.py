@@ -217,11 +217,13 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
                     '<a href="cited.bib">引用书目</a>')
     html.append('</nav>')
     if changes is not None:
-        html.append(f'<details class="box"><summary>与上一版相比 · {len(changes)} 个问题有变化</summary>')
+        html.append(f'<details class="box"><summary>与上一版相比 · 新增 {summary["added_points"]} · '
+                    f'修改 {summary["changed_points"]} · 移除 {summary["removed_points"]}</summary>')
         for row in changes[:12]:
             key, state = row["问题编号"], row["状态"]
             label = key if not row["现顺序"] else f'<a href="#q-{key}">{key}</a>'
-            html.append(f'<p>{label} · {state}　{h(row["核对事项"])}</p>')
+            note = f'　{h(row["核对事项"])}' if row["核对事项"] else ''
+            html.append(f'<p>{label} · {state}{note}</p>')
         html.append('<a href="changes.csv">查看全部变更与论点编号</a></details>')
     html.extend([_reading(leads, summary), '<section class="box"><h2>各节已配齐的问题</h2>'])
     groups = defaultdict(list)
