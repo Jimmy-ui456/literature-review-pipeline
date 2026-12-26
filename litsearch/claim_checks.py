@@ -44,7 +44,7 @@ _LABEL = re.compile(
     rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
 )
 _CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
-_OTHER_VALUE = r"[-+−]?(?:\d+\.\d+|\.\d+)"
+_OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
 _RIGHT_VALUE = re.compile(rf"{_LIST_SEP}{_OTHER_VALUE}", re.I)

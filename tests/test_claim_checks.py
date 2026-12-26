@@ -42,6 +42,38 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_incomplete_statistics_and_ratios_do_not_support_their_prefixes(self):
+        for source, prefix in [
+            ("n = 10,000", "n = 10"), ("n = 10–20", "n = 10"),
+            ("p = 0.05%", "p = 0.05"), ("p=0.05-0.07", "p=0.05"),
+            ("p=0.050.1", "p=0.050"), ("p = .03 to .07", "p = .03"),
+            ("r = 0.93 ± 0.01", "r = 0.93"), ("2:1.5%", "2:1.5"),
+            ("2:1–4:1", "2:1"), ("2:1–4:1", "4:1"),
+        ]:
+            with self.subTest(source=source, prefix=prefix):
+                self.assertIs(classify_quantity_signal(source), QuantitySignal.NEEDS_REVIEW)
+                self.assertFalse(readings(source))
+                self.assertIn("context_value_or_unit_not_in_quote",
+                              check(prefix, source, prefix, "not_applicable")["issues"])
+        for data, value in [("p=.1, n=20", "p=.1"), ("R² = 0.93.", "R² = 0.93"),
+                            ("ratio 20:1", "20:1"), ("p < 1.2×10⁻³", "p < 1.2×10⁻³")]:
+            with self.subTest(data=data):
+                self.assertFalse(check(data, data, value, "not_applicable")["issues"])
+
+    def test_an_exact_repeated_unit_in_a_range_is_only_typographic(self):
+        for unit in ("ms", "mV", "mg/L", "°C", "%"):
+            with self.subTest(unit=unit):
+                source = f"Result 1.2 {unit}–2.3 {unit}."
+                wording = f"Result 1.2–2.3 {unit}."
+                result = check(wording, source, "1.2–2.3", unit)
+                self.assertFalse(result["issues"], result)
+                reading, = result["matches"]
+                self.assertEqual(source[reading["start"]:reading["end"]], f"1.2 {unit}–2.3 {unit}")
+                self.assertTrue(check(f"Result 2.3 {unit}.", source, "2.3", unit)["issues"])
+        for bad in ("1.2 s–2.3 ms", "1.2 MS–2.3 ms", "1.2 mV–2.3 ms"):
+            with self.subTest(source=bad):
+                self.assertTrue(check("1.2–2.3 ms", bad, "1.2–2.3", "ms")["issues"])
+
     def test_unit_powers_are_not_interchangeable_with_the_base(self):
         for suffix in ("h⁻¹", "h^-1", "h−1", "h-1", "μm⁻¹", "μm^{-1}", "s⁻²"):
             with self.subTest(suffix=suffix):
@@ -100,6 +132,9 @@ class NumericBoundaryTests(unittest.TestCase):
     def test_a_shared_trailing_unit_needs_review_but_statistics_have_distinct_meanings(self):
         for text, quote, number, unit in [
             ("Accuracy 92.1%.", "Accuracy was 82.1 and 92.1%, respectively.", "92.1", "%"),
+            ("Accuracy 92%.", "Accuracy was 82 and 92%, respectively.", "92", "%"),
+            ("Accuracy 92%.", "Accuracy was 92% and 82.", "92", "%"),
+            ("准确率为92%。", "两项准确率分别为82、92%。", "92", "%"),
             ("Accuracy 0.81.", "Accuracy 0.81 and 0.92.", "0.81", "not_applicable"),
             ("准确率为92.1%。", "两项准确率分别为82.1、92.1%。", "92.1", "%")
         ]:

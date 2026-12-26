@@ -141,6 +141,10 @@ _STAT_PREFIX = r"(?<![A-Za-z0-9_])(?:p(?:[- ]?value|\s+for\s+trend)?|n|r(?:²|\^
 _STATISTIC = re.compile(rf"{_STAT_PREFIX}{_SIGNED}(?![A-Za-z0-9_])", re.I)
 _STAT_COMMA = re.compile(rf"{_STAT_PREFIX}[+−-]?\d+,\d", re.I)
 _RATIO = re.compile(rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*:\s*{_DECIMAL}(?![A-Za-z0-9_:]|\.\d)")
+_LITERAL_CONTINUATION = re.compile(
+    rf"[.,]\d|\s*(?:{_RANGE_SEP}\s*[+−-]?\s*\.?\d|{_MEASURE_UNIT}{_UNIT_END}|[/⁄]\s*\d)", re.I
+)
+_LITERAL_ENDPOINT = re.compile(rf"\d\s*{_RANGE_SEP}\s*$", re.I)
 _SPLIT_EXPONENT = re.compile(rf"(?<![\d.]){_DECIMAL}\s+[eE]\s*\d+\s*{_KNOWN_QUANTITY_UNIT}{_UNIT_END}")
 SCORE_METRICS = {
     "accuracy": r"(?<![A-Za-z])accuracy(?![A-Za-z])|准确率",
@@ -268,6 +272,12 @@ def _incomplete(match: re.Match, *, hint: bool = False) -> bool:
                 or (_GROUPED_DIGITS.match(text, pos) and re.search(r"\d,?\s+$", before)))
 
 
+def _partial_literal(match: re.Match) -> bool:
+    """A statistic or ratio must not stand in for a longer quantity or a range endpoint."""
+    return bool(_LITERAL_CONTINUATION.match(match.string, match.end())
+                or _LITERAL_ENDPOINT.search(match.string, max(0, match.start() - 48), match.start()))
+
+
 def quantity_candidates(text: str) -> list[str]:
     """Extract only complete hints and preserve original full-width characters."""
     if not _NUMERAL.search(text):
@@ -290,7 +300,7 @@ _REVIEW_RE = re.compile(
     rf"(?P<literal>{_CHINESE_RATIO}|{_STATISTIC.pattern}|{_RATIO.pattern})|"
     rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)"
     rf"(?P<value>(?:(?:[<>]=|[<>≤≥≈~])\s*)?{_VALUE_WITH_ERROR}"
-    rf"(?:\s*(?:{_REVIEW_UNIT}\s*)?{_RANGE_SEP}\s*{_VALUE_WITH_ERROR})?)"
+    rf"(?:\s*(?:(?P<first_unit>{_REVIEW_UNIT})\s*)?{_RANGE_SEP}\s*{_VALUE_WITH_ERROR})?)"
     rf"\s*(?P<unit>{_REVIEW_UNIT})",
     re.I,
 )
@@ -333,8 +343,17 @@ def readings(text: str) -> list[Reading]:
         start, end = match.span()
         raw = text[start:end]
         # Statistics and ratios retain the operator and both operands.
-        key = (reading_key(raw, "") if match["literal"] is not None
-               else reading_key(match["value"], match["unit"]))
+        if match["literal"] is not None:
+            if _partial_literal(match):
+                continue
+            key = reading_key(raw, "")
+        else:
+            value = match["value"]
+            if match["first_unit"] == match["unit"]:
+                # Only omit a repeated, identical symbol in the comparison key.
+                # Offsets still cover both units in the unmodified quotation.
+                value = view[start:match.start("first_unit")] + view[match.end("first_unit"):match.end("value")]
+            key = reading_key(value, match["unit"])
         result.append(Reading(raw, start, end, key))
     occupied = _Covered((r.start, r.end) for r in result) if result else None
     seen = set()
@@ -398,8 +417,11 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     labels = _Covered(m.span() for m in _LABEL.finditer(normalized))
     known_matches = [m for m in _KNOWN_QUANTITY_RE.finditer(normalized) if not labels.contains(m)]
     known_matches.extend(_FOLD_QUANTITY_RE.finditer(normalized))
-    known_matches.extend(_STATISTIC.finditer(normalized))
-    known_matches.extend(_RATIO.finditer(normalized))
+    for pattern in (_STATISTIC, _RATIO):
+        for literal in pattern.finditer(normalized):
+            if _partial_literal(literal):
+                return QuantitySignal.NEEDS_REVIEW
+            known_matches.append(literal)
     known_matches.extend(_scores(normalized))
     if any(_incomplete(match) or _POWER_SUFFIX.match(normalized, match.end()) for match in known_matches):
         return QuantitySignal.NEEDS_REVIEW
