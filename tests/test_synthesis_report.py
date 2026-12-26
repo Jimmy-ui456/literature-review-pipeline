@@ -49,6 +49,53 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(rows[held.uid]["quotes"], [])
             self.assertEqual(rows[safe.uid]["quotes"][0]["quote"], literal)
 
+    def test_budget_warning_counts_shared_dois_only_once_and_leaves_the_plan_intact(self):
+        value = outline()
+        dois = [f"10.1234/paper-{i}" for i in range(100)]
+        for point in value["points"]:
+            point.update(terms=["machine learning"], dois=dois)
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            out = root / "report"
+            summary = prepare(out, outline_file=save(root / "outline.json", value))
+            self.assertEqual((summary["plans"], summary["planned_dois"], summary["network_requests"]), (1, 100, 0))
+            batch, = json.loads((out / "synthesis_manifest.json").read_bytes())["search"]
+            saved = json.loads((out / batch["file"]).read_bytes())
+            self.assertEqual(saved["seeds"], [{"doi": doi} for doi in dois])
+            self.assertEqual(saved["budgets"]["pages"], 30)
+            self.assertEqual(batch["dois"][dois[-1]], ["design", "results"])
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn("首轮需 101 页", html)
+            self.assertIn("最多 30 页、50 次请求", html)
+            self.assertIn("seed_routes", html)
+
+    def test_budget_warning_distinguishes_first_pages_from_possible_citation_work(self):
+        value = outline()
+        sources = ["crossref", "dblp", "doaj", "openalex", "openaire", "europepmc"]
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+
+            def preview(terms, seeds):
+                for point in value["points"]:
+                    point.update(terms=[f"learning method {i}" for i in range(terms)],
+                                 dois=[f"10.1234/seed-{i}" for i in range(seeds)])
+                out = root / str(seeds)
+                prepare(out, outline_file=save(root / "outline.json", value))
+                html = (out / "index.html").read_text(encoding="utf-8")
+                return html.split('id="search">')[1].split("</section>")[0]
+
+            value["sources"] = sources
+            first, second = preview(11, 0).split("第 2 批计划")
+            self.assertIn("首轮需 36 页", first)
+            self.assertNotIn("seed_routes", first)
+            self.assertNotIn("预算提示", second)  # Exactly 30 routes, no DOI lookups.
+            value["sources"] = ["crossref"]
+            html = preview(1, 10)
+            self.assertIn("若每个 DOI", html)
+            self.assertIn("连同首轮共需 31 页", html)
+            self.assertNotIn("首轮需 31 页", html)
+            self.assertNotIn("预算提示", preview(1, 9))
+
     def test_shared_doi_warning_names_only_the_question_without_a_matching_search(self):
         value = outline()
         for point in value["points"]:
