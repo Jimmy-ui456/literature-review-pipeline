@@ -112,10 +112,20 @@ def _groups(report):
                     cell["xml"] = _xml_preview(cell["value"], check)
         if grouped or shared or layout == _SECTION or "jats" in report or table["method"] == "pdfplumber_geometry":
             sections = {c["id"]: c["row"] + 1 for c in table["cells"] if c["colspan"] > 1}
+            row_heads = {}
             for cell, item in zip(cells, table["cells"]):
                 cell["rows"], cell["cols"] = item["rowspan"], item["colspan"]
+                if "jats" in report:
+                    if item.get("footnote_refs"):
+                        cell["footnote_refs"] = item["footnote_refs"]
+                    if item.get("kind") == "th" and item.get("attributes", {}).get("scope") == "row":
+                        # Zero means ambiguous. Do not fall back to a different first cell.
+                        for r in range(cell["r"], cell["r"] + cell["rows"]):
+                            row_heads[r] = cell["c"] if r not in row_heads and cell["rows"] == 1 else 0
                 if section := sections.get(item.get("section_label_cell")):
                     cell["section"] = section
+            if row_heads and any(cell.get("footnote_refs") for cell in cells):
+                context["rowHeads"] = row_heads
         cells.extend(_cell(r, c, None, None, ()) for r, row in enumerate(table["grid"])
                      for c, value in enumerate(row) if value is None)
         fragment = None
@@ -306,8 +316,22 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     data = {"groups": groups, "pages": list(_page_overview(report)), "page_count": len(report["pages"]),
             "comparison": comparison_outcome(report),
             "sha256": report["source"]["sha256"], "partial": report["status"] == "partial"}
+    linked = False
     if "jats" in report:
         data["jats"] = report["jats"]
+        for group in groups:
+            for cell in group["cells"]:
+                # The grid already defaults to one row and column. Keep only
+                # real spans and omit unused PDF geometry and OCR readings.
+                for field in ("source_box", "second"):
+                    if cell.get(field) is None:
+                        cell.pop(field, None)
+                for field in ("rows", "cols"):
+                    if cell.get(field) == 1:
+                        del cell[field]
+                if not cell["notes"]:
+                    del cell["order"]  # Only flagged cells are sorted by review priority.
+                linked |= "footnote_refs" in cell
     if check := report.get("xml_comparison"):
         data["xml_comparison"] = {**check, "message": comparison_text(check)}
         flags = {f for ref in check["region_references"] for c in ref["cells"] for f in c["flags"]}
@@ -322,9 +346,10 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     # Less-than must not terminate the inert script element. Do not interpret any
     # untrusted text as markup, CSS, a URL, or a filename in the browser.
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
-    signature = base64.b64encode(hashlib.sha256(_SCRIPT.encode()).digest()).decode("ascii")
+    script = _SCRIPT.replace("@XML_NOTES@", _XML_NOTES if linked else "")
+    signature = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
     html = (_HEADER.replace("@SIGNATURE@", signature) + payload + "</script><script>" +
-            _SCRIPT + "</script></body></html>\n").encode()
+            script + "</script></body></html>\n").encode()
     if len(html) > budget:
         raise ValueError("Combined JSON and review HTML exceed max_output_bytes; select fewer pages")
     return html
@@ -452,6 +477,36 @@ footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
 <footer>仅供本地核对。此页含原文片段，分享前请检查权限。选择格子不会改值或通过审核。<br>
 原文件 SHA-256　<span id="hash"></span></footer></main>
 <script type="application/json" id="data">"""
+
+_XML_NOTES = r"""  const linked=[], shown=new Set();
+  let lines;
+  function addNotes(cell,role){
+    for(const ref of cell?.footnote_refs||[]){
+      const label=role+'所引表注'+(ref.rid?' '+ref.rid:'');
+      if(!ref.lines){
+        linked.push(label+'未能唯一定位，请核对原表。');
+        continue;
+      }
+      if(shown.has(ref.rid))continue;
+      shown.add(ref.rid);
+      const [first,last]=ref.lines;
+      lines??=g.footnotes.split('\n');
+      linked.push(label+'　'+lines.slice(first-1,last).join('\n'));
+    }
+  }
+  addNotes(c,'本格');
+  if(!g.headers.includes(c.r) && (c.rows||1)===1){
+    const head=g.rowHeads?.[c.r], left=g.keys.get(c.r+','+(head??1));
+    if(left && left.c+(left.cols||1)<=c.c)addNotes(left,head?'行标题':'本行首格');
+  }
+  for(const header of seen){
+    if(header.c+(header.cols||1)>=c.c+(c.cols||1))addNotes(header,'同列表头');
+  }
+  if(linked.length){
+    const note=c.notes.length?el('notes').textContent:'请核对表注的适用范围、单位和行列归属。';
+    txt('notes',note+'\n'+linked.join('\n'));
+  }
+"""
 
 _SCRIPT = r"""
 'use strict';
@@ -676,7 +731,7 @@ function xmlPosition(g,c){
       labels.push(header.value==null?'（缺格）':blank(header.value));
     }
   }
-  if(labels.length){
+@XML_NOTES@  if(labels.length){
     txt('above-title','同列表头');
     txt('heading',labels.join(' / '));
     el('above').hidden=false;

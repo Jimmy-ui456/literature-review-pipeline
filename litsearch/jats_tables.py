@@ -14,6 +14,7 @@ _SUB = str.maketrans("0123456789+-−", "₀₁₂₃₄₅₆₇₈₉₊₋₋
 _XHTML = "{http://www.w3.org/1999/xhtml}"
 _MATH = "{http://www.w3.org/1998/Math/MathML}"
 _REFS = {"table-fn": "脚注标识", "fn": "脚注标识", "bibr": "文献标识"}
+_REF_ID = re.compile(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,127}")
 _GRID = {"table", "thead", "tbody", "tfoot", "col", "colgroup", "tr", "th", "td"}
 _DTD_ID = r"""(?:"[^"<>\[\]]{1,1024}"|'[^'<>\[\]]{1,1024}')"""
 _DOCTYPE = re.compile(rf"<!DOCTYPE\s+article(?:\s+(?:PUBLIC\s+{_DTD_ID}\s+|SYSTEM\s+){_DTD_ID})?\s*>")
@@ -149,8 +150,21 @@ def _math_text(formula):
     return "".join(root.itertext()), render(root)
 
 
+def _clean_lines(text: str) -> str:
+    lines = (" ".join(line.split()) for line in text.splitlines())
+    return "\n".join(line for line in lines if line)
+
+
+def _display(text: str) -> str:
+    return re.sub(r" +(?=〔上标 )", "", text) if "〔上标 " in text else text
+
+
 def _content(node: ET.Element) -> tuple[str, str, list[str]]:
     """Keep raw text separate from visual annotations. Never join across missing content."""
+    if not len(node) and node.tag in ("td", "th"):
+        value = _clean_lines(node.text or "")
+        return value, _display(value), []
+
     flags = []
     raw, view = [], []
 
@@ -172,7 +186,7 @@ def _content(node: ET.Element) -> tuple[str, str, list[str]]:
         if tag == "xref" and not len(part) and not (part.text or "").strip():
             kind = _REFS.get(part.get("ref-type"))
             rid = part.get("rid", "")
-            if not kind or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,127}", rid):
+            if not kind or not _REF_ID.fullmatch(rid):
                 raise ValueError
             # The XML identifier is not a printed number. Keep a boundary
             # between neighboring digits even when the reference has no text.
@@ -238,10 +252,10 @@ def _content(node: ET.Element) -> tuple[str, str, list[str]]:
                     chunks.append(" ")
                 chunks.append(item)
                 gap = False
-        lines = (" ".join(line.split()) for line in "".join(chunks).splitlines())
-        return "\n".join(line for line in lines if line)
+        return _clean_lines("".join(chunks))
 
-    return clean(raw), re.sub(r" +(?=〔上标 )", "", clean(view)), list(dict.fromkeys(flags))
+    literal = clean(raw)
+    return literal, _display(literal if raw == view else clean(view)), list(dict.fromkeys(flags))
 
 
 def _span(cell, name, limit):
@@ -251,7 +265,51 @@ def _span(cell, name, limit):
     return int(text)
 
 
-def _rows(table, max_span):
+def _unique_footnotes(root, wrappers):
+    """Count only prospective targets, but check uniqueness across the entire article."""
+    counts = {key: 0 for wrapper in wrappers for node in wrapper.iterfind("table-wrap-foot//fn")
+              if (key := node.get("id")) and _REF_ID.fullmatch(key)}
+    if counts:
+        for node in root.iter():
+            for attr in ("id", "{http://www.w3.org/XML/1998/namespace}id"):
+                if (key := node.get(attr)) in counts:
+                    counts[key] += 1
+    return {key for key, count in counts.items() if count == 1}
+
+
+def _footnote_lines(wrapper, notes, unique):
+    """One-based ranges in the existing newline-joined table notes. Never match by label."""
+    lines = {}
+    start = 1
+    for foot, note in zip(wrapper.findall("table-wrap-foot"), notes, strict=True):
+        text = note["raw_text"]
+        offset = start
+        start += text.count("\n") + 1
+        if not unique or (foot.text or "").strip():
+            continue
+        if len(foot) == 1 and foot[0].tag == "fn-group" and not (foot[0].tail or "").strip():
+            foot = foot[0]
+        if ((foot.text or "").strip() or any(fn.tag != "fn" or (fn.tail or "").strip()
+                                            or fn.find(".//fn") is not None for fn in foot)):
+            continue
+        parts = [_content(fn) for fn in foot]
+        # Require the exact original rendering. Mixed or unsupported markup
+        # must never shift a link to a neighboring note.
+        if "\n".join(view for _, view, _ in parts if view) != text:
+            continue
+        for fn, (_, view, flags) in zip(foot, parts, strict=True):
+            if not view:
+                continue
+            last = offset + view.count("\n")
+            key = fn.get("id")
+            if (key in unique and "check_jats_content" not in flags
+                    and ((fn.text or "").strip() or any("".join(p.itertext()).strip() for p in fn.findall("p")))):
+                lines[key] = [offset, last]
+            offset = last + 1
+    return lines
+
+
+def _rows(table, max_span, note_lines):
     rows, groups = [], []
     seen = set()
     footer_after_body = False
@@ -302,6 +360,18 @@ def _rows(table, max_span):
                     cell["review_text"] = view
                 if flags:
                     cell["review_flags"] = flags
+                if len(child):
+                    refs = {}
+                    for xref in child.iter("xref"):
+                        if xref.get("ref-type") not in ("table-fn", "fn"):
+                            continue
+                        rid = xref.get("rid", "")
+                        key = rid if _REF_ID.fullmatch(rid) else ""
+                        refs[key] = {"rid": key}
+                        if key in note_lines and "check_jats_content" not in flags:
+                            refs[key]["lines"] = note_lines[key]
+                    if refs:
+                        cell["footnote_refs"] = list(refs.values())
                 row.append(cell)
             rows.append(row)
             groups.append(group)
@@ -349,6 +419,7 @@ def read_article(raw: bytes, *, max_span: int, max_cells: int):
                 for wrapper in root.findall(f".//{tag}//table-wrap")}
     used = set()
     tables = []
+    unique_notes = _unique_footnotes(root, wrappers)
     for wrapper in wrappers:
         source_id = wrapper.get("id", "")
         if source_id and source_id in used:
@@ -370,7 +441,7 @@ def read_article(raw: bytes, *, max_span: int, max_cells: int):
             fields.update({"status": "untrusted", "failure_reason": "jats_no_grid"})
             tables.append((fields, [], []))
         else:
-            rows, groups = _rows(candidates[0], max_span)
+            rows, groups = _rows(candidates[0], max_span, _footnote_lines(wrapper, fields["notes"], unique_notes))
             tables.append((fields, rows, groups))
     if sum(bool(rows) for _, rows, _ in tables) != len(root.findall(".//table")):
         raise ValueError("JATS table without an enclosing table-wrap")
