@@ -36,6 +36,8 @@ def _article(raw: bytes, *, normalize_xhtml: bool = True) -> ET.Element:
     depth = count = 0
     try:
         events = ET.iterparse(io.StringIO(xml), events=("start", "end", "start-ns"))
+        # The stream owns its input. Release the decoded copy before building the tree.
+        del xml
         for event, node in events:
             if event == "start-ns":
                 if len(node[1]) > 512:

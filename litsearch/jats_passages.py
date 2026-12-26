@@ -275,26 +275,43 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None) -> dict:
             "references_complete": len(refs) == count}
 
 
-def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
-           source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
-           offset: int = 0, limit: int = 20) -> dict:
-    """Find phrases or replay one numbered location. No evidence or approval is produced."""
+def _input_digest(raw: bytes, reading: bytes | None, offset: int, limit: int) -> str:
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("请指定非负起始序号，每次返回 1 至 100 条")
     if len(raw) > MAX_JATS_BYTES or (reading is not None and len(reading) > MAX_JATS_BYTES):
         raise ValueError("输入文件超过 12 MB")
-    checksum = hashlib.sha256(raw).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _check_position(position: str, local: bool, expected: str, checksum: str) -> None:
+    if not isinstance(position, str) or len(position) > 4096 or not re.fullmatch(
+            r"body/(?:[\w-]+\[[1-9][0-9]{0,5}\]/)*p\[[1-9][0-9]{0,5}\]", position):
+        raise ValueError("请单独提供正文段落的 xml_path" if local else "请单独提供远程解析结果中正文段落的 anchor")
+    if expected != checksum:
+        if local:
+            raise ValueError("请提供与本地原件一致的 source_sha256")
+        raise ValueError("请提供远程解析结果的 source_sha256，且必须与本地原件一致")
+
+
+def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str],
+              match: tuple[int, int] | None) -> dict:
+    return {"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
+            "part": passage.part, "id": passage.id, "terms": found,
+            "reading_line": aligned.line(passage) if aligned else None, **_details(passage, match)}
+
+
+def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
+           source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
+           offset: int = 0, limit: int = 20) -> dict:
+    """Find phrases or replay one numbered location. No evidence or approval is produced."""
+    checksum = _input_digest(raw, reading, offset, limit)
     if source_anchor and xml_path:
         raise ValueError("远程编号和 XML 路径计数方式不同，请只提供一种")
     position = xml_path or source_anchor
     if position:
-        if terms or not isinstance(position, str) or len(position) > 4096 or not re.fullmatch(
-                r"body/(?:[\w-]+\[[1-9][0-9]{0,5}\]/)*p\[[1-9][0-9]{0,5}\]", position):
+        if terms:
             raise ValueError("请单独提供正文段落的 xml_path" if xml_path else "请单独提供远程解析结果中正文段落的 anchor")
-        if source_sha256 != checksum:
-            if xml_path:
-                raise ValueError("请提供与本地原件一致的 source_sha256")
-            raise ValueError("请提供远程解析结果的 source_sha256，且必须与本地原件一致")
+        _check_position(position, bool(xml_path), source_sha256, checksum)
     elif source_sha256 or not 1 <= len(terms) <= 16:
         raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
     needles = {}
@@ -319,15 +336,55 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
         matches += 1
         if not offset < matches <= offset + limit:
             continue
-        rows.append({"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
-                     "part": passage.part, "id": passage.id, "terms": found,
-                     "reading_line": aligned.line(passage) if aligned else None, **_details(passage, match)})
+        rows.append(_location(passage, aligned, found, match))
     return {"status": "pending_review" if matches else "no_matching_passages",
             "science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
             "source_bytes": len(raw), "scope": "body_prose",
             "selection": "xml_path" if xml_path else "source_anchor" if source_anchor else "text",
             "source_sha256": checksum, "reading_status": status,
             "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+
+
+def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | None = None,
+                 source_anchors: list[str] | None = None, xml_paths: list[str] | None = None,
+                 offset: int = 0, limit: int | None = None) -> dict:
+    """Replay distinct positions of one numbering system in one traversal, in caller order."""
+    if (xml_paths is None) == (source_anchors is None):
+        raise ValueError("请只选一种正文位置，不能混用远程编号和 XML 路径")
+    local = xml_paths is not None
+    positions = xml_paths if local else source_anchors
+    if not isinstance(positions, list) or not 2 <= len(positions) <= 16:
+        raise ValueError("批量定位需要同一篇文章的 2 至 16 个不同位置")
+    if limit is None:
+        limit = min(20, 100 // len(positions))
+    checksum = _input_digest(raw, reading, offset, limit)
+    if limit * len(positions) > 100:
+        raise ValueError("各位置的返回条数上限合计不能超过 100，请减少位置数或调小 --limit")
+    groups = {}
+    for position in positions:
+        _check_position(position, local, source_sha256, checksum)
+        if position in groups:
+            raise ValueError("正文位置重复，请每个位置只提供一次")
+        groups[position] = {"requested": position, "matches": 0, "locations": []}
+
+    article = _checked_article(raw, doi)
+    body = article.find("body")
+    aligned = None if reading is None else _align(body, reading)
+    for passage in iter_jats_passages(body):
+        group = groups.get(passage.xml_path if local else passage.source_anchor)
+        if group is None:
+            continue
+        group["matches"] += 1
+        if offset < group["matches"] <= offset + limit:
+            group["locations"].append(_location(passage, aligned, [], None))
+    for group in groups.values():
+        group["status"] = "pending_review" if group["matches"] else "no_matching_passages"
+        group["more"] = group["matches"] > offset + limit
+    return {"science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
+            "source_bytes": len(raw), "scope": "body_prose", "selection": "xml_path" if local else "source_anchor",
+            "source_sha256": checksum, "reading_status": "not_supplied" if reading is None else (
+                "verified" if aligned else "different_text"),
+            "offset": offset, "limit": limit, "results": list(groups.values())}
 
 
 def _read(path: Path) -> bytes:
@@ -355,20 +412,32 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
     mode.add_argument("--source-anchor", action=_SingleSourceValue, help="literature-parse-remote 输出的正文段落 anchor")
     mode.add_argument("--xml-path", action=_SingleSourceValue, help="正文段落的 xml_path，同名元素从 1 开始计数")
+    mode.add_argument("--batch-source-anchors", nargs="+", action=_SingleSourceValue, metavar="ANCHOR",
+                      help="同一原件的 2 至 16 个远程段落编号，按输入顺序返回")
+    mode.add_argument("--batch-xml-paths", nargs="+", action=_SingleSourceValue, metavar="PATH",
+                      help="同一原件的 2 至 16 个 XML 正文路径，按输入顺序返回")
     parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号或路径定位时必填，来自同一报告的 source_sha256")
     parser.add_argument("--reading", type=Path, action=_SingleSourceValue, help="可选。核对同一篇文章的 reading.txt 行号")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
-    parser.add_argument("--limit", type=int, default=20, help="返回条数上限，默认 20")
+    parser.add_argument("--limit", type=int, help="默认最多 20 条，批量时按位置分别分页，总上限 100 条")
     args = parser.parse_args(argv)
+    batch = args.batch_xml_paths is not None or args.batch_source_anchors is not None
     try:
-        data = locate(_read(args.article), args.doi, args.find, offset=args.offset, limit=args.limit,
-                      source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
-                      xml_path=args.xml_path or "",
-                      reading=_read(args.reading) if args.reading else None)
+        raw = _read(args.article)
+        reading = _read(args.reading) if args.reading else None
+        if batch:
+            data = locate_batch(raw, args.doi, source_sha256=args.source_sha256 or "", reading=reading,
+                                source_anchors=args.batch_source_anchors, xml_paths=args.batch_xml_paths,
+                                offset=args.offset, limit=args.limit)
+        else:
+            data = locate(raw, args.doi, args.find, offset=args.offset, limit=20 if args.limit is None else args.limit,
+                          source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
+                          xml_path=args.xml_path or "", reading=reading)
+        del raw, reading
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
         return 1
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    print(json.dumps(data, ensure_ascii=False, indent=1 if batch else 2))
     return 0
 
 
