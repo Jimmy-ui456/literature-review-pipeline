@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
 
-from .claim_checks import ISSUE_TEXT, check_quantities, claim_id
+from .claim_checks import ISSUE_TEXT, check_record_quantities, claim_id
 from .core import PAGE_MARKER_RE, find_terms, key_for, keyword_hits, known_locator, record_fingerprint, split_sentences
 from .jsonio import loads, read_bounded
 from .models import Record
@@ -465,10 +465,7 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
                 continue
             # Re-read only current, eligible cards. Keep the original review
             # atomic: an unresolved claim withholds the entire reference.
-            for claim in checked_claims:
-                if claim["kind"] == "quantitative":
-                    claim["quantity_check"] = check_quantities(
-                        claim["text"], claim["context"], claim["evidence"], claim.get("attribution"))
+            check_record_quantities(checked_claims)
             if len({c["claim_id"] for c in checked_claims}) != len(checked_claims):
                 raise ValueError("同一篇内重复提交了相同的结论和证据")
             blocked = any(c.get("quantity_check", {}).get("issues") for c in checked_claims)
