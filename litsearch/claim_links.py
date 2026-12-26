@@ -11,7 +11,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from .citation_numbers import BRACKETS, DOI_RE, URL_RE, bibliography_dois, bracket_matches, rendered_numbers
+from .citation_numbers import (BRACKETS, DOI_RE, URL_RE, bibliography_dois, bracket_matches,
+                               rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
@@ -269,9 +270,10 @@ def audit(document: Path, catalog: Catalog) -> dict:
         codes += "".join(t.get("{" + NS["w"] + "}instr", "") for t in root.findall(".//w:fldSimple", NS))
         if any(root.find(".//w:" + name, NS) is not None for name in ("del", "ins", "vanish", "moveFrom")):
             word_issues.append("revisions_or_hidden_text")
-        if "EN.CITE" in codes:
+        types = word_citation_types(codes)
+        if "endnote" in types:
             word_issues.append("endnote_fields_require_review")
-        if "ZOTERO_" in codes:
+        if "zotero" in types:
             from litsearch_zotero.dynamic_citations import _verify_root, parse_xml
             fields = _verify_root(parse_xml(xml))
             if not fields["numeric_correspondence_verified"] or fields["coverage_warnings"]:

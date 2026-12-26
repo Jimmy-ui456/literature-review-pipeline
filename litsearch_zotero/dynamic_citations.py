@@ -21,7 +21,7 @@ from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL, bibliography_heading,
                                         bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
-                                        rendered_numbers, word_piece, word_text)
+                                        rendered_numbers, word_citation_types, word_piece, word_text)
 from litsearch.core import norm_doi as canonical_doi
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -284,7 +284,7 @@ def prepare(path: Path, snapshot: list[dict], selections: dict | None = None,
     if result["unresolved_numeric"]:
         raise ValueError("Static numeric citations require an explicit --references mapping; mixed citations cannot be partially converted")
     codes = "".join(result["existing_fields"])
-    if "ZOTERO_" in codes or "EN.CITE" in codes:
+    if word_citation_types(codes):
         raise ValueError("Document already contains citation fields; use the Word plugin instead of reconverting")
     if not isinstance(style, str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", style):
         raise ValueError("Style must be a Zotero style identifier URL")
@@ -448,7 +448,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
     if any(plan.get(key) != fresh[key] for key in ("groups", "dois", "input_sha256", "existing_bibliography")):
         raise ValueError("Plan citation inventory no longer matches a fresh scan")
     codes = "".join(fresh["existing_fields"])
-    if "ZOTERO_" in codes or "EN.CITE" in codes or fresh["unresolved_numeric"]:
+    if word_citation_types(codes) or fresh["unresolved_numeric"]:
         raise ValueError("Plan cannot bypass existing-field or unresolved-citation checks")
     if not isinstance(plan.get("style"), str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", plan["style"]):
         raise ValueError("Invalid citation style in plan")
@@ -592,7 +592,7 @@ def _main_field_coverage(root) -> dict:
                                    "numbers": numbers, "syntax_valid": valid})
     codes = "".join(root.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS))
     warnings = ["static_numeric_candidates_need_classification"] if candidates else []
-    if "EN.CITE" in codes:
+    if "endnote" in word_citation_types(codes):
         warnings.append("endnote_fields_outside_zotero_scope")
     return {"verification_scope": "main_document_zotero_fields",
             "candidate_static_numbers": candidates, "coverage_warnings": warnings,
@@ -609,7 +609,7 @@ def _verify_root(root) -> dict:
     their numeric correspondence is necessarily unverified.
     """
     fields, stack, citations, bibliographies, errors = [], [], [], [], []
-    if root.xpath("//w:fldSimple[contains(@w:instr, 'ZOTERO_')]", namespaces=NS):
+    if any("zotero" in word_citation_types(code) for code in root.xpath("//w:fldSimple/@w:instr", namespaces=NS)):
         errors.append("unsupported_simple_zotero_fields")
     for el in root.iter():
         if el.tag == f"{{{W}}}fldChar":
@@ -635,7 +635,7 @@ def _verify_root(root) -> dict:
     uris, uri_dois, ids, singles, numeric_groups = {}, {}, set(), {}, []
     for f in fields:
         code = f["code"].strip()
-        if "ZOTERO_" in code and (not f["result"] or f["bad_separator"]):
+        if (not f["result"] or f["bad_separator"]) and "zotero" in word_citation_types(code):
             errors.append("invalid_zotero_field_separator")
         if code.startswith("ADDIN ZOTERO_ITEM CSL_CITATION "):
             try:
@@ -704,7 +704,7 @@ def _verify_root(root) -> dict:
             except ValueError:
                 errors.append("invalid_bibliography_json")
             bibliographies.append(f["display"])
-        elif re.match(r"ADDIN\s+ZOTERO_", code, flags=re.I):
+        elif "zotero" in word_citation_types(code):
             # A valid subset cannot establish a document-level correspondence
             # while a second Zotero field is truncated or uses an unknown type.
             errors.append("unsupported_or_malformed_zotero_field")
@@ -768,8 +768,7 @@ def verify(path: Path) -> dict:
                 result["coverage_warnings"].append("unreadable_auxiliary_xml:" + name)
                 continue
             codes = "".join(other.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS))
-            kinds = [kind for token, kind in (("ZOTERO_", "zotero"), ("EN.CITE", "endnote"))
-                     if token in codes]
+            kinds = word_citation_types(codes)
             if kinds:
                 result["auxiliary_citation_parts"].append({"part": name, "field_types": kinds})
         result["auxiliary_parts_checked"] = True
