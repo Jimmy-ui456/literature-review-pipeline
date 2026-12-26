@@ -141,6 +141,75 @@ class OutputSafetyTests(unittest.TestCase):
             checkpoints.finish()
             self.assertEqual(json.loads(checkpoints.path.read_bytes())[0]["processing_warnings"], [SOURCE_QUARANTINE])
 
+    def test_published_checkpoint_cannot_supply_its_own_baseline(self):
+        for rows in ([Record("Camera A")],
+                     [Record("小节\n" * 60_000 + "Camera A")],
+                     [Record(str(i)) for i in range(128)] + [Record("Camera A")],
+                     [Record("前言", evidence=[{"quote": "内容"}] * 256),
+                      Record("Camera A", evidence=[{"quote": "other"}])]):
+            with self.subTest(size=len(rows), title_length=len(rows[-1].title)):
+                self._check_published_checkpoint(rows)
+
+    def _check_published_checkpoint(self, rows):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoints = RawRecordCheckpoints(root, [])
+            checkpoints.path.write_bytes(b"prior")
+            part = root / "raw_records.batch-000001.json"
+            replace = os.replace
+            originals = []
+
+            def swap(source, target):
+                replace(source, target)
+                if Path(target) == part:
+                    old = part.read_bytes()
+                    originals.append(old)
+                    part.write_bytes(old.replace(b"Camera A", b"Camera B"))
+
+            with patch("litsearch.outputs.os.replace", side_effect=swap):
+                with self.assertRaises(CheckpointError):
+                    checkpoints.append(rows)
+            self.assertEqual(len(originals), 1)
+            self.assertEqual(checkpoints.records, [])
+            self.assertEqual(checkpoints.batches, [])
+            self.assertEqual(checkpoints.path.read_bytes(), b"prior")
+            self.assertEqual(len(part.read_bytes()), len(originals[0]))
+            self.assertIn(b"Camera B", part.read_bytes())
+            checkpoints.append(rows)
+            checkpoints.finish()
+            self.assertEqual(checkpoints.path.read_bytes(), originals[0])
+            expected = json.dumps([r.to_dict() for r in rows], ensure_ascii=False, indent=2) + "\n"
+            self.assertEqual(originals[0], expected.replace("\n", os.linesep).encode("utf-8"))
+
+    def test_publication_frame_errors_stop_the_batch_immediately(self):
+        for corrupt in (lambda b: b"{" + b[1:], lambda b: b[:-1], lambda b: b + b" "):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                part = root / "raw_records.batch-000001.json"
+                checkpoints = RawRecordCheckpoints(root, [])
+                replace = os.replace
+
+                def swap(source, target):
+                    replace(source, target)
+                    part.write_bytes(corrupt(part.read_bytes()))
+
+                with patch("litsearch.outputs.os.replace", side_effect=swap), self.assertRaises(CheckpointError):
+                    checkpoints.append([Record("Camera A")])
+                self.assertEqual(checkpoints.records, [])
+                self.assertEqual(list(root.iterdir()), [part])
+
+    def test_failed_checkpoint_publication_keeps_the_earlier_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoints = RawRecordCheckpoints(root, [])
+            checkpoints.append([Record("Saved")])
+            with patch("litsearch.outputs.os.replace", side_effect=OSError("publish failed")):
+                with self.assertRaisesRegex(CheckpointError, "publish failed"):
+                    checkpoints.append([Record("Not saved")])
+            self.assertEqual(list(root.iterdir()), [root / "raw_records.batch-000001.json"])
+            checkpoints.finish()
+            self.assertEqual([r["title"] for r in json.loads(checkpoints.path.read_bytes())], ["Saved"])
+
     def test_checkpoint_cannot_be_swapped_truncated_or_modified_before_compaction(self):
         for count in (1, 3):
             for mode in ("replace", "truncate", "grow"):

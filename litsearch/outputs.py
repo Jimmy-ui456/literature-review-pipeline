@@ -106,10 +106,14 @@ def _array_writer(handle: TextIO, *, newline: bool = False) -> Iterator[Callable
         handle.write("\n")
 
 
+def _json_block(batch: list[dict]) -> str:
+    # Omit only the outer "[\n" and "\n]".
+    return json.dumps(batch, ensure_ascii=False, indent=2, allow_nan=False)[2:-2]
+
+
 def _append_rows(rows: Iterable[dict], *writers: Callable[[str], None]) -> None:
     for batch in _row_batches(rows):
-        # Omit only the outer "[\n" and "\n]".
-        block = json.dumps(batch, ensure_ascii=False, indent=2, allow_nan=False)[2:-2]
+        block = _json_block(batch)
         for append in writers:
             append(block)
         del block
@@ -125,10 +129,13 @@ def _record_rows(records: Iterable[Record]) -> Iterator[dict]:
         yield {name: getattr(record, name) for name in _RECORD_FIELDS}
 
 
-def write_records_json(path: Path, records: list[Record]) -> None:
-    """Stream bounded blocks in the original pretty-printed JSON format."""
+def write_records_json(path: Path, records: list[Record], *, checkpoint: bool = False) -> bytes | None:
+    """Write a JSON array. Only a nonempty checkpoint returns a body digest."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if checkpoint:
+        return _write_checkpoint(path, records)
     _write_json_array(path, _record_rows(records), newline=True)
+    return None
 
 
 def _ordered_subset(kept: list[Record], screened: list[Record]) -> bool:
@@ -205,7 +212,34 @@ _ARRAY_START = b"[" + _EOL
 _ARRAY_END = _EOL + b"]" + _EOL
 
 
-def _checkpoint_body(path: Path, destination: BinaryIO | None = None) -> bytes:
+def _write_checkpoint(path: Path, records: list[Record]) -> bytes:
+    """Compare a single block directly. Never hold a whole multi-block page."""
+    if not records:
+        raise CheckpointError(f"检索批次为空：{path.name}")
+    original = None
+    digest = hashlib.sha256()
+    with _atomic_text_writer(path) as handle:
+        binary = handle.buffer
+        binary.write(_ARRAY_START)
+        for index, batch in enumerate(_row_batches(_record_rows(records))):
+            if index:
+                binary.write(b"," + _EOL)
+                digest.update(b"," + _EOL)
+            data = _json_block(batch).encode("utf-8").replace(b"\n", _EOL)
+            binary.write(data)
+            if len(batch) == len(records):
+                original = data
+            else:
+                digest.update(data)
+            del data
+        binary.write(_ARRAY_END)
+    observed = _checkpoint_body(path, original=original)
+    if original is None and observed != digest.digest():
+        raise CheckpointError(f"检索批次已变更：{path.name}")
+    return observed
+
+
+def _checkpoint_body(path: Path, destination: BinaryIO | None = None, *, original: bytes | None = None) -> bytes:
     """Check the framing of a nonempty local batch. Hash exactly the bytes copied."""
     invalid = f"检索批次不完整或已变更：{path.name}"
     digest = hashlib.sha256()
@@ -213,14 +247,21 @@ def _checkpoint_body(path: Path, destination: BinaryIO | None = None) -> bytes:
         remaining = os.fstat(source.fileno()).st_size - len(_ARRAY_START) - len(_ARRAY_END)
         if remaining <= 0 or source.read(len(_ARRAY_START)) != _ARRAY_START:
             raise CheckpointError(invalid)
+        if original is not None and len(original) != remaining:
+            raise CheckpointError(invalid)
         while remaining:
             chunk = source.read(min(remaining, 256 * 1024))
             if not chunk:
                 raise CheckpointError(invalid)
+            if original is not None:
+                offset = len(original) - remaining
+                if chunk != original[offset:offset + len(chunk)]:
+                    raise CheckpointError(invalid)
             digest.update(chunk)
             if destination is not None:
                 destination.write(chunk)
             remaining -= len(chunk)
+            del chunk
         if source.read(len(_ARRAY_END) + 1) != _ARRAY_END:
             raise CheckpointError(invalid)
     return digest.digest()
@@ -263,8 +304,9 @@ class RawRecordCheckpoints:
             return
         part = self.path.with_name(f"raw_records.batch-{len(self.batches) + 1:06d}.json")
         try:
-            write_records_json(part, batch)
-            digest = _checkpoint_body(part)
+            digest = write_records_json(part, batch, checkpoint=True)
+            if digest is None:
+                raise CheckpointError(f"检索批次未核对：{part.name}")
         except (OSError, TypeError, ValueError) as exc:
             raise CheckpointError(f"无法保存检索批次 {part.name}: {exc}") from exc
         rows = tuple(batch)
