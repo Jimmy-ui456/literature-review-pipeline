@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .access_checks import MAX_ARTICLE_BYTES
+from .core import norm_doi
 from .discovery_bridge import _redirected
 from .jsonio import loads, read_bounded
 
@@ -89,17 +90,22 @@ class History:
 
 
 def _inventory(path: Path, digest: str = "") -> dict:
+    return _checked_inventory(path, digest)[0]
+
+
+def _checked_inventory(path: Path, digest: str = "") -> tuple[dict, str]:
     if _redirected(path) or not path.is_file():
         raise ValueError(_MISMATCH)
     raw = read_bounded(path, _MAX_INVENTORY, _MISMATCH)
-    if digest and hashlib.sha256(raw).hexdigest() != digest:
+    checksum = hashlib.sha256(raw).hexdigest()
+    if digest and checksum != digest:
         raise ValueError(_MISMATCH)
     data = loads(raw)
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != 1 or data.get("ai_status") != "pending"
             or data.get("science_approval") != "none" or data.get("human_review", False) is not None):
         raise ValueError(_MISMATCH)
-    return data
+    return data, checksum
 
 
 def _complete(path: Path, entry: dict, expected: str) -> bool:
@@ -206,7 +212,7 @@ def _alternate_files(paper: Path, data: dict, row: dict, manifest: dict) -> tupl
     return tuple(files)
 
 
-def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Checked:
+def _status(directory: Path, row: dict, choice: Choice, manifest: dict, *, include_text: bool = True) -> Checked:
     """Use only fixed filenames derived from the current screen. Never follow report links."""
     number = choice.number
     failed = Checked(number, "unchecked")
@@ -219,6 +225,8 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
     files = data.get("files")
     if (data.get("doi") != choice.doi or data.get("title") != choice.title or not isinstance(files, dict)
             or choice.pmcid and data.get("pmcid") not in ("", choice.pmcid)
+            or any(data.get(key) and (data[key] != row.get(key) or current and data[key] != current)
+                   for key, current in (("pmid", choice.pmid), ("pmcid", choice.pmcid)))
             or row.get("status") != data.get("status") or list(files) != row.get("files")
             or row.get("reason") != data.get("reason", "")):
         return failed
@@ -227,6 +235,14 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
         return Checked(number, state, names, reason, pdf_reason, hashes)
 
     if data["status"] == _MATCH:
+        # A success flag cannot clear a contradictory publication warning, even
+        # in a PDF-only receipt. Do not offer the file under either status.
+        pdf = data.get("pdf")
+        for reason in (data.get("reason"), pdf.get("reason") if isinstance(pdf, dict) else None):
+            if reason in PUBLICATION_ALERTS:
+                return Checked(number, "attempted", reason=reason)
+        if data.get("reason") or (isinstance(pdf, dict) and pdf.get("status") == _MATCH and pdf.get("reason")):
+            return failed
         requested = manifest["with_pdf"]
         if "article.xml" in files:
             xml = files["article.xml"]
@@ -237,7 +253,7 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
                     state = "attention"
                 confirmed = ["article.xml"]
                 text = files.get("reading.txt")
-                if isinstance(text, dict):
+                if include_text and isinstance(text, dict):
                     try:
                         if _complete(paper / "reading.txt", text, data.get("text_sha256")):
                             confirmed.append("reading.txt")
@@ -245,7 +261,6 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
                         pass  # A missing derivative does not invalidate the original XML.
                 if state == "pdf":
                     confirmed.append("article.pdf")
-                pdf = data.get("pdf")
                 reason = pdf.get("reason") if isinstance(pdf, dict) else None
                 return verified(state, tuple(confirmed), pdf_reason=reason if isinstance(reason, str) else "")
         else:
@@ -272,6 +287,12 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict) -> Check
     return failed
 
 
+def _local_directory(directory: Path) -> bool:
+    return (not directory.drive.startswith("\\\\") and not str(directory).startswith("//")
+            and not any(_redirected(p) for p in (*reversed(directory.parents), directory))
+            and directory.is_dir())
+
+
 def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
     from .access_batch import MAX_SELECTED
 
@@ -279,8 +300,7 @@ def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
     known = {c.number: c for c in catalog.choices}
     checked = {}
     try:
-        if (directory.drive.startswith("\\\\") or any(_redirected(p) for p in (*reversed(directory.parents), directory))
-                or not directory.is_dir()):
+        if not _local_directory(directory):
             raise ValueError(_MISMATCH)
         manifest = _inventory(directory / "summary.json")
         rows = manifest.get("items")
@@ -308,20 +328,26 @@ def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
     return tuple(checked.values())
 
 
-def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = History()) -> History:
-    """Exclude exact matches for suggestions only. Never import another run's numbers or outcomes."""
+@dataclass(frozen=True)
+class ReadingList:
+    """One checked inventory, scoped to this operation. No file has been verified yet."""
+    directory: Path
+    manifest: dict
+    dois: frozenset[str]
+    sha256: str
+
+
+def reading_list(folder: Path) -> ReadingList:
+    """Validate the complete cross-batch index before opening any article."""
     from .access_batch import MAX_SELECTED
 
     directory = Path(folder).absolute()
-    choices = {c.doi: c for c in catalog.choices}
     seen = set()
     numbers = set()
-    matches = set()
     try:
-        if (directory.drive.startswith("\\\\") or any(_redirected(p) for p in (*reversed(directory.parents), directory))
-                or not directory.is_dir()):
+        if not _local_directory(directory):
             raise ValueError
-        manifest = _inventory(directory / "summary.json")
+        manifest, checksum = _checked_inventory(directory / "summary.json")
         rows = manifest.get("items")
         source = manifest.get("source_sha256")
         if (not isinstance(source, str) or not re.fullmatch("[a-f0-9]{64}", source)
@@ -330,28 +356,56 @@ def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = Histo
             raise ValueError
         for row in rows:
             number, doi = row["number"], row["doi"]
+            # The writer always stores a normalized DOI. A rewritten key
+            # must not silently omit a warning or evade duplicate detection.
             if (type(number) is not int or number < 1 or number in numbers
-                    or not isinstance(doi, str) or not doi or doi in seen):
+                    or not isinstance(doi, str) or not doi or norm_doi(doi) != doi or doi in seen):
                 raise ValueError
             numbers.add(number)
             seen.add(doi)
-            choice = choices.get(doi)
-            if (not choice or not manifest["with_pdf"] or row.get("status") != _MATCH
-                    or choice.number in previous.other_pdf or choice.number in previous.alerts
-                    or (row.get("title"), row.get("year")) != (choice.title, choice.year)
-                    or any(old and new and old != new for old, new in
-                           ((row.get("pmid"), choice.pmid), (row.get("pmcid"), choice.pmcid)))):
-                continue
-            # Only the original number may name a file. Never trust a path in a report.
-            try:
-                item = _status(directory, row, replace(choice, number=number), manifest)
-            except (OSError, ValueError, TypeError, KeyError, RecursionError):
-                continue
-            if item.state == "pdf":
-                matches.add(choice.number)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise ValueError("无法核对跨批阅读清单，请选择含 summary.json 的原阅读目录。") from exc
-    return replace(previous, other_pdf=previous.other_pdf | frozenset(matches))
+    return ReadingList(directory, manifest, frozenset(seen), checksum)
+
+
+def matching_items(choices: dict[str, Choice], folder: Path | ReadingList, *,
+                   pdf_only: bool = False) -> dict[str, Checked]:
+    """Check selected originals. Returned numbers belong to the old list only."""
+    batch = folder if isinstance(folder, ReadingList) else reading_list(folder)
+    if isinstance(folder, ReadingList) and not _local_directory(batch.directory):
+        raise ValueError("原阅读目录已变更，请重新核对。")
+    manifest, matches = batch.manifest, {}
+    for row in manifest["items"]:
+        number, doi = row["number"], row["doi"]
+        choice = choices.get(doi)
+        if not choice:
+            continue
+        if pdf_only and (not manifest["with_pdf"] or row.get("status") != _MATCH
+                         or not isinstance(row.get("files"), list) or "article.pdf" not in row["files"]):
+            continue
+        if (choice.doi != doi or (row.get("title"), row.get("year")) != (choice.title, choice.year)
+                or any(old and new and old != new for old, new in
+                       ((row.get("pmid"), choice.pmid), (row.get("pmcid"), choice.pmcid)))):
+            matches[doi] = Checked(number, "unchecked")
+            continue
+        if row.get("status") == "not_started":
+            matches[doi] = Checked(number, "pending")
+            continue
+        # Only the original number may name a file. Never trust a path in a report.
+        try:
+            matches[doi] = _status(batch.directory, row, replace(choice, number=number), manifest, include_text=False)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            matches[doi] = Checked(number, "unchecked")
+    return matches
+
+
+def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = History()) -> History:
+    """Exclude exact matches for suggestions only. Never import another run's numbers or outcomes."""
+    choices = {c.doi: c for c in catalog.choices
+               if c.number not in previous.other_pdf and c.number not in previous.alerts}
+    found = matching_items(choices, folder, pdf_only=True)
+    matches = frozenset(choices[doi].number for doi, item in found.items() if item.state == "pdf")
+    return replace(previous, other_pdf=previous.other_pdf | matches)
 
 
 def inspect(catalog: Catalog, folder: Path, previous: History = History()) -> History:
