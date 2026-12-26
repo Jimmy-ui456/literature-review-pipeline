@@ -363,7 +363,9 @@ def _rows(report, catalog):
 
 
 def run(document: Path, runs: list[Path], out: Path) -> dict:
-    if out.exists() or out.is_symlink() or any(out.resolve().is_relative_to(p.resolve()) for p in runs):
+    # A new destination is the same for all runs. Resolve each input independently.
+    destination = None if out.exists() or out.is_symlink() else out.resolve()
+    if destination is None or any(destination.is_relative_to(p.resolve()) for p in runs):
         raise ValueError("请在输入目录外使用尚不存在的新输出目录")
     catalog = load_catalog(runs)
     report = audit(document, catalog)
