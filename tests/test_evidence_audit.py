@@ -216,6 +216,73 @@ class EvidenceAuditTests(unittest.TestCase):
                     write_json(evidence, {"evidence": [{**CARD, "value": value}]})
                     self.assertIn("E01: missing value", gate(evidence, draft)["issues"])
 
+    def test_reader_copy_matches_only_explicit_bytes_not_the_revised_draft(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "archive"
+            copy = Path(temporary) / "copy.md"
+            body = b"\xef\xbb\xbf# Report\r\n" + b"source " * 5000 + b"81%\r\n"
+            digest = hashlib.sha256(body).hexdigest()
+            run = {"stage": "validated", "independent_review": "verdict.md", "sha256": make_version(root),
+                   "additional": {"review.md": digest.upper(), "other.md": "irrelevant"}}
+            (root / "verdict.md").write_bytes(b"PASS")
+            write_json(root / "run.json", run)
+            # The caller may have the only surviving copy outside the archive.
+            self.assertEqual(verify_round(root)["reader_copy"], "not_checked")
+            copy.write_bytes(body)
+            report = verify_round(root, reader_copy=copy)
+            self.assertEqual(report["reader_copy"], "sha256_matched")
+            self.assertEqual(report["review_checks"], {"verdict.md": "verdict_only"})
+            for other in (body.replace(b"81%", b"18%"), body[3:], body[:-1], body + b" ",
+                          (root / "revised.md").read_bytes()):
+                copy.write_bytes(other)
+                result = verify_round(root, reader_copy=copy)
+                self.assertEqual(result["status"], "fail")
+                self.assertIn("review.md", result["issues"][0])
+            for bad in (root / "missing.md", root):
+                self.assertEqual(verify_round(root, reader_copy=bad)["status"], "fail")
+            copy.write_bytes(body)
+            for announced in (len(body) - 1, len(body) + 1):
+                with patch.object(evidence_audit.os, "fstat") as stat:
+                    stat.return_value.st_size = announced
+                    with self.assertRaisesRegex(ValueError, "review.md"):
+                        evidence_audit._check_reader_copy(copy, digest)
+            for extra in ({}, {"review.md": None}, {"review.md": "bad"}, {"./review.md": digest},
+                          {"review.md": digest, "./review.md": digest}):
+                write_json(root / "run.json", {**run, "additional": extra})
+                self.assertEqual(verify_round(root, reader_copy=copy)["status"], "fail")
+
+    def test_reader_copy_cannot_stand_in_for_a_review_or_override_a_correction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixed = root / "correction"
+            reader = root / "review.md"
+            reader.write_bytes(b"PASS. This is a verdict")
+            run = {"stage": "validated", "independent_review": "./review.md", "sha256": make_version(root),
+                   "additional": {"review.md": hashlib.sha256(reader.read_bytes()).hexdigest()}}
+            write_json(root / "run.json", run)
+            self.assertEqual(verify_round(root)["status"], "verified")
+            self.assertEqual(verify_round(root, reader_copy=reader)["status"], "fail")
+            run["correction"] = {"status": "passed", "sha256": make_version(fixed), "initial_review": reader.name}
+            (fixed / "review.md").write_bytes(b"PASS. Updated")
+            run["independent_review"] = "correction/review.md"
+            reader.write_bytes(b"REWORK")
+            run["additional"]["review.md"] = hashlib.sha256(reader.read_bytes()).hexdigest()
+            write_json(root / "run.json", run)
+            self.assertEqual(verify_round(root, reader_copy=reader)["status"], "fail")
+            (root / "initial.md").write_bytes(b"REWORK")
+            run["correction"]["initial_review"] = "initial.md"
+            reader.write_bytes(b"Result 81%")
+            run["additional"]["review.md"] = hashlib.sha256(reader.read_bytes()).hexdigest()
+            write_json(root / "run.json", run)
+            args = ["verify-round", "--round-dir", str(root), "--reader-copy", str(reader)]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            self.assertEqual(json.loads(out.getvalue())["reader_copy"], "sha256_matched")
+            (fixed / "revised.md").write_bytes(b"Changed [E01]")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 2)
+            self.assertIn("revised.md", json.loads(out.getvalue())["issues"][0])
+
     def test_verify_rechecks_both_versions_and_confines_correction_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
