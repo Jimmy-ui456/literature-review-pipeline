@@ -320,6 +320,11 @@ def _keyword_hits(terms: tuple[str, ...], texts: list[_ScreeningText]) -> list[s
     if len(terms) >= 12:
         key = "\n".join(_phrase_key(t.text) for t in texts)
         terms = tuple(term for term in terms if _required_phrase(term) in key)
+    return _match_keyword_fields(terms, texts)
+
+
+def _match_keyword_fields(terms: Iterable[str], texts: list[_ScreeningText]) -> list[str]:
+    """Check surviving phrases in each original field, without repeating the prefilter."""
     if len(texts) == 1:
         return [term for term in terms if texts[0].matches(term, keyword=True)]
     return [term for term in terms if any(text.matches(term, keyword=True) for text in texts)]
@@ -328,6 +333,55 @@ def _keyword_hits(terms: tuple[str, ...], texts: list[_ScreeningText]) -> list[s
 def keyword_hits(terms: Iterable[str], *fields: str) -> list[str]:
     """Match within individual fields, never across a title/abstract boundary."""
     return _keyword_hits(tuple(terms), [_ScreeningText(field) for field in fields if field])
+
+
+class KeywordIndex:
+    """Batch the existing phrase prefilter for repeated queries with a large vocabulary."""
+
+    def __init__(self, terms: tuple[str, ...]):
+        self.terms = tuple(terms)
+        self.phrases = tuple(_required_phrase(term) for term in self.terms)
+        self._queries = 0
+        self.buckets: dict[str, list[int]] = defaultdict(list)
+        self.widths: set[int] = set()
+
+    def _build(self) -> None:
+        # Group by a small, necessary substring. A difference from the preceding
+        # sorted phrase often avoids a common prefix, but only affects speed.
+        previous = ""
+        for i in sorted(range(len(self.terms)), key=self.phrases.__getitem__):
+            phrase = self.phrases[i]
+            offset = next((j for j, (a, b) in enumerate(zip(phrase, previous)) if a != b), len(previous))
+            end = min(len(phrase), max(4, offset + 1))
+            self.buckets[phrase[max(0, end - 4):end]].append(i)
+            previous = phrase
+        self.widths = {len(key) for key in self.buckets if key}
+
+    def hits(self, *fields: str) -> list[str]:
+        if len(self.terms) < 12:
+            return keyword_hits(self.terms, *fields)
+        texts = [_ScreeningText(field) for field in fields if field]
+        if not texts:
+            return []
+        key = "\n".join(_phrase_key(text.text) for text in texts)
+        # Exact text reuse may turn thousands of leads into one or two queries.
+        # Start with the prepared phrases and build buckets only on further use.
+        self._queries += 1
+        if self._queries <= 2:
+            terms = (term for term, phrase in zip(self.terms, self.phrases) if phrase in key)
+            return _match_keyword_fields(terms, texts)
+        if not self.buckets:
+            self._build()
+        found = {""}  # Some punctuation-only terms have an empty prefilter key.
+        for width in self.widths:
+            for start in range(len(key) - width + 1):
+                piece = key[start:start + width]
+                if piece in self.buckets:
+                    found.add(piece)
+        # Restore original order, including duplicates. The normal per-field
+        # matcher still decides word boundaries, separators and exact hits.
+        positions = sorted(i for part in found for i in self.buckets.get(part, ()) if self.phrases[i] in key)
+        return _match_keyword_fields((self.terms[i] for i in positions), texts)
 
 
 def keyword_field(terms: tuple[str, ...], field: str) -> tuple[str, list[str]]:

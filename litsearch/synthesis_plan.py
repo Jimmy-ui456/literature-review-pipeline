@@ -4,9 +4,9 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 
-from .core import keyword_hits, norm_doi
+from .core import KeywordIndex, keyword_hits, norm_doi
 from .discovery import Budgets, _KEYWORD_SOURCES, build_plan, validate_seeds
 from .review_queue import _STEPS
 from .synthesis_sources import REVIEW_HOLDS, Catalog, Claim, Lead
@@ -118,15 +118,24 @@ def mismatch(spec: dict, row: Claim) -> str:
     return ""
 
 
+def _keyword_lookup(terms: tuple[str, ...], rows: int):
+    # Above the phrase cache capacity, rescanning the whole list per row
+    # evicts each entry before reuse. Avoid building an index for small jobs.
+    if len(terms) > 4096 and rows >= 8:
+        return KeywordIndex(terms).hits
+    return partial(keyword_hits, terms)
+
+
 def assign(outline: dict, catalog: Catalog) -> list[Assignment]:
     """Only explicit links count. Literal hits rank choices, never approve them."""
     result = []
     by_term, by_doi = defaultdict(set), defaultdict(set)
     terms = tuple(dict.fromkeys(t for point in outline["points"] for t in point["terms"]))
+    hits_for = _keyword_lookup(terms, len(catalog.claims))
     for key, row in catalog.claims.items():
         if not row.caution:
             by_doi[norm_doi(row.paper["doi"])].add(key)
-            for term in keyword_hits(terms, row.paper["title"], row.text) if terms else ():
+            for term in hits_for(row.paper["title"], row.text) if terms else ():
                 by_term[term].add(key)
     for spec in outline["points"]:
         item = Assignment(spec)
@@ -202,12 +211,13 @@ def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
     if not terms and not dois:
         return []
     words = tuple(terms)
+    lookup = _keyword_lookup(words, len(catalog.leads))
 
     # Identical text can recur in several batches. Cache only literal hits for
     # this outline, bounded by both text pairs and worst-case hit references.
     @lru_cache(maxsize=min(512, 65536 // max(1, len(words))))
     def hits_for(title: str, abstract: str) -> list[str]:
-        return keyword_hits(words, title, abstract)
+        return lookup(title, abstract)
 
     results = []
     for row in catalog.leads:
