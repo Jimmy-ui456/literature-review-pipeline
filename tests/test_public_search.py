@@ -227,9 +227,47 @@ class PublicSearchTests(unittest.TestCase):
             self.assertEqual(args, (search.run, replay, self.parent))
             self.assertIs(options["online"], False)
             form.worker.submit.reset_mock()
+            form._submit.reset_mock()
+            gui.filedialog.askdirectory.side_effect = [""]
+            window.SearchWindow._saved(form, False)
+            form._submit.assert_not_called()
             gui.filedialog.askdirectory.side_effect = [str(source)]
             window.SearchWindow._saved(form, False)
+            form._submit.assert_called_once_with(search.LocalReplay(source), False)
+            form.worker.submit.assert_not_called()
+            gui.filedialog.askdirectory.side_effect = [str(source)]
+            window.SearchWindow._saved(form, True)
             form.worker.submit.assert_called_once_with(search.from_folder, source)
+            form.worker.submit.reset_mock()
+            gui.filedialog.askdirectory.side_effect = [str(source)]
+            window.SearchWindow._saved(form, True, advance=True)
+            form.worker.submit.assert_called_once_with(search.next_page, source, keep_failures=True)
+
+    def test_local_replay_loads_once_without_skipping_preview_or_scope_checks(self):
+        first, _ = self.run_with(self.query, long_search)
+        second, _ = self.run_with(search.next_page(first.directory), long_search)
+        with network_blocked(), patch.object(search, "HttpClient", side_effect=AssertionError):
+            for saved in (first, second):
+                with self.subTest(folder=saved.directory.name):
+                    request = search.LocalReplay(saved.directory)
+                    with patch.object(search, "from_folder", wraps=search.from_folder) as load:
+                        for online in (True, None, 0):
+                            with self.assertRaises(ValueError):
+                                search.run(request, self.parent, online=online)
+                        load.assert_not_called()
+                        result = search.run(request, self.parent)
+                        load.assert_called_once_with(saved.directory)
+                    self.assertEqual((result.network, result.retained), (0, saved.retained))
+                    for name in ("raw_records.json", "review_queue.csv", "evidence_cards.json", "review_ready.json"):
+                        self.assertEqual((result.report.parent / name).read_bytes(), (saved.report.parent / name).read_bytes())
+                    with self.assertRaises(ValueError):
+                        search.run(request, saved.directory)
+                    # A separately constructed request still needs a fresh comparison.
+                    preview = search.from_folder(saved.directory)
+                    index = saved.directory / "capture" / "responses.json"
+                    index.write_bytes(index.read_bytes() + b"\n")
+                    with self.assertRaises(ValueError):
+                        search.run(preview, self.parent)
 
     def test_declining_the_confirmation_cannot_queue_a_background_job(self):
         form = MagicMock()

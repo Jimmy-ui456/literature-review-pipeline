@@ -967,6 +967,9 @@ class SearchWindow:
                 return
             self._submit(public_search.SnapshotReplay(Path(folder), Path(prior)), False)
             return
+        if online is False and not advance:
+            self._submit(public_search.LocalReplay(Path(folder)), False)
+            return
         self._saved_online = online
         self._status("正在本机核对之前的检索，尚未联网…")
         prepare = public_search.next_page if advance else public_search.from_folder
