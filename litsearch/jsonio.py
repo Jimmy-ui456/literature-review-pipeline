@@ -86,19 +86,31 @@ def _validate_tree(value: Any, check_text: bool, depth: int = 0) -> None:
             _check_surrogates(child)
 
 
+class JSONReader:
+    """Reuse the strict decoder for one operation. Give each worker its own reader."""
+
+    __slots__ = ("_decoder",)
+
+    def __init__(self) -> None:
+        self._decoder = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=_finite, parse_float=_finite)
+
+    def loads(self, source: bytes | str, *, diagnostic_keys: frozenset[str] | None = None) -> Any:
+        try:
+            text = source.decode("utf-8-sig") if isinstance(source, bytes) else source
+            value = self._decoder.decode(text)
+            # UTF-8 decoding excludes literal surrogates, direct str input does not.
+            check_text = ((isinstance(source, str) and not text.isascii())
+                          or bool(re.search(r"\\u[dD][89a-fA-F]", text)))
+            if check_text or text.count("{") + text.count("[") > _MAX_DEPTH:
+                _validate_tree(value, check_text)
+            return value
+        except _DuplicateKey as exc:
+            key = exc.key
+            name = f" {key[:80]!r}" if diagnostic_keys is None or key in diagnostic_keys else ""
+            raise ValueError(f"JSON 包含重复字段{name} (duplicate JSON key)") from None
+        except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("invalid JSON input") from exc
+
+
 def loads(source: bytes | str, *, diagnostic_keys: frozenset[str] | None = None) -> Any:
-    try:
-        text = source.decode("utf-8-sig") if isinstance(source, bytes) else source
-        value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_finite, parse_float=_finite)
-        # UTF-8 decoding excludes literal surrogates, direct str input does not.
-        check_text = ((isinstance(source, str) and not text.isascii())
-                      or bool(re.search(r"\\u[dD][89a-fA-F]", text)))
-        if check_text or text.count("{") + text.count("[") > _MAX_DEPTH:
-            _validate_tree(value, check_text)
-        return value
-    except _DuplicateKey as exc:
-        key = exc.key
-        name = f" {key[:80]!r}" if diagnostic_keys is None or key in diagnostic_keys else ""
-        raise ValueError(f"JSON 包含重复字段{name} (duplicate JSON key)") from None
-    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError("invalid JSON input") from exc
+    return JSONReader().loads(source, diagnostic_keys=diagnostic_keys)

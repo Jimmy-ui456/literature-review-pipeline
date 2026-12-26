@@ -1,11 +1,48 @@
 """Adversarial checks for the shared JSON reader."""
 import json
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
+from litsearch import jsonio
 from litsearch.jsonio import _unique_object, loads
 
 
 class StrictJSONTests(unittest.TestCase):
+    def test_one_reader_decodes_many_documents_without_cross_document_state(self):
+        raw = b'{"items":[1,2.5],"label":"ok"}'
+        expected = {"items": [1, 2.5], "label": "ok"}
+        with patch.object(json, "JSONDecoder", wraps=json.JSONDecoder) as make:
+            reader = jsonio.JSONReader()
+            first = reader.loads(raw)
+            first["items"].clear()
+            duplicate = r'{"name":1,"\u006eame":2}'
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key") as hidden:
+                reader.loads(duplicate, diagnostic_keys=frozenset())
+            self.assertNotIn("name", str(hidden.exception))
+            with self.assertRaisesRegex(ValueError, "name"):
+                reader.loads(duplicate, diagnostic_keys=frozenset({"name"}))
+            for bad in (b"\xff", "1e999", "NaN", '"\\udfff"', "[" * 129 + "]" * 129, "{}{}"):
+                with self.assertRaises(ValueError):
+                    reader.loads(bad)
+                self.assertEqual(reader.loads(raw), expected)
+            self.assertEqual(make.call_count, 1)
+        self.assertEqual(loads(raw), expected)
+
+    def test_independent_readers_do_not_share_working_data(self):
+        def run(index):
+            reader = jsonio.JSONReader()
+            for counter in range(8):
+                value = {"id": index, "data": [counter, "𝛼"]}
+                self.assertEqual(reader.loads(json.dumps(value).encode("utf-8-sig")), value)
+                with self.assertRaises(ValueError):
+                    reader.loads('{"id":1,"id":2}')
+            return reader.loads("[]")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            lists = list(pool.map(run, range(12)))
+        self.assertEqual(len({id(value) for value in lists}), len(lists))
+
     def test_standalone_hook_rejects_duplicate_without_echoing_key(self):
         raw = '{"evidence":[{"diagnostic_probe":1,"diagnostic_probe":2}]}'
         with self.assertRaisesRegex(ValueError, "duplicate JSON key") as caught:
