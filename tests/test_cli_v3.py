@@ -436,10 +436,10 @@ class CliIntegrationTests(unittest.TestCase):
             on_batch([Record(title="Already saved")])
             on_batch([Record(title="Unsaved")])
 
-        def write(path, rows):
+        def write(path, rows, **options):
             if path.name == "raw_records.batch-000002.json":
                 raise OSError("simulated checkpoint failure")
-            write_records_json(path, rows)
+            return write_records_json(path, rows, **options)
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
