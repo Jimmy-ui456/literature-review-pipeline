@@ -10,11 +10,15 @@ from queue import Empty, SimpleQueue
 from threading import Event
 
 from . import access_batch, access_history, access_shelf, arxiv_search, public_search, selected_checks
+from .article_ids import valid_pmid
+from .core import norm_doi
 from .library_assistant import _GREEN, _INK, _PAPER, _theme
 from .quantities import normalize_search_text
 
 _WARNING = "#8a4c05"
 _ERROR = "#a12817"
+_GROUP_LENGTH = 1024
+_GROUP_TOO_LONG = f"多行查找最多 {_GROUP_LENGTH} 个字符，请分批粘贴。"
 
 
 def _show_dialog(parent, dialog):
@@ -94,6 +98,48 @@ def _confirm(parent, query: public_search.Search | public_search.Supplement | pu
     return accepted
 
 
+def _identifier_group(text: str, choices: tuple[access_batch.Choice | selected_checks.Choice, ...],
+                      maximum: int) -> set[int] | None:
+    """Match a pasted column against the full catalog, including rows hidden by filters."""
+    if "\n" not in text and "\r" not in text:
+        return None
+    if len(text) > _GROUP_LENGTH:
+        raise ValueError(_GROUP_TOO_LONG)
+    rows = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [(i, s.strip(" ")) for i, s in enumerate(rows, 1) if s.strip(" ")]
+    if len(lines) < 2 or not any(s.startswith("10.") or s[:5].lower() == "pmid:" for _, s in lines):
+        return None
+    if len(lines) > maximum:
+        raise ValueError(f"每次最多选 {maximum} 条，请分批粘贴。")
+    requested = {}
+    for line, value in lines:
+        if value.startswith("10."):
+            key = norm_doi(value)
+        else:
+            pmid = value[5:].strip(" ") if value[:5].lower() == "pmid:" else ""
+            key = pmid if valid_pmid(pmid) else ""
+        if not key:
+            raise ValueError(f"第 {line} 行请填写完整 DOI 或 PMID:数字。")
+        if key in requested:
+            raise ValueError(f"第 {line} 行编号重复。")
+        requested[key] = line
+    matches = {}
+    for choice in choices:
+        for key in (choice.doi, choice.pmid):
+            if key in requested:
+                if key in matches:
+                    raise ValueError(f"第 {requested[key]} 行对应多条记录，请单独核对。")
+                matches[key] = choice.number
+    numbers = set()
+    for key, line in requested.items():
+        if key not in matches:
+            raise ValueError(f"第 {line} 行在这批记录中没有匹配项。")
+        if matches[key] in numbers:
+            raise ValueError(f"第 {line} 行与前面一行指向同一条记录。")
+        numbers.add(matches[key])
+    return numbers
+
+
 def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, last_reading=None
           ) -> selected_checks.Selection | access_batch.Selection | access_shelf.Request | None:
     """Filter locally and keep checked rows selected across different filters."""
@@ -112,6 +158,8 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     chosen: set[int] = set()
     suggested: set[int] = set()
     visible = []
+    group = None
+    group_error = ""
     answer = None
     labels = {(c.number, pick_pdf): c.reading_hint(pick_pdf)
               for c in catalog.choices for pick_pdf in (False, True)} if reading else {}
@@ -124,7 +172,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     purpose = "获取开放全文" if reading else "核对书目、撤稿和更正"
     ttk.Label(body, text=f"选 1 至 {maximum} 条，{purpose}", style="Head.TLabel").pack(anchor="w")
     fields_hint = "题名、年份、编号或平台" if reading else "题名、年份、DOI 或 PMID"
-    ttk.Label(body, text=f"按{fields_hint}查找。双击或按空格选取，切换列表保留已选项。",
+    ttk.Label(body, text=f"查{fields_hint}，双击或空格选取。可粘贴一列 DOI 或 PMID:数字。",
               style="Hint.TLabel").pack(anchor="w", pady=(3, 8))
     fields = ttk.Frame(body)
     fields.pack(fill="x")
@@ -284,7 +332,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     count.pack(side="left", padx=10)
     proceed = ttk.Button(buttons, text="核对发送内容…", style="Go.TButton", command=accept)
     proceed.pack(side="right")
-    switch = ttk.Button(buttons, command=lambda: toggle())
+    switch = ttk.Button(buttons, command=lambda: select_group() if group else toggle())
     switch.pack(side="right", padx=8)
     if reading:
         clear = ttk.Button(buttons, text="清除推荐", command=clear_suggestions)
@@ -304,6 +352,21 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     listing = panel(tk.Listbox, side="top", height=9, bg="white", selectmode="browse",
                     selectbackground=_GREEN, selectforeground="white", exportselection=False)
 
+    def describe(text, *, error=False):
+        detail.configure(state="normal", fg=_ERROR if error else _INK)
+        detail.delete("1.0", "end")
+        detail.insert("1.0", text)
+        detail.configure(state="disabled")
+
+    def validate_edit(value):
+        # Reject oversized columns before Tk scrolls through the pasted text.
+        if len(value) > _GROUP_LENGTH and ("\n" in value or "\r" in value):
+            describe(_GROUP_TOO_LONG + " 本次输入未写入，已保留原选择。", error=True)
+            return False
+        return True
+
+    entry.configure(validate="key", validatecommand=(dialog.register(validate_edit), "%P"))
+
     def show(_=None):
         current = listing.curselection()
         c = visible[current[0]] if current else None
@@ -311,15 +374,15 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             note = f"{c.origin_note}\n" if reading and c.origins else ""
             text = f"{c.identifiers}\n{note}{c.title}"
         else:
-            text = "没有符合条件的记录，请更换查找词或切换列表。"
-        detail.configure(state="normal")
-        detail.delete("1.0", "end")
-        detail.insert("1.0", text)
-        detail.configure(state="disabled")
-        switch.configure(text="移出已选" if c and c.number in chosen else "选中这条",
-                         state="normal" if c else "disabled")
+            text = group_error or "没有符合条件的记录，请更换查找词或切换列表。"
+        describe(text, error=bool(group_error))
+        if group:
+            switch.configure(text=f"选中这 {len(group)} 条", state="normal" if c and not loading else "disabled")
+        else:
+            switch.configure(text="移出已选" if c and c.number in chosen else "选中这条",
+                             state="normal" if c else "disabled")
         count.configure(text=f"显示 {len(visible)} 条　已选 {len(chosen)} / {maximum}", foreground=_INK)
-        proceed.configure(state="normal" if chosen else "disabled")
+        proceed.configure(state="normal" if chosen and not group and not group_error else "disabled")
         if reading:
             clear.configure(state="normal" if suggested and not loading else "disabled")
             hint_note = "清除推荐会保留手选。切换选项后可重新补齐。"
@@ -331,7 +394,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             spread_note.configure(text=hint_note)
             available = set()
             suggest.configure(text=f"补齐至 {goal.get()} 篇")
-            if not loading and len(chosen) < int(goal.get()):
+            if not loading and not group and len(chosen) < int(goal.get()):
                 prioritize = prefer.get()
                 available = {c.number for c in visible if c.number not in chosen and not (prioritize and c.manual)}
             suggest.configure(state="normal" if available - history.skip else "disabled")
@@ -339,8 +402,8 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             shelf.configure(state="normal" if histories and not loading else "disabled")
 
     def refresh(*_, position=0):
-        nonlocal history
-        needle = normalize_search_text(term.get()).strip().casefold()
+        nonlocal history, group, group_error
+        text = term.get()
         selected_only, show_gaps = only.get(), missing.get()
         subset = None
         if reading:
@@ -353,8 +416,23 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         gap_filter.configure(state="disabled" if selected_only or subset is not None or gaps == len(index) else "normal")
         if selected_only:
             subset = chosen
-        visible[:] = [c for c, text in index if needle in text
-                      and (c.number in subset if subset is not None else c.abstract_gap == show_gaps)]
+        group_error = ""
+        try:
+            group = _identifier_group(text, catalog.choices, maximum)
+        except ValueError as exc:
+            group, group_error = None, str(exc)
+        if group and len(chosen | group) > maximum:
+            group_error = f"连同已选超过 {maximum} 条。请减少编号或先移出部分已选项。"
+        if not group_error:
+            needle = "" if group else normalize_search_text(text).strip().casefold()
+            visible[:] = [c for c, label in index if (c.number in group if group else needle in label)
+                          and (c.number in subset if subset is not None else c.abstract_gap == show_gaps)]
+            if group and len(visible) != len(group):
+                group_error = "有编号不在当前列表，请核对筛选条件或分批选取。"
+        if group_error:
+            group = None
+            group_error += " 已保留原选择。"
+            visible.clear()
         listing.delete(0, "end")
         for c in visible:
             flag = "已选" if c.number in chosen else "　　"
@@ -373,6 +451,13 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             listing.activate(pos)
             listing.see(pos)
         show()
+
+    def select_group():
+        if group and not loading:
+            chosen.update(group)
+            suggested.difference_update(group)
+            only.set(True)
+            term.set("")
 
     def fill(*, missing_pdf=False):
         picks = catalog.suggest(int(goal.get()), keep=chosen, visible=(c.number for c in visible),
