@@ -7,6 +7,7 @@ from html import escape as h
 from pathlib import Path
 
 from .outputs import _write_csv
+from .synthesis_coverage import write_coverage
 from .synthesis_draft import Block
 from .synthesis_editor import editor
 from .synthesis_plan import LEAD_GROUPS, ROLES
@@ -44,6 +45,10 @@ dialog::backdrop{background:#0a2420a6}fieldset{border:0;margin:0 0 10px;padding:
 .pair{display:grid;gap:0 18px;grid-template-columns:1fr 1fr}#candidates{margin:9px 0;max-height:29vh;overflow:auto;border-block:1px solid #d8e2dd}
 #candidates label{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid #edf1ef}
 #candidates small{font-weight:400}#min_papers{width:88px}
+#coverage svg{display:block;width:100%;height:auto}#coverage-view{scroll-margin-top:84px}
+.coverage-rows{display:none}.coverage-rows li{padding:6px 0;border-bottom:1px solid #e2ebe5}
+.coverage-rows .badge{display:inline-block;white-space:nowrap}
+@media(max-width:930px){#coverage svg{display:none}.coverage-rows{display:block}}
 @media(max-width:620px){body{padding:16px 4%}.stats{grid-template-columns:1fr 1fr}.stats>div{padding:9px 0}.pair{display:block}
 article,.box,dialog{padding:14px}h2{font-size:18px}.row{grid-template-columns:1fr 1fr 55px;gap:8px}}
 @media print{body{background:white;padding:0}nav,button,dialog{display:none}article{break-inside:avoid}details>*{display:block}}
@@ -205,6 +210,7 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
     if summary["manual_citations"]:
         html.append(f'<p class="wip">{summary["manual_citations"]} 篇引用需手动核对标识符，无法直接按 DOI 转换。</p>')
     html.append('<nav>')
+    html.append('<a href="#coverage-view">文献覆盖与共用</a>')
     if leads:
         html.append('<a href="#reading">已有阅读线索</a>')
     html.append('<a href="#search">补检索计划</a><a href="evidence_map.csv">章节证据表</a>'
@@ -234,6 +240,7 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
         html.append(f'<div class="row"><a href="#q-{items[0].uid}">{h(name)}</a><div class="bar">'
                     f'<span style="width:{100*count/len(items):.2f}%"></span></div><b>{count} / {len(items)}</b></div>')
     html.append('</section>')
+    html.append(write_coverage(folder, outline["title"], [b.item for b in blocks]))
     html.extend(_point(b, i) for i, b in enumerate(blocks, 1))
     html.append('<section class="box" id="search"><h2>补检索计划</h2>')
     if summary["deferred_dois"]:
