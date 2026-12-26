@@ -4,6 +4,32 @@ import argparse, configparser, hashlib, json, re, shutil, stat, tarfile, zipfile
 from pathlib import Path, PurePosixPath
 
 DEFAULT_CONFIG = "release_allowlist.json"
+DSH_FILES = ("package.json", "dsh/host.js", "dsh/client.js", "dsh/cordis.patch.yml",
+             "locale/en.json", "locale/zh.json", "dsh/icon.svg", "dsh/guide.md", "dsh/guide.zh.md")
+DSH_SKILLS = ("literature-research", "paper-data-extraction", "word-zotero-citations")
+DSH_REQUIRED = {*DSH_FILES, "LICENSE", "README.md", "pyproject.toml", "docs/DEEPSEEK_HARNESS.md",
+                "scripts/dsh_run.py", "litsearch/__init__.py", "litsearch_zotero/__init__.py",
+                "litsearch/cli.py", "litsearch/document_parse.py", "litsearch/discovery.py",
+                "litsearch/discovery_bridge.py", "litsearch/service_probe.py", "litsearch/engineering.py",
+                "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py",
+                *(f"litsearch/profiles/{p}.json" for p in ("pantothenate", "lysine", "glutathione")),
+                *(f"skills/{skill}/{member}" for skill in DSH_SKILLS for member in ("SKILL.md", "references/workflows.md"))}
+
+
+def checked_stage(root: Path, stage: Path, config: dict) -> tuple[list[str], list[dict]]:
+    """Apply the same release checks to source archives and one-click plugin sync."""
+    findings, selected, excluded = prepare_stage(root, stage, config)
+    if not findings:
+        checked = source_files(stage)
+        findings = inspect_paths(stage, checked, config) + inspect_content(stage, checked)
+    if findings:
+        raise ValueError("source release gate failed: " + json.dumps(findings, ensure_ascii=False))
+    return sorted(selected), excluded
+
+
+_GENERATED_DIRS = {".git", ".validation", ".venv", "venv", "build", "dist", "tmp", "__pycache__"}
+# Only these exact top-level directories are expected products of local workflows.
+_LOCAL_DIRS = {"runs", "validation", ".litsearch-cache", ".dsh", "outputs", "outputs_v3", "pdf_library"}
 ABSOLUTE_PATH = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:[\\/][^\s\"']*|(?:file://)?/(?:Users|home|tmp|var|etc)(?:/[^\s\"']*)?)")
 CREDENTIALS = {"github_token": re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"), "aws_access_key": re.compile(r"AKIA[0-9A-Z]{16}"), "private_key": re.compile(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----"), "generic_assignment": re.compile(r"(?i)(?:api[_-]?key|secret|token|password)\s*[:=]\s*['\"][^'\"]{12,}")}
 # Each exception is exact fixed public fixture text, never a file-wide bypass.
@@ -29,26 +55,61 @@ def allowed(rel: str, config: dict) -> tuple[bool, str]:
     try: rel = safe_rel(rel)
     except ValueError: return False, "unsafe_relative_path"
     parts = PurePosixPath(rel).parts
-    if any(p in config["forbidden_parts"] or p.endswith(".egg-info") for p in parts): return False, "forbidden_path_part"
+    if any(p in config["forbidden_parts"] or p.casefold() in _LOCAL_DIRS or p.endswith(".egg-info")
+           for p in parts): return False, "forbidden_path_part"
     if any(rel.endswith(s) for s in config["forbidden_suffixes"]): return False, "forbidden_suffix"
     if "/" not in rel: return rel in config["root_files"], "root_not_allowlisted"
     for d, suffixes in config["directories"].items():
         if rel.startswith(d + "/"): return any(rel.endswith(s) for s in suffixes), "extension_not_allowlisted"
     return False, "directory_not_allowlisted"
-def source_files(root: Path) -> list[Path]: return [p for p in root.rglob("*") if p.is_file() or p.is_symlink()]
+def _redirected(info) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
+
+
+def _regular_file(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and not _redirected(info)
+
+
+def source_files(root: Path, *, excluded: list[dict] | None = None) -> list[Path]:
+    """Prune generated trees only for staging. A direct audit still checks all files."""
+    pending, files = [root], []
+    while pending:
+        directory = pending.pop()
+        for entry in sorted(directory.iterdir()):
+            info = entry.lstat()
+            if _redirected(info) or not stat.S_ISDIR(info.st_mode):
+                # Let the caller report links, junctions and special files without following them.
+                files.append(entry)
+                continue
+            if excluded is not None:
+                reason = None
+                if entry.name in _GENERATED_DIRS or entry.name.endswith(".egg-info"):
+                    reason = "known_generated_directory"
+                elif directory == root and entry.name in _LOCAL_DIRS:
+                    reason = "local_runtime_directory"
+                if reason:
+                    excluded.append({"path": normalized_relative(entry, root), "reason": reason, "kind": "directory"})
+                    continue
+            pending.append(entry)
+    return files
+
+
 def inspect_paths(root: Path, files: list[Path], config: dict) -> list[dict]:
     out=[]
     for p in files:
         try: rel=normalized_relative(p,root)
         except ValueError as exc: out.append({"path":str(p),"rule":"relative_path","detail":str(exc)}); continue
-        if p.is_symlink(): out.append({"path":rel,"rule":"symlink","detail":"symlinks are not publishable"})
+        if not _regular_file(p):
+            out.append({"path":rel,"rule":"symlink_or_special_file","detail":"only regular files are publishable"})
         ok, rule=allowed(rel,config)
         if not ok: out.append({"path":rel,"rule":rule,"detail":"not allowed by release_allowlist.json"})
     return out
 def inspect_content(root: Path, files: list[Path]) -> list[dict]:
     out=[]
     for p in files:
-        if p.is_symlink() or p.suffix.lower() not in {".py",".md",".json",".toml",".in",".yml",".yaml",".txt"}: continue
+        if not _regular_file(p) or p.suffix.lower() not in {".py",".md",".json",".toml",".in",".yml",".yaml",".txt",".cmd",".js",".mjs",".svg"}: continue
         rel=normalized_relative(p,root)
         try: text=p.read_text(encoding="utf-8")
         except UnicodeDecodeError: out.append({"path":rel,"rule":"undecodable_text","detail":"candidate text file is not UTF-8"}); continue
@@ -58,26 +119,23 @@ def inspect_content(root: Path, files: list[Path]) -> list[dict]:
                 if (rel,name,matched) in NARROW_EXCEPTIONS: continue
                 out.append({"path":rel,"line":text.count("\n",0,m.start())+1,"rule":name,"detail":"sensitive local path or credential-shaped text"})
     return out
-def generated_exclusion(rel: str) -> str | None:
-    parts = PurePosixPath(rel).parts
-    if rel in {"PKG-INFO", "setup.cfg"}:
-        return "sdist_generated_metadata"
-    if any(part in {".git", ".validation", ".venv", "venv", "build", "dist", "tmp", "__pycache__"} or part.endswith(".egg-info") for part in parts):
-        return "known_generated_directory"
-    return None
 def prepare_stage(root: Path, stage: Path, config: dict) -> tuple[list[dict], list[str], list[dict]]:
     root,stage=root.resolve(),stage.resolve()
     if stage==root or stage in root.parents: raise ValueError("stage must not be source root or an ancestor")
     if stage.exists(): raise ValueError("stage target already exists; choose a new empty target")
-    stage.mkdir(parents=True)
     findings=[]; selected=[]; excluded=[]
-    for p in source_files(root):
+    candidates = source_files(root, excluded=excluded)
+    stage.mkdir(parents=True)
+    for p in candidates:
         rel=normalized_relative(p,root); ok,rule=allowed(rel,config)
+        if not _regular_file(p):
+            findings.append({"path":rel,"rule":"symlink_or_special_file","detail":"only regular files are publishable"})
+            continue
         if not ok:
-            reason=generated_exclusion(rel)
-            if reason: excluded.append({"path":rel,"reason":reason}); continue
+            if rel in {"PKG-INFO", "setup.cfg"}:
+                excluded.append({"path":rel,"reason":"sdist_generated_metadata","kind":"file"})
+                continue
             findings.append({"path":rel,"rule":rule,"detail":"unknown source candidate is not allowlisted"}); continue
-        if p.is_symlink(): findings.append({"path":rel,"rule":"symlink","detail":"allowlisted source is a symlink"}); continue
         dst=stage/rel; dst.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(p,dst)
         selected.append(rel)
     return findings, selected, excluded
@@ -111,15 +169,63 @@ def dependency_contract(line: str, package: str, bounds: tuple[str, ...], extra:
 def archive_allowed(rel: str, kind: str, config: dict) -> bool:
     try: rel=safe_rel(rel)
     except ValueError: return False
+    if any(part.casefold() in _LOCAL_DIRS or part in _GENERATED_DIRS for part in PurePosixPath(rel).parts):
+        return False
     if kind=="wheel": return ((rel.startswith("litsearch/") and rel.endswith((".py",".json"))) or (rel.startswith("litsearch_zotero/") and rel.endswith(".py")) or re.fullmatch(r"d_pan_literature_pipeline-3\.0\.0\.dist-info/(METADATA|WHEEL|entry_points\.txt|RECORD|top_level\.txt|licenses/LICENSE(?:-(CANDIDATE\.txt|STATUS\.md))?)",rel) is not None)
     root="d_pan_literature_pipeline-3.0.0/"
     if rel == root[:-1]: return True
     if not rel.startswith(root): return False
     inner=rel[len(root):]
-    return (inner in {"", ".github", ".github/workflows", "d_pan_literature_pipeline.egg-info", "docs", "examples", "examples/synthetic", "litsearch", "litsearch/profiles", "litsearch_zotero", "scripts", "tests", "tests/extensions", "setup.cfg", "PKG-INFO"}
+    return (inner in {"", ".github", ".github/workflows", "d_pan_literature_pipeline.egg-info", "docs", "dsh", "locale", "examples", "examples/synthetic", "litsearch", "litsearch/profiles", "litsearch_zotero", "scripts", "tests", "tests/extensions", "setup.cfg", "PKG-INFO"}
             or re.fullmatch(r"skills(?:/(?:word-zotero-citations|literature-research|paper-data-extraction)(?:/(?:agents|references))?)?", inner) is not None
             or inner.endswith("/") or re.fullmatch(r"d_pan_literature_pipeline\.egg-info/(PKG-INFO|SOURCES\.txt|dependency_links\.txt|entry_points\.txt|requires\.txt|top_level\.txt)",inner) is not None or allowed(inner,config)[0])
+def plugin_member(path: str) -> bool:
+    references = tuple(f"skills/{skill}/references/" for skill in DSH_SKILLS)
+    return (path in DSH_REQUIRED
+            or (path.startswith(("litsearch/", "litsearch_zotero/")) and path.endswith(".py"))
+            or (path.startswith("litsearch/profiles/") and path.endswith(".json"))
+            or (path.startswith(references) and path.endswith(".md")))
+
+
+def plugin_version(pkg: dict) -> str:
+    version = pkg.get("version")
+    if (pkg.get("name") != "dsh-literature-search" or not isinstance(version, str)
+            or not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", version)
+            or pkg.get("scripts") or pkg.get("main") != "./dsh/host.js"
+            or pkg.get("exports", {}).get("./client") != "./dsh/client.js"
+            or pkg.get("dsh", {}).get("bundle", {}).get("patch") != "./dsh/cordis.patch.yml"
+            or not pkg.get("dsh", {}).get("client")):
+        raise ValueError("invalid DSH plugin metadata")
+    return version
+
+
+def inspect_plugin(archive: Path, config: dict) -> dict:
+    findings, names, seen = [], set(), set()
+    with tarfile.open(archive, "r:gz") as tgz:
+        for member in tgz:
+            path = member.name.removeprefix("package/")
+            if (not member.isfile() or member.name != "package/" + path
+                    or not allowed(path, config)[0] or safe_rel(path) != path or not plugin_member(path)):
+                findings.append({"path": member.name, "rule": "archive_member_not_allowlisted"})
+                continue
+            if path.casefold() in seen:
+                findings.append({"path": path, "rule": "duplicate_archive_member"})
+            names.add(path)
+            seen.add(path.casefold())
+            if path == "package.json":
+                try:
+                    plugin_version(json.loads(tgz.extractfile(member).read(65536)))
+                except (ValueError, TypeError, AttributeError):
+                    findings.append({"path": path, "rule": "invalid_plugin_metadata"})
+    for missing in sorted(DSH_REQUIRED - names):
+        findings.append({"path": missing, "rule": "required_member_missing"})
+    return {"archive": str(archive), "kind": "dsh", "members": sorted(names), "findings": findings,
+            "result": "fail" if findings else "pass"}
+
+
 def inspect_archive(archive: Path, config: dict) -> dict:
+    if archive.suffix == ".tgz":
+        return inspect_plugin(archive, config)
     kind = "wheel" if archive.suffix == ".whl" else "sdist"
     findings = []
     names = []
@@ -144,14 +250,54 @@ def inspect_archive(archive: Path, config: dict) -> dict:
     for req in ("litsearch/profiles/pantothenate.json","litsearch/profiles/lysine.json","litsearch/profiles/glutathione.json"):
         expected=req if kind=="wheel" else "d_pan_literature_pipeline-3.0.0/"+req
         if expected not in files: findings.append({"path":expected,"rule":"required_member_missing"})
-    required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py","litsearch/evidence_audit.py",
+    required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py",
+                      "litsearch/document_source.py", "litsearch/evidence_audit.py",
+                      "litsearch/engineering.py", "litsearch/legacy.py",
+    "litsearch/article_ids.py", "litsearch/source_notices.py", "litsearch/batch_notices.py",
+    "litsearch/author_checks.py",
+    "litsearch/search_fields.py",
                       "litsearch/service_probe.py","litsearch/discovery.py","litsearch/discovery_bridge.py","litsearch/document_parse.py",
-                      "litsearch/document_source.py", "litsearch_zotero/__init__.py","litsearch_zotero/attach_pdfs.py",
+                      "litsearch/document_review.py", "litsearch/table_viewer.py", "litsearch/table_crosscheck.py",
+                      "litsearch/table_area.py", "litsearch/area_picker.py",
+                      "litsearch/ocr_layout.py", "litsearch/ocr_rules.py", "litsearch/ocr_skew.py", "litsearch/ocr_symbols.py",
+                      "litsearch/pdf_regions.py", "litsearch/pdf_ruling.py", "litsearch/pdf_forms.py",
+                      "litsearch/jats_tables.py",
+                      "litsearch/jsonio.py",
+                      "litsearch/query_coverage.py", "litsearch/keyword_gaps.py", "litsearch/review_queue.py",
+                      "litsearch/review_overview.py",
+                      "litsearch/screening_benchmark.py", "litsearch/screening_sheet.py", "litsearch/candidate_diff.py",
+                      "litsearch/known_papers.py", "litsearch/screening_report.py", "litsearch/reading_groups.py",
+                      "litsearch/evidence_diff.py",
+                      "litsearch/evidence.py", "litsearch/quantities.py",
+                      "litsearch/models.py", "litsearch/net.py", "litsearch/outputs.py", "litsearch/pdfs.py",
+                      "litsearch/pdf_identity.py", "litsearch/pdf_notation.py",
+        "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
+        "litsearch/pubmed_text.py",
+                      "litsearch/endnote_citations.py", "litsearch/library_assistant.py", "litsearch/library_actions.py",
+                      "litsearch/public_search.py", "litsearch/search_assistant.py", "litsearch/selected_checks.py",
+                      "litsearch/open_access.py", "litsearch/access_batch.py", "litsearch/access_report.py",
+                      "litsearch/access_checks.py", "litsearch/access_sources.py", "litsearch/access_transport.py",
+                      "litsearch/access_index.py", "litsearch/access_pdf.py",
+                      "litsearch/selected_report.py",
+                      "litsearch/reference_demo.py", "litsearch/reference_types.py",
+                      "litsearch/sources.py", "litsearch/topics.py", "litsearch/verification.py", "litsearch/__main__.py",
+                      "litsearch_zotero/__init__.py","litsearch_zotero/attach_pdfs.py",
+                      "litsearch_zotero/__main__.py", "litsearch_zotero/audit_missing_pdfs.py",
                       "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py")
     for req in required_modules:
         expected=req if kind=="wheel" else "d_pan_literature_pipeline-3.0.0/"+req
         if expected not in files: findings.append({"path":expected,"rule":"required_member_missing"})
     if kind == "sdist":
+        for name in ("scripts/benchmark_tables.py", "scripts/two_column_pages.py", "scripts/chinese_pages.py",
+                     "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
+                     "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
+                     "docs/REVIEW_QUICKSTART.md", "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
+                     "Public-Search.cmd",
+                     "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
+                     "docs/DEEPSEEK_HARNESS.md", "tests/test_dsh_plugin.mjs", *DSH_FILES):
+            expected = "d_pan_literature_pipeline-3.0.0/" + name
+            if expected not in files:
+                findings.append({"path": expected, "rule": "required_member_missing"})
         for skill in ("word-zotero-citations", "literature-research", "paper-data-extraction"):
             for member in ("SKILL.md", "agents/openai.yaml", "references/workflows.md"):
                 expected = "d_pan_literature_pipeline-3.0.0/skills/" + skill + "/" + member
@@ -172,6 +318,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         package, constraints=requirement.split(">=",1); expected=(">="+constraints.split(",")[0], "<"+constraints.split(",")[1][1:])
         if not any(dependency_contract(line, package, expected) for line in normalized): findings.append({"path":str(metadata_name),"rule":"required_dependency_constraint_missing","detail":requirement})
     optional = {
+        "bibtex": {"bibtexparser": (">=2.1", "<3"), "pylatexenc": (">=2.10", "<3")},
         "citations": {"lxml": (">=5", "<7")},
         "tables": {"pdfplumber": (">=0.11", "<0.12")},
         "ocr": {"pdfplumber": (">=0.11", "<0.12"), "pypdfium2": (">=4.30", "<6"), "pillow": (">=10", "<13")},
@@ -197,6 +344,12 @@ def inspect_archive(archive: Path, config: dict) -> dict:
     entry_name = ("d_pan_literature_pipeline-3.0.0.dist-info/entry_points.txt"
                   if kind == "wheel" else "d_pan_literature_pipeline-3.0.0/d_pan_literature_pipeline.egg-info/entry_points.txt")
     expected_entries = {
+        "literature-search": "litsearch.cli:main",
+        "engineering-review": "litsearch.engineering:main",
+        "literature-library": "litsearch.library_assistant:main",
+        "literature-public-search": "litsearch.search_assistant:main",
+        "literature-open-access": "litsearch.open_access:main",
+        "literature-library-check": "litsearch.library_check:main",
         "literature-cite": "litsearch_zotero.dynamic_citations:main",
         "literature-evidence-audit": "litsearch.evidence_audit:main",
         "literature-cite-word": "litsearch_zotero.word_plugin:main",
@@ -206,6 +359,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         "literature-parse-remote": "litsearch.document_source:main",
     }
     entries = configparser.ConfigParser(interpolation=None)
+    entries.optionxform = str  # Executable names are case-sensitive on Unix.
     try:
         if entry_name not in files:
             raise KeyError(entry_name)
@@ -214,6 +368,9 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         else:
             with tarfile.open(archive, "r:*") as t: entry_text = t.extractfile(entry_name).read().decode("utf-8")
         entries.read_string(entry_text)
+        if (entries.defaults() or set(entries.sections()) != {"console_scripts"}
+                or set(entries["console_scripts"]) - expected_entries.keys()):
+            findings.append({"path": entry_name, "rule": "unexpected_tool_entrypoints"})
     except (KeyError, AttributeError, UnicodeDecodeError, configparser.Error):
         findings.append({"path":str(entry_name), "rule":"tool_entrypoints_missing_or_invalid"})
     for name, target in expected_entries.items():

@@ -6,6 +6,7 @@ Zotero, or change Office settings. Updates require an unchanged managed inventor
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -58,7 +59,7 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def validate_managed(folder: Path) -> None:
+def validate_managed(folder: Path) -> dict:
     if redirected(folder) or redirected(folder / "runtime.json"):
         raise ValueError("Managed skill must not be redirected")
     try:
@@ -71,6 +72,7 @@ def validate_managed(folder: Path) -> None:
         raise ValueError("Existing skill is not a managed installation; review it manually") from exc
     if actual != managed:
         raise ValueError("Existing skill was locally modified; preserve changes before updating")
+    return runtime
 
 
 def skill_files_for_update(folder: Path) -> list[Path]:
@@ -87,21 +89,45 @@ def skill_files_for_update(folder: Path) -> list[Path]:
 def install_skills(source: Path, destination: Path, python: Path, *,
                    skills: tuple[str, ...] = SKILLS, update: bool = False) -> list[Path]:
     source = source.resolve()
-    destination = Path(os.path.abspath(destination))
     python = python.resolve()
     if not python.is_file():
         raise ValueError("Python interpreter does not exist")
-    if any(redirected(p) for p in (destination, *destination.parents)):
-        raise ValueError("Skill destination must not be redirected")
+    validate_selection(skills)
+    inventories = {name: skill_files(source / name) for name in skills}
+
+    def prepare(name: str, folder: Path) -> None:
+        managed = {}
+        for path in inventories[name]:
+            rel = path.relative_to(source / name)
+            out = folder / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, out)
+            managed[rel.as_posix()] = digest(out)
+        (folder / "runtime.json").write_text(json.dumps(
+            {"schema_version": 2, "python": str(python), "managed_files": managed}, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+    return publish_skills(destination, skills, prepare, update=update)
+
+
+def validate_selection(skills: tuple[str, ...]) -> None:
     if not skills or len(set(skills)) != len(skills) or any(name not in SKILLS for name in skills):
         raise ValueError("Select known skills without duplicates")
+
+
+def publish_skills(destination: Path, skills: tuple[str, ...], prepare: Callable[[str, Path], None], *,
+                   update: bool, validate_previous: Callable[[Path], object] = validate_managed) -> list[Path]:
+    """Stage a complete batch before replacing any existing managed skills."""
+    validate_selection(skills)
+    destination = Path(os.path.abspath(destination))
+    if any(redirected(p) for p in (destination, *destination.parents)):
+        raise ValueError("Skill destination must not be redirected")
     targets = [destination / name for name in skills]
     if not update and any(p.exists() or p.is_symlink() for p in targets):
         raise ValueError("An existing skill would be overwritten; choose a new destination or review it manually")
     for target in targets:
         if target.exists() or target.is_symlink():
-            validate_managed(target)
-    inventories = {name: skill_files(source / name) for name in skills}
+            validate_previous(target)
     destination.mkdir(parents=True, exist_ok=True)
     lock = destination / ".literature-skills-install.lock"
     # Cooperative lock prevents two instances of this installer interleaving.
@@ -116,21 +142,13 @@ def install_skills(source: Path, destination: Path, python: Path, *,
         for name in skills:
             folder = stage / name
             folder.mkdir()
-            managed = {}
-            for path in inventories[name]:
-                rel = path.relative_to(source / name)
-                out = folder / rel
-                out.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, out)
-                managed[rel.as_posix()] = digest(out)
-            (folder / "runtime.json").write_text(json.dumps(
-                {"schema_version": 2, "python": str(python), "managed_files": managed}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
+            prepare(name, folder)
+            validate_managed(folder)
         for name, target in zip(skills, targets):
             if target.exists() or target.is_symlink():
                 if not update:
                     raise ValueError("Skill destination appeared during installation")
-                validate_managed(target)
+                validate_previous(target)
                 if backup is None:
                     backup = Path(tempfile.mkdtemp(prefix=".skill-backup-", dir=destination))
                 saved = backup / name

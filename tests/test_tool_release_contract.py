@@ -2,25 +2,81 @@
 from __future__ import annotations
 
 import io
+import os
+import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.release_check import inspect_archive, load_config
+from scripts.ci_validate_installed import run
+from scripts.release_check import DSH_FILES, inspect_archive, load_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class InstalledExitTests(unittest.TestCase):
+    def test_expected_review_exit_does_not_accept_a_clean_result_or_execution_error(self):
+        def command(code):
+            return [sys.executable, "-c", f"raise SystemExit({code})"]
+
+        env = dict(os.environ)
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            self.assertEqual(run(command(0), cwd=cwd, env=env).returncode, 0)
+            self.assertEqual(run(command(1), cwd=cwd, env=env, expected_exit=1).returncode, 1)
+            for actual, expected in ((0, 1), (2, 1), (1, 0)):
+                with self.subTest(actual=actual, expected=expected), self.assertRaises(SystemExit) as failure:
+                    run(command(actual), cwd=cwd, env=env, expected_exit=expected)
+                self.assertTrue(failure.exception.code)
+
+
 MODULES = (
-    "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py", "litsearch/evidence_audit.py",
+    "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py",
+    "litsearch/document_source.py", "litsearch/evidence_audit.py",
+    "litsearch/legacy.py", "litsearch/engineering.py",
+    "litsearch/article_ids.py", "litsearch/source_notices.py", "litsearch/batch_notices.py",
+    "litsearch/author_checks.py",
+    "litsearch/search_fields.py",
+    "litsearch/table_area.py", "litsearch/area_picker.py",
     "litsearch/service_probe.py", "litsearch/discovery.py", "litsearch/discovery_bridge.py", "litsearch/document_parse.py",
-    "litsearch/document_source.py",
+    "litsearch/document_review.py", "litsearch/table_viewer.py", "litsearch/table_crosscheck.py",
+    "litsearch/ocr_layout.py", "litsearch/ocr_rules.py", "litsearch/ocr_skew.py", "litsearch/ocr_symbols.py",
+    "litsearch/jsonio.py",
+    "litsearch/pdf_regions.py", "litsearch/pdf_ruling.py", "litsearch/pdf_forms.py",
+    "litsearch/jats_tables.py",
+    "litsearch/query_coverage.py", "litsearch/keyword_gaps.py", "litsearch/review_queue.py",
+    "litsearch/screening_benchmark.py", "litsearch/candidate_diff.py", "litsearch/known_papers.py",
+    "litsearch/evidence_diff.py",
+    "litsearch/review_overview.py", "litsearch/screening_sheet.py", "litsearch/screening_report.py",
+    "litsearch/reading_groups.py",
+    "litsearch/evidence.py",
+    "litsearch/quantities.py", "litsearch/pdf_notation.py",
+    "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
+    "litsearch/pubmed_text.py",
+    "litsearch/endnote_citations.py", "litsearch/library_assistant.py", "litsearch/library_actions.py",
+    "litsearch/public_search.py", "litsearch/search_assistant.py", "litsearch/selected_checks.py",
+    "litsearch/open_access.py", "litsearch/access_batch.py", "litsearch/access_report.py",
+    "litsearch/access_checks.py", "litsearch/access_sources.py", "litsearch/access_transport.py",
+    "litsearch/access_index.py", "litsearch/access_pdf.py",
+    "litsearch/selected_report.py",
+    "litsearch/reference_demo.py", "litsearch/reference_types.py",
+    "litsearch/models.py", "litsearch/net.py", "litsearch/outputs.py", "litsearch/pdfs.py", "litsearch/pdf_identity.py",
+    "litsearch/sources.py", "litsearch/topics.py", "litsearch/verification.py", "litsearch/__main__.py",
     "litsearch_zotero/__init__.py", "litsearch_zotero/attach_pdfs.py",
+    "litsearch_zotero/__main__.py", "litsearch_zotero/audit_missing_pdfs.py",
     "litsearch_zotero/dynamic_citations.py", "litsearch_zotero/word_plugin.py",
 )
 ENTRIES = """[console_scripts]
+literature-search = litsearch.cli:main
+engineering-review = litsearch.engineering:main
 literature-evidence-audit = litsearch.evidence_audit:main
+literature-library = litsearch.library_assistant:main
+literature-public-search = litsearch.search_assistant:main
+literature-open-access = litsearch.open_access:main
+literature-library-check = litsearch.library_check:main
 literature-service-probe = litsearch.service_probe:main
 literature-discover = litsearch.discovery:main
 literature-parse = litsearch.document_parse:main
@@ -33,6 +89,8 @@ Name: d-pan-literature-pipeline
 Version: 3.0.0
 Requires-Dist: openpyxl<4,>=3.1
 Requires-Dist: pypdf<7,>=5
+Requires-Dist: bibtexparser<3,>=2.1; extra == "bibtex"
+Requires-Dist: pylatexenc<3,>=2.10; extra == "bibtex"
 Requires-Dist: lxml<7,>=5; extra == "citations"
 Requires-Dist: pywin32<400,>=306; sys_platform == "win32" and extra == "citations"
 Requires-Dist: pdfplumber<0.12,>=0.11; extra == "tables"
@@ -59,6 +117,15 @@ class ToolReleaseContractTests(unittest.TestCase):
                 files[base + "entry_points.txt"] = entries
         else:
             files["PKG-INFO"] = metadata
+            for item in ("scripts/benchmark_tables.py", "scripts/two_column_pages.py", "scripts/chinese_pages.py",
+                         "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
+                         "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
+                         "docs/REVIEW_QUICKSTART.md", "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
+                         "Public-Search.cmd",
+                         "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
+                         "docs/DEEPSEEK_HARNESS.md", "tests/test_dsh_plugin.mjs", *DSH_FILES):
+                if item != omitted:
+                    files[item] = "sample text"
             for skill in ("word-zotero-citations", "literature-research", "paper-data-extraction"):
                 for member in ("SKILL.md", "agents/openai.yaml", "references/workflows.md"):
                     name = "skills/" + skill + "/" + member
@@ -103,24 +170,60 @@ class ToolReleaseContractTests(unittest.TestCase):
                 self.assertEqual(self.inspect(kind=kind)["result"], "pass")
 
     def test_each_missing_tool_module_is_rejected(self):
-        for module in ("service_probe", "discovery", "discovery_bridge", "document_parse", "document_source"):
+        for module in MODULES:
             with self.subTest(module=module):
-                report = self.inspect(omitted=f"litsearch/{module}.py")
-                self.assertIn("required_member_missing", {x["rule"] for x in report["findings"]})
+                report = self.inspect(omitted=module)
+                self.assertIn({"path": module, "rule": "required_member_missing"}, report["findings"])
+
+    def test_sdist_must_include_the_table_check_quickstart_and_harness_adapter(self):
+        for item in ("scripts/benchmark_tables.py", "scripts/two_column_pages.py", "scripts/chinese_pages.py",
+                     "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
+                     "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
+                     "docs/REVIEW_QUICKSTART.md", "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
+                     "Public-Search.cmd",
+                     "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
+                     "docs/DEEPSEEK_HARNESS.md", "tests/test_dsh_plugin.mjs", *DSH_FILES):
+            report = self.inspect(omitted=item, kind="sdist")
+            self.assertIn("required_member_missing", {x["rule"] for x in report["findings"]})
 
     def test_sdist_cannot_silently_omit_skill_resources(self):
         report = self.inspect(kind="sdist", omitted="skills/word-zotero-citations/SKILL.md")
         self.assertIn("required_skill_member_missing", {x["rule"] for x in report["findings"]})
 
     def test_missing_or_wrong_console_command_is_rejected(self):
-        for entries in (None, ENTRIES.replace("litsearch.discovery:main", "litsearch.cli:main")):
+        for entries in (None, ENTRIES.replace("litsearch.discovery:main", "litsearch.cli:main"),
+                        ENTRIES.replace("literature-parse =", "LITERATURE-PARSE =")):
             with self.subTest(entries=entries):
                 self.assertIn("tool_entrypoint_missing", {x["rule"] for x in self.inspect(entries=entries)["findings"]})
+        for line in ENTRIES.splitlines()[1:]:
+            with self.subTest(line=line):
+                entries = ENTRIES.replace(line + "\n", "")
+                report = self.inspect(entries=entries)
+                self.assertIn(line.split()[0], {x["detail"] for x in report["findings"]
+                                               if x["rule"] == "tool_entrypoint_missing"})
+
+    def test_defaults_or_additional_scripts_are_not_part_of_the_release(self):
+        first = ENTRIES.splitlines()[1] + "\n"
+        for extra in ("[DEFAULT]\n" + first + ENTRIES.replace(first, ""),
+                      ENTRIES + "extra = litsearch.cli:main\n", ENTRIES + "[gui_scripts]\n" + first):
+            with self.subTest(extra=extra):
+                self.assertIn("unexpected_tool_entrypoints", {f["rule"] for f in self.inspect(entries=extra)["findings"]})
 
     def test_missing_extra_dependency_is_rejected(self):
         metadata = METADATA.replace('Requires-Dist: Pillow<13,>=10; extra == "ocr"\n', "")
         report = self.inspect(metadata=metadata)
         self.assertIn("optional_dependency_missing", {x["rule"] for x in report["findings"]})
+
+    def test_library_check_requires_its_entry_point_and_bibtex_reader(self):
+        for entry in ("literature-library-check = litsearch.library_check:main",
+                      "literature-public-search = litsearch.search_assistant:main",
+                      "literature-open-access = litsearch.open_access:main",
+                      "literature-library = litsearch.library_assistant:main"):
+            missing = ENTRIES.replace(entry + "\n", "")
+            self.assertIn("tool_entrypoint_missing", {r["rule"] for r in self.inspect(entries=missing)["findings"]})
+        for dep in ("bibtexparser", "pylatexenc"):
+            metadata = "\n".join(line for line in METADATA.splitlines() if dep not in line)
+            self.assertIn("optional_dependency_missing", {r["rule"] for r in self.inspect(metadata=metadata)["findings"]})
 
     def test_citation_modules_commands_and_dependencies_must_ship_together(self):
         for module in ("dynamic_citations", "word_plugin"):

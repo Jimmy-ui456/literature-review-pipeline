@@ -3,19 +3,24 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
 
 if __package__:
-    from .release_check import inspect_archive, inspect_content, inspect_paths, load_config, prepare_stage, source_files
+    from .release_check import (DSH_REQUIRED, checked_stage, inspect_archive, load_config,
+                                plugin_member, plugin_version)
 else:
-    from release_check import inspect_archive, inspect_content, inspect_paths, load_config, prepare_stage, source_files
+    from release_check import (DSH_REQUIRED, checked_stage, inspect_archive, load_config,
+                               plugin_member, plugin_version)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -70,6 +75,41 @@ def build_archives(stage: Path, artifacts: Path) -> list[Path]:
     return wheels + sdists
 
 
+def write_zip(path: Path, prefix: str, stage: Path, names: list[str]) -> None:
+    with zipfile.ZipFile(path, "x", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in names:
+            member = zipfile.ZipInfo(prefix + "/" + name, date_time=(1980, 1, 1, 0, 0, 0))
+            member.compress_type = zipfile.ZIP_DEFLATED
+            member.create_system = 3
+            member.external_attr = 0o100644 << 16
+            archive.writestr(member, (stage / name).read_bytes())
+
+
+def plugin_package(stage: Path, artifacts: Path, selected: list[str]) -> Path:
+    """Only package the runtime and the three skills from the already audited source."""
+    pkg = json.loads((stage / "package.json").read_text(encoding="utf-8"))
+    version = plugin_version(pkg)
+    if missing := DSH_REQUIRED.difference(selected):
+        raise ValueError(f"incomplete DSH plugin, missing {sorted(missing)}")
+    members = [item for item in selected if plugin_member(item)]
+    # pnpm installs a tarball as a private package. Installing a directory
+    # instead creates a link into the user's checkout, unsuitable for upgrades.
+    target = artifacts / f"dsh-literature-search-{version}.tgz"
+    with target.open("xb") as output, gzip.GzipFile(
+            filename="", mode="wb", fileobj=output, mtime=0) as compressed, tarfile.open(
+                mode="w", fileobj=compressed, format=tarfile.PAX_FORMAT) as archive:
+        for path in sorted(members):
+            data = (stage / path).read_bytes()
+            member = tarfile.TarInfo("package/" + path)
+            member.size = len(data)
+            member.mode = 0o644
+            archive.addfile(member, io.BytesIO(data))
+    report = inspect_archive(target, load_config(stage))
+    if report["result"] != "pass" or report["members"] != sorted(members):
+        raise ValueError(f"DSH plugin archive failed validation: {report['findings']}")
+    return target
+
+
 def build_release(root: Path, output: Path, *, source_only: bool = False) -> dict:
     root = root.resolve()
     target = output_path(root, output)
@@ -79,14 +119,7 @@ def build_release(root: Path, output: Path, *, source_only: bool = False) -> dic
         raise ValueError("source checkout is missing a required release input")
 
     stage = target / "source"
-    findings, selected, excluded = prepare_stage(root, stage, config)
-    if not findings:
-        checked = source_files(stage)
-        findings = inspect_paths(stage, checked, config) + inspect_content(stage, checked)
-    if findings:
-        raise ValueError("source release gate failed: " + json.dumps(findings, ensure_ascii=False))
-
-    selected.sort()
+    selected, excluded = checked_stage(root, stage, config)
     inputs = [{"path": name, **fingerprint(stage / name)} for name in selected]
     artifacts = target / "artifacts"
     artifacts.mkdir()
@@ -99,13 +132,11 @@ def build_release(root: Path, output: Path, *, source_only: bool = False) -> dic
         raise ValueError("build changed a selected source input; no successful manifest was written")
 
     source_zip = artifacts / "literature-search-source.zip"
-    with zipfile.ZipFile(source_zip, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name in selected:
-            member = zipfile.ZipInfo("literature-search/" + name, date_time=(1980, 1, 1, 0, 0, 0))
-            member.compress_type = zipfile.ZIP_DEFLATED
-            member.create_system = 3
-            member.external_attr = 0o100644 << 16
-            archive.writestr(member, (stage / name).read_bytes())
+    write_zip(source_zip, "literature-search", stage, selected)
+    if "package.json" in selected or any(item.startswith("dsh/") for item in selected):
+        if "package.json" not in selected:
+            raise ValueError("missing DSH plugin manifest")
+        archives.append(plugin_package(stage, artifacts, selected))
 
     report = {
         "schema_version": 1,
@@ -115,7 +146,8 @@ def build_release(root: Path, output: Path, *, source_only: bool = False) -> dic
         "mode": "source_only" if source_only else "source_wheel_sdist",
         "checks": {"source_gate": "pass", "archive_gate": "not_run" if source_only else "pass"},
         "source_files": inputs,
-        "excluded_generated_files": len(excluded),
+        "excluded_generated_files": sum(item["kind"] == "file" for item in excluded),
+        "excluded_generated_directories": sum(item["kind"] == "directory" for item in excluded),
         "artifacts": [{"path": path.relative_to(target).as_posix(), **fingerprint(path)}
                       for path in [source_zip, *archives]],
         "result": "pass",

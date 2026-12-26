@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Literature search",
+    "description": "Search for papers, extract tables and check Word and Zotero citations. Requires Python 3.10+ with the appropriate dependencies.",
+    "detail": "dsh/guide.md"
+  }
+}

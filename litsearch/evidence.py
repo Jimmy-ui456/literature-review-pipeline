@@ -3,111 +3,88 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-from enum import Enum
+from collections.abc import Iterator
+from copy import deepcopy
 from pathlib import Path
 
-from .core import VALUE_RE, find_terms, key_for, record_fingerprint, split_sentences
+from .core import PAGE_MARKER_RE, find_terms, key_for, keyword_hits, known_locator, record_fingerprint, split_sentences
+from .jsonio import loads, read_bounded
 from .models import Record
-from .outputs import _atomic_write_text, _md_text, _write_csv
-from .topics import Topic
+from .outputs import _atomic_write_text, _md_text, _write_csv, _write_json_array
+from .quantities import QuantitySignal, classify_quantity_signal, quantity_candidates
+from .topics import KeywordTopic, Topic
 
 
 def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+_BIBLIOGRAPHY = ("year", "authors", "publication_types", "journal", "publisher", "article_number", "standard_numbers")
+_LOCATORS = ("volume", "issue", "pages")
+
+
+def _reference_fields(rec: Record) -> dict:
+    """Use exactly the same bibliography for review and export, independent of network logs."""
+    matched = [check for check in rec.identity_checks if check.get("status") == "matched"]
+    canonical = next((c for c in matched if c.get("source") == "crossref"), matched[0] if matched else {})
+    reference = {"title": rec.title, "doi": rec.doi, "pmid": rec.pmid,
+                 "author_parts": canonical.get("remote_author_parts") or []}
+    for field in _BIBLIOGRAPHY:
+        reference[field] = canonical.get("remote_" + field) or getattr(rec, field)
+    for field in _LOCATORS:
+        reference[field] = known_locator(canonical.get("remote_" + field) or "") or known_locator(getattr(rec, field))
+    return reference
+
+
+def _reference_hash(reference: dict) -> str:
+    return text_hash(json.dumps(reference, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
 # Bump manually whenever evidence-card extraction or interpretation changes.
 # This stable version is part of every evidence ID; it is not a run timestamp.
-EVIDENCE_EXTRACTOR_VERSION = "1.0.0"
+EVIDENCE_EXTRACTOR_VERSION = "1.2.1"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.I)
 
 
-class QuantitySignal(str, Enum):
-    """Lexical quantity signal, not a conclusion about the science."""
-
-    NONE = "none"
-    QUANTITATIVE = "quantitative"
-    NEEDS_REVIEW = "needs_review"
-
-
-_VALUE_NUMBER = (
-    r"(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|"
-    r"\d+(?:\.\d+)?\s*[×x]\s*10\s*\^\s*[+-]?\d+)"
-)
-_VALUE_WITH_ERROR = rf"{_VALUE_NUMBER}(?:\s*(?:±|\+/-)\s*{_VALUE_NUMBER})?"
-_VALUE_RANGE = rf"{_VALUE_WITH_ERROR}(?:\s*(?:[-–—]|to|至)\s*{_VALUE_WITH_ERROR})?"
-_KNOWN_QUANTITY_UNIT = (
-    r"(?:(?:kg|mg|μg|µg|ug|ng|g)\s*/\s*(?:kg|g|mL|ml|L|l)|"
-    r"(?:mmol|mol)\s*/\s*(?:L|l|mL|ml|g|kg)|"
-    r"(?:kg|mg|μg|µg|ug|ng|g|mmol|mol)\s*[Ll]\s*[-−]\s*1|"
-    r"(?:mM|μM|µM|uM|nM|pM)|%)"
-)
-_KNOWN_QUANTITY_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*{_KNOWN_QUANTITY_UNIT}(?![A-Za-z0-9_])", re.I
-)
-_FOLD_QUANTITY_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.]){_VALUE_NUMBER}\s*[-–—‐‑]?\s*(?:folds?|倍)(?![A-Za-z0-9_])", re.I
-)
-_NUMBER_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9_.]){_VALUE_NUMBER}(?![A-Za-z0-9_])", re.I)
-_UNKNOWN_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*(?:arbitrary\s+units?|units?|AU|U/L|"
-    r"CFU(?:/[A-Za-z0-9]+)?|PFU(?:/[A-Za-z0-9]+)?|IU(?:/[A-Za-z0-9]+)?|"
-    r"[A-Za-zμµ]{1,8}\s*/\s*[A-Za-zμµ0-9]{1,8})(?![A-Za-z0-9_])",
-    re.I,
-)
-_BARE_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*(?:kg|mg|μg|µg|ug|ng|g|mmol|mol)(?!\s*/)(?![A-Za-z0-9_])", re.I
-)
-_MEASUREMENT_CONTEXT_RE = re.compile(
-    r"\b(?:titer|titre|yield|productivity|concentration|conversion|"
-    r"specific\s+(?:activity|productivity)|content|value|rate)\b|"
-    r"产量|效价|收率|得率|浓度|含量|比活性|产率",
-    re.I,
-)
-_IDENTIFIER_NUMBER_RE = re.compile(
-    r"\b(?:(?:in|during|published\s+in)\s+"
-    r"(?:19|20)\d{2}(?:(?:\s*(?:,|and|or|to|[-–—‐‑])\s*)(?:19|20)\d{2})*|"
-    r"K[-‐‑]12|MG1655|ilv2)\b",
-    re.I,
-)
+def _card_id(topic_hash: str, record_hash: str, reference_hash: str, source: dict) -> str:
+    material = {"topic_hash": topic_hash, "record_hash": record_hash, "reference_sha256": reference_hash}
+    for key in ("source_kind", "source_text_sha256", "start", "end", "pages", "material_dependencies", "extractor_version"):
+        material[key] = source[key]
+    return text_hash(json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")))[:24]
 
 
-def _span_is_covered(span: tuple[int, int], covering_spans: list[tuple[int, int]]) -> bool:
-    start, end = span
-    return any(cover_start <= start and end <= cover_end for cover_start, cover_end in covering_spans)
-
-
-def _has_unconsumed_match(pattern: re.Pattern, text: str, consumed_spans: list[tuple[int, int]]) -> bool:
-    return any(not _span_is_covered(match.span(), consumed_spans) for match in pattern.finditer(text))
-
-
-def classify_quantity_signal(text: str) -> QuantitySignal:
-    """Classify bounded quantity cues across the whole claim text.
-
-    Known mass/concentration units, percentages, fold changes, and Chinese 倍
-    expressions are quantitative. Registered suspicious-unit patterns or a
-    bare number in the limited window around a listed measurement term need
-    review. Unlisted words beside numbers are not exhaustively recognized.
-    Other text has no detected quantity signal. These lexical rules do not
-    assess scientific truth, unit attribution, or comparability.
-    """
-    normalized = text
-    known_matches = [*_KNOWN_QUANTITY_RE.finditer(normalized), *_FOLD_QUANTITY_RE.finditer(normalized)]
-    consumed_spans = [match.span() for match in known_matches]
-    if (_has_unconsumed_match(_UNKNOWN_UNIT_RE, normalized, consumed_spans)
-            or _has_unconsumed_match(_BARE_UNIT_RE, normalized, consumed_spans)):
-        return QuantitySignal.NEEDS_REVIEW
-    identifier_spans = [match.span() for match in _IDENTIFIER_NUMBER_RE.finditer(normalized)]
-    for cue in _MEASUREMENT_CONTEXT_RE.finditer(normalized):
-        start = max(0, cue.start() - 36)
-        end = min(len(normalized), cue.end() + 36)
-        for number in _NUMBER_TOKEN_RE.finditer(normalized, start, end):
-            if (_span_is_covered(number.span(), consumed_spans)
-                    or _span_is_covered(number.span(), identifier_spans)):
-                continue
-            return QuantitySignal.NEEDS_REVIEW
-    return QuantitySignal.QUANTITATIVE if known_matches else QuantitySignal.NONE
+def bound_review_reference(item: dict, topic_hash: str) -> bool:
+    """Check the saved links only. This cannot authenticate a reviewer or re-read the original source."""
+    if (not isinstance(item, dict) or item.get("topic_hash") != topic_hash
+            or item.get("review_status", "approved") != "approved" or item.get("decision", "include") != "include"
+            or item.get("role") not in ("primary", "background", "method")
+            or any(not isinstance(item.get(k), str) or not item[k].strip() for k in ("title", "reviewer", "reason"))
+            or not isinstance(item.get("record_hash"), str) or not _SHA256_RE.fullmatch(item["record_hash"])
+            or not isinstance(item.get("claims"), list) or not item["claims"]):
+        return False
+    try:
+        fields = ("title", "doi", "pmid", "author_parts", *_BIBLIOGRAPHY, *_LOCATORS)
+        reference_hash = _reference_hash({key: item[key] for key in fields})
+        rec = Record(title=item["title"], doi=item["doi"], pmid=item["pmid"], year=item["year"], authors=item["authors"])
+        if (not (rec.doi or rec.pmid) or item["record_key"] != key_for(rec)
+                or item["reference_sha256"] != reference_hash):
+            return False
+        for claim in item["claims"]:
+            ids, evidence = claim["evidence_ids"], claim["evidence"]
+            if (not isinstance(ids, list) or not ids or not isinstance(evidence, list)
+                    or len(set(ids)) != len(ids) or ids != [card["id"] for card in evidence]
+                    or not isinstance(claim["text"], str) or not claim["text"].strip()
+                    or claim["kind"] not in ("qualitative", "quantitative")):
+                return False
+            for card in evidence:
+                if (card["eligible"] is not True or card["reference_sha256"] != reference_hash
+                        or card["id"] != _card_id(topic_hash, item["record_hash"], reference_hash, card)):
+                    return False
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _dependency_hash(value: object, label: str) -> str:
@@ -157,7 +134,12 @@ def build_evidence_cards(
     The normal CLI computes these hashes from files in its explicit local
     supplement manifest; it does not discover or download supplements.
     """
-    rec.evidence = []
+    rec.invalidate_evidence()
+    rec.evidence = list(_generate_cards(rec, topic, supplemental_dependencies, EVIDENCE_EXTRACTOR_VERSION))
+
+
+def _generate_cards(rec: Record, topic: Topic, supplemental_dependencies: list[dict[str, str]] | None,
+                    version: str, selected: set[str] | None = None) -> Iterator[dict]:
     supplements, supplements_complete = _normalize_supplemental_dependencies(supplemental_dependencies)
     sources = []
     if rec.verified_abstract:
@@ -167,125 +149,289 @@ def build_evidence_cards(
     if rec.results_excerpt:
         sources.append(("pdf_results", rec.results_excerpt,
                         rec.identity_status == "verified" and rec.pdf_identity_status == "matched"))
+    if not sources:
+        return
+    topic_hash, record_hash = topic.fingerprint, record_fingerprint(rec)
+    reference_hash = _reference_hash(_reference_fields(rec))
+    input_blocked = bool(rec.input_conflicts)
+    document_blocked = bool(rec.source_notices) or rec.relevance_status in ("excluded_document", "document_type_check")
     for kind, text, eligible in sources:
+        source_text_hash = text_hash(text)
         if kind in {"verified_abstract", "unverified_abstract"}:
-            material_dependencies = [{"role": "abstract", "sha256": text_hash(text)}]
+            material_dependencies = [{"role": "abstract", "sha256": source_text_hash}]
             dependencies_complete = True
             pdf_hash = ""
         else:
             pdf_hash = _dependency_hash(rec.pdf_sha256, "pdf_sha256")
             material_dependencies = [{"role": "body_pdf", "sha256": pdf_hash}, *supplements]
             dependencies_complete = bool(pdf_hash) and supplements_complete
+        # Sentences arrive in source order. Advance the marker cursor even past
+        # skipped short sentences, and retain every page crossed by a quotation.
+        pdf_pages = rec.results_pages if kind == "pdf_results" else []
+        markers = iter(())
+        page_map_ok = True
+        if kind == "pdf_results":
+            locations = list(PAGE_MARKER_RE.finditer(text))
+            observed = [int(m.group(1)) for m in locations]
+            if pdf_pages and (not observed or observed[0] != pdf_pages[0]):
+                observed.insert(0, pdf_pages[0])
+            page_map_ok = (observed == pdf_pages and all(a < b for a, b in zip(observed, observed[1:]))
+                           and len(locations) == len(re.findall(r"\[\[PAGE \d+]]", text)))
+            if page_map_ok:
+                markers = iter(locations)
+            else:
+                eligible = False
+        marker = next(markers, None)
+        page = pdf_pages[0] if pdf_pages and page_map_ok else None
         offset = 0
         for sentence in split_sentences(text):
             start = text.find(sentence, offset)
             if start < 0 or len(sentence) < 25:
                 continue
             offset = start + len(sentence)
-            # Context is a whole sentence, never a number detached from an analyte.
-            source_text_hash = text_hash(text)
-            material = {
-                "topic_hash": topic.fingerprint,
-                "record_hash": record_fingerprint(rec),
-                "source_kind": kind,
-                "source_text_sha256": source_text_hash,
-                "start": start,
-                "end": offset,
-                "material_dependencies": [dict(dependency) for dependency in material_dependencies],
-                "extractor_version": EVIDENCE_EXTRACTOR_VERSION,
-            }
-            serialized_material = json.dumps(
-                material, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-            )
-            identity = text_hash(serialized_material)[:24]
-            markers = list(re.finditer(r"\[\[PAGE (\d+)]]", text))
-            first_page = rec.results_pages[0] if kind == "pdf_results" and rec.results_pages else None
-            for marker in markers:
-                if marker.start() <= start:
-                    first_page = int(marker.group(1))
-            pages = ([first_page] if first_page else []) + [int(m.group(1)) for m in markers if start < m.start() < offset]
+            while marker is not None and marker.start() <= start:
+                page = int(marker.group(1))
+                marker = next(markers, None)
+            first_page = page
+            pages = [page] if page else []
+            while marker is not None and marker.start() < offset:
+                page = int(marker.group(1))
+                pages.append(page)
+                marker = next(markers, None)
             pages = list(dict.fromkeys(pages))
-            warning = "同句出现不等于产量归属；需核对目标物、对照、单位和培养条件。"
+            # Bind the location as well as the source. A new page map cannot
+            # silently change the citation of an otherwise identical sentence.
+            identity = _card_id(topic_hash, record_hash, reference_hash, {
+                "source_kind": kind, "source_text_sha256": source_text_hash,
+                "start": start, "end": offset, "pages": pages,
+                "material_dependencies": material_dependencies, "extractor_version": version,
+            })
+            if selected is not None and identity not in selected:
+                continue
+            warning = ("请回查原文，核对数值对应的对象、对照、单位与条件。" if isinstance(topic, KeywordTopic)
+                       else "同句出现不等于产量归属；需核对目标物、对照、单位和培养条件。")
             if not dependencies_complete:
                 warning += " 材料依赖缺少有效SHA-256；此证据不得批准。"
-            rec.evidence.append({
-                "id": identity, "source_kind": kind, "quote": sentence,
+            if not page_map_ok:
+                warning += " PDF页码与原文标记不一致；此证据不得批准。"
+            if input_blocked:
+                warning += " 原始题录之间有冲突，须先核对，不能批准。"
+            if document_blocked:
+                warning += " 文献类型需核查，此证据不得批准。"
+            yield {
+                "id": identity, "source_kind": kind, "quote": sentence, "reference_sha256": reference_hash,
                 "source_text_sha256": source_text_hash, "start": start, "end": offset,
                 "pdf_sha256": rec.pdf_sha256 if kind == "pdf_results" else "",
                 "material_dependencies": [dict(dependency) for dependency in material_dependencies],
-                "extractor_version": EVIDENCE_EXTRACTOR_VERSION,
+                "extractor_version": version,
                 "page_hint": first_page, "pages": pages, "section": "Results (heuristic)" if kind == "pdf_results" else "Abstract",
-                "target_mentions": find_terms(sentence, topic.products),
-                "quantity_candidates": [match.group(0) for match in VALUE_RE.finditer(sentence)],
-                "eligible": eligible and dependencies_complete, "warning": warning,
-            })
+                "target_mentions": (keyword_hits(topic.products, sentence) if isinstance(topic, KeywordTopic)
+                                    else find_terms(sentence, topic.products)),
+                "quantity_candidates": quantity_candidates(sentence),
+                "eligible": eligible and dependencies_complete and not (input_blocked or document_blocked), "warning": warning,
+            }
+
+
+def _current_evidence(rec: Record, topic: Topic, claims: list[dict]) -> bool:
+    """Recheck only cited cards against the current record, including direct API use."""
+    cited = {card["id"]: card for claim in claims for card in claim["evidence"]}
+    version = next(iter(cited.values())).get("extractor_version")
+    if not isinstance(version, str) or not version:
+        return False
+    # One extraction has one supplement set. The first dependency is the body
+    # PDF, always rebuilt from the record. Abstract decisions are independent.
+    pdf = next((card for card in cited.values() if card.get("source_kind") == "pdf_results"), None)
+    supplements = None
+    if pdf is not None:
+        dependencies = pdf.get("material_dependencies")
+        if not isinstance(dependencies, list) or not dependencies:
+            return False
+        supplements = dependencies[1:]
+    try:
+        remaining = set(cited)
+        for expected in _generate_cards(rec, topic, supplements, version, remaining):
+            card = cited[expected["id"]]
+            # Additional reviewer annotations may coexist with generated fields.
+            # JSON comparison distinguishes booleans from integer page offsets.
+            if json.dumps({key: card[key] for key in expected}, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                return False
+            remaining.remove(expected["id"])
+            if not remaining:
+                return True
+    except (KeyError, ValueError, TypeError):
+        return False
+    return False
+
+
+_AMBIGUOUS_REVIEW_NOTICE = "此人工审核标识对应 {count} 条候选记录，解决歧义前不能纳入或排除。"
+_REVIEW_FILE_BYTES = 10 * 1024 * 1024
+_TEMPLATE_TARGET_BYTES = 8 * 1024 * 1024
+
+
+def _review_identity_groups(records: list[Record]) -> dict[tuple[str, str], list[Record]]:
+    groups: dict[tuple[str, str], list[Record]] = {}
+    for rec in records:
+        groups.setdefault((key_for(rec), record_fingerprint(rec)), []).append(rec)
+    return groups
+
+
+def _pending_decisions(records: list[Record]) -> Iterator[dict]:
+    for (key, fingerprint), candidates in _review_identity_groups(records).items():
+        decision = {"record_key": key, "record_hash": fingerprint, "decision": "pending",
+                    "role": "primary", "reviewer": "", "reason": "", "claims": []}
+        if len(candidates) > 1:
+            decision["review_warning"] = _AMBIGUOUS_REVIEW_NOTICE.format(count=len(candidates))
+        else:
+            decision["reference_sha256"] = _reference_hash(_reference_fields(candidates[0]))
+        yield decision
 
 
 def review_template(records: list[Record], topic: Topic) -> dict:
-    return {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": [
-        {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "decision": "pending",
-         "role": "primary", "reviewer": "", "reason": "", "claims": []}
-        for rec in records
-    ]}
+    return {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": list(_pending_decisions(records))}
 
 
-def apply_review_decisions(records: list[Record], topic: Topic, path: Path | None) -> list[dict]:
-    for rec in records:
-        rec.review_status, rec.review_notes = "pending", ""
-    if path is None:
-        return []
-    if path.stat().st_size > 10 * 1024 * 1024:
-        raise ValueError("人工审阅文件超过10MB")
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    if (not isinstance(payload, dict) or payload.get("schema_version") != 1
+def _write_review_templates(out_dir: Path, records: list[Record], topic: Topic) -> list[dict]:
+    """Write complete, independently readable v1 files with space for reviewer comments."""
+    from itertools import islice
+
+    def blocks(rows: list[dict]) -> Iterator[tuple[str, int]]:
+        payload = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": rows}
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        size = len(text.encode("utf-8")) + (len(os.linesep) - 1) * text.count("\n")
+        if size <= _TEMPLATE_TARGET_BYTES:
+            yield text, len(rows)
+        elif len(rows) <= 1:
+            raise ValueError("单项人工审阅模板超出大小限制，请检查记录标识符")
+        else:
+            del text
+            middle = len(rows) // 2
+            yield from blocks(rows[:middle])
+            yield from blocks(rows[middle:])
+
+    pending = _pending_decisions(records)
+    parts = []
+    rows = list(islice(pending, 25_001))
+    while True:
+        more = len(rows) > 25_000
+        for text, count in blocks(rows[:25_000]):
+            index = len(parts) + 1
+            split = more or index > 1 or count < len(rows)
+            name = f"review_decisions.part-{index:06}.template.json" if split else "review_decisions.template.json"
+            _atomic_write_text(out_dir / name, text)
+            parts.append({"file": name, "decisions": count})
+        if not more:
+            return parts
+        rows = [rows[-1], *islice(pending, 25_000)]
+
+
+def read_review_file(path: Path) -> tuple[object, int]:
+    raw = read_bounded(path, _REVIEW_FILE_BYTES, "人工审阅文件超过10MB")
+    return loads(raw), len(raw)
+
+
+def load_review_payload(path: Path) -> object:
+    return read_review_file(path)[0]
+
+
+def review_decision_items(payload: object, topic: Topic) -> list[dict]:
+    if (not isinstance(payload, dict) or type(payload.get("schema_version")) is not int
+            or payload.get("schema_version") != 1
             or payload.get("topic_hash") != topic.fingerprint or not isinstance(payload.get("decisions"), list)):
         raise ValueError("人工审阅文件版本/课题哈希不匹配，不能跨课题沿用纳入决定")
-    by_id = {(key_for(rec), record_fingerprint(rec)): rec for rec in records}
-    seen: set[tuple[str, str]] = set()
-    approved: list[dict] = []
-    for decision in payload["decisions"]:
+    decisions = payload["decisions"]
+    for decision in decisions:
         if not isinstance(decision, dict):
             raise ValueError("人工审阅 decisions 必须为对象数组")
+        if decision.get("decision") not in ("pending", "include", "exclude"):
+            raise ValueError("decision 只能是 pending/include/exclude")
+    return decisions
+
+
+_NO_REVIEW_PAYLOAD = object()
+
+
+def apply_review_decisions(records: list[Record], topic: Topic, path: Path | None = None, *,
+                           payload: object = _NO_REVIEW_PAYLOAD) -> list[dict]:
+    if path is not None and payload is not _NO_REVIEW_PAYLOAD:
+        raise ValueError("人工审阅仅可提供文件路径或已读取的内容")
+    if path is not None or payload is not _NO_REVIEW_PAYLOAD:
+        from .batch_notices import link_batch_notices
+        link_batch_notices(records, use_checks=True)
+    by_id = _review_identity_groups(records)
+    for candidates in by_id.values():
+        ambiguous = len(candidates) > 1
+        for rec in candidates:
+            rec.review_status = "blocked_ambiguous_identity" if ambiguous else "pending"
+            rec.review_notes = _AMBIGUOUS_REVIEW_NOTICE.format(count=len(candidates)) if ambiguous else ""
+    if path is not None:
+        payload = load_review_payload(path)
+    if payload is _NO_REVIEW_PAYLOAD:
+        return []
+    seen: set[tuple[str, str]] = set()
+    approved: list[dict] = []
+    # A malformed later decision must not leave earlier rows approved in memory.
+    changes: list[tuple[Record, str, str]] = []
+    for decision in review_decision_items(payload, topic):
         identity = (decision.get("record_key", ""), decision.get("record_hash", ""))
-        if any(not isinstance(x, str) for x in identity) or identity in seen or identity not in by_id:
+        if any(not isinstance(x, str) for x in identity) or identity not in by_id:
+            raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
+        label = decision.get("decision")
+        candidates = by_id[identity]
+        if len(candidates) != 1:
+            continue
+        if identity in seen:
             raise ValueError("人工审阅记录重复、不存在或元数据已变更；请重新生成模板")
         seen.add(identity)
-        rec = by_id[identity]
-        label = decision.get("decision")
-        if label not in {"pending", "include", "exclude"}:
-            raise ValueError("decision 只能是 pending/include/exclude")
         if label == "pending":
             continue
+        rec = candidates[0]
         for field in ("reviewer", "reason"):
             if not isinstance(decision.get(field), str) or not decision[field].strip():
                 raise ValueError(f"人工决定缺少 {field}")
-        rec.review_notes = f"{decision['reviewer']}: {decision['reason']}"
+        notes = f"{decision['reviewer']}: {decision['reason']}"
         if label == "exclude":
-            rec.review_status = "excluded_by_reviewer"
+            changes.append((rec, "excluded_by_reviewer", notes))
             continue
-        if rec.identity_status != "verified":
-            rec.review_status = "blocked_identity"
+        if rec.identity_status != "verified" or rec.source_notices or rec.input_conflicts:
+            changes.append((rec, "blocked_identity", notes))
             continue
         role = decision.get("role")
-        if role not in {"primary", "background", "method"}:
+        if role not in ("primary", "background", "method"):
             raise ValueError("role 必须为 primary/background/method")
-        if rec.relevance_status == "excluded_document" or (role == "primary" and rec.relevance_status == "background_review"):
-            rec.review_status = "blocked_document_type"
+        if (rec.relevance_status in ("excluded_document", "document_type_check")
+                or (role == "primary" and rec.relevance_status == "background_review")):
+            changes.append((rec, "blocked_document_type", notes))
             continue
-        cards = {card["id"]: card for card in rec.evidence if card["eligible"]}
+        reference = _reference_fields(rec)
+        reference_hash = _reference_hash(reference)
+        if decision.get("reference_sha256") != reference_hash:
+            changes.append((rec, "blocked_evidence", notes))
+            continue
+        cards, duplicate_ids = {}, set()
+        for card in rec.evidence:
+            card_id = card.get("id")
+            if not isinstance(card_id, str) or not card_id.strip():
+                continue
+            if card_id in cards:
+                duplicate_ids.add(card_id)
+            cards[card_id] = card
         claims = decision.get("claims")
         if not isinstance(claims, list) or not claims:
-            rec.review_status = "blocked_evidence"
+            changes.append((rec, "blocked_evidence", notes))
             continue
         checked_claims = []
         for claim in claims:
             if not isinstance(claim, dict) or not isinstance(claim.get("text"), str) or not claim["text"].strip():
                 raise ValueError("每项 claim 必须有人工填写的 text")
             ids = claim.get("evidence_ids")
-            if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or i not in cards for i in ids):
-                rec.review_status = "blocked_evidence"
+            if (not isinstance(ids, list) or not ids
+                    or any(not isinstance(i, str) or i in duplicate_ids or i not in cards
+                           or cards[i].get("eligible") is not True
+                           or cards[i].get("reference_sha256") != reference_hash for i in ids)
+                    or len(set(ids)) != len(ids)):
+                changes.append((rec, "blocked_evidence", notes))
                 break
-            if claim.get("kind") not in {"qualitative", "quantitative"}:
+            if claim.get("kind") not in ("qualitative", "quantitative"):
                 raise ValueError("claim.kind 必须为 qualitative/quantitative")
             quantity_signal = classify_quantity_signal(claim["text"])
             if quantity_signal is QuantitySignal.NEEDS_REVIEW:
@@ -294,27 +440,27 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
                 raise ValueError("含定量信号的结论必须标为quantitative并填写完整context")
             if claim["kind"] == "quantitative":
                 context = claim.get("context")
-                required = ("product", "host", "strain", "intervention", "comparator", "cultivation",
-                            "medium", "metric", "value", "unit", "time", "scale", "limitations")
-                if not isinstance(context, dict) or any(not isinstance(context.get(k), str) or not context[k].strip() for k in required):
+                if not isinstance(context, dict) or any(
+                        not isinstance(context.get(k), str) or not context[k].strip() for k in _REVIEW_CONTEXT_FIELDS):
+                    if isinstance(topic, KeywordTopic):
+                        raise ValueError("定量结论须填写全部 context 字段。未报告写 not_reported，"
+                                         "不适用写 not_applicable。字段为 " + ", ".join(_REVIEW_CONTEXT_FIELDS))
                     raise ValueError("定量 claim 必须填写产物、宿主、菌株、改造、对照、培养、培养基、指标、数值、单位、时间、规模和局限；缺失写 not_reported")
                 if context["metric"] not in {"titer", "yield", "productivity", "conversion", "other"}:
                     raise ValueError("metric 必须区分 titer/yield/productivity/conversion/other")
             checked_claims.append({**claim, "evidence": [cards[i] for i in ids]})
         else:
-            rec.review_status = "approved"
-            matched = [check for check in rec.identity_checks if check.get("status") == "matched"]
-            canonical = next((check for check in matched if check.get("source") == "crossref"), matched[0] if matched else {})
-            approved.append({"record_key": key_for(rec), "title": rec.title, "doi": rec.doi, "pmid": rec.pmid,
-                             "year": canonical.get("remote_year") or rec.year,
-                             "authors": canonical.get("remote_authors") or rec.authors,
-                             "journal": canonical.get("remote_journal") or rec.journal,
-                             "volume": canonical.get("remote_volume") or rec.volume,
-                             "issue": canonical.get("remote_issue") or rec.issue,
-                             "pages": canonical.get("remote_pages") or rec.pages, "role": role,
+            if not _current_evidence(rec, topic, checked_claims):
+                changes.append((rec, "blocked_evidence", notes))
+                continue
+            changes.append((rec, "approved", notes))
+            approved.append({"record_key": identity[0], "record_hash": identity[1], "topic_hash": topic.fingerprint,
+                             **reference, "reference_sha256": reference_hash, "role": role,
                              "reviewer": decision["reviewer"], "reason": decision["reason"],
                              "claims": checked_claims, "identity_checks": rec.identity_checks})
-    return approved
+    for rec, status, notes in changes:
+        rec.review_status, rec.review_notes = status, notes
+    return deepcopy(approved)
 
 
 _REVIEW_CONTEXT_FIELDS = (
@@ -361,18 +507,18 @@ def _review_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, approved: list[dict]) -> None:
+def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, approved: list[dict]) -> list[dict]:
     projection = _review_output_projection(approved)
-    _atomic_write_text(out_dir / "review_decisions.template.json", json.dumps(review_template(records, topic), ensure_ascii=False, indent=2))
-    _atomic_write_text(out_dir / "review_ready.json", json.dumps(projection["approved"], ensure_ascii=False, indent=2))
-    _atomic_write_text(out_dir / "evidence_cards.json", json.dumps([
+    templates = _write_review_templates(out_dir, records, topic)
+    _write_json_array(out_dir / "review_ready.json", projection["approved"])
+    _write_json_array(out_dir / "evidence_cards.json", (
         {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence} for rec in records
-    ], ensure_ascii=False, indent=2))
-    _write_csv(out_dir / "identity_audit.csv", [
+    ))
+    _write_csv(out_dir / "identity_audit.csv", (
         {"title": rec.title, "doi": rec.doi, "pmid": rec.pmid, "identity_status": rec.identity_status,
          "relevance_status": rec.relevance_status, "review_status": rec.review_status,
          "checks": json.dumps(rec.identity_checks, ensure_ascii=False)} for rec in records
-    ], ["title", "doi", "pmid", "identity_status", "relevance_status", "review_status", "checks"])
+    ), ["title", "doi", "pmid", "identity_status", "relevance_status", "review_status", "checks"])
     lines = [f"# {_md_text(topic.name)}：人工审阅通过的写作材料", "",
              "本文件不是自动生成的综述。身份核验只证明数据库记录相符，不证明实验可重复；人工结论仍须负责任地审核。", "",
              "本投影保留输入字段，不验证科学事实或推断材料等级；摘要证据不会因导出而升级为正文证据。CSV按claim逐行导出，不代表独立研究计数。", "",
@@ -474,14 +620,7 @@ def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, appr
         })
     _write_csv(out_dir / "review_claims.csv", claim_rows, _REVIEW_CLAIM_CSV_FIELDS)
     # Only the reviewed subset may enter a reference-manager interchange file.
-    ris = []
-    for item in approved:
-        ris.append("TY  - GEN")
-        for tag, field in (("TI", "title"), ("DO", "doi"), ("PY", "year"), ("JO", "journal"),
-                           ("VL", "volume"), ("IS", "issue"), ("SP", "pages")):
-            if item.get(field):
-                ris.append(f"{tag}  - " + re.sub(r"[\r\n]+", " ", item[field]))
-        for author in item["authors"]:
-            ris.append("AU  - " + re.sub(r"[\r\n]+", " ", author))
-        ris.extend(["ER  - ", ""])
-    _atomic_write_text(out_dir / "review_references.ris", "\n".join(ris))
+    from .reference_export import write_references
+
+    write_references(out_dir, approved)
+    return templates

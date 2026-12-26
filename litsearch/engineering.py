@@ -11,15 +11,19 @@ import json
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import ZipFile
 
-from .core import norm_doi, norm_title, title_key
+from .core import DOI_CONTRIBUTION, doi_url, norm_doi, norm_title, title_key
+from .jsonio import loads, read_bounded
 from .models import Record
 from .net import HttpClient, NetworkError
 from .outputs import _atomic_write_text, _write_csv
+from .source_notices import crossref_links, distinct_links
 
 VERSION = "engineering-preflight-1.0"
 KINDS = {"research", "review", "facility", "vendor", "institution", "hazard", "bibliography"}
@@ -33,8 +37,9 @@ MEASURE_RE = re.compile(
     r"[uμµ]m\s*/\s*(?:h|min)|nm|[uμµ]m|mm|[ÅÅ]|°\s*C|℃|"
     r"wph|片\s*/\s*(?:小时|h)|nm\s*/\s*循环|%|％|英寸|腔室|腔|片\s*/\s*批|"
     r"LPM|M(?![a-z])|:\s*\d+(?:\.\d+)?)", re.I)
-URL_RE = re.compile(r"https?://[^\s<>]+")
-DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>]+")
+_LINK_BODY = rf"(?:[^\s<>]|{DOI_CONTRIBUTION})+(?=\s|>|$)"
+URL_RE = re.compile(r"https?://" + _LINK_BODY)
+DOI_RE = re.compile(r"(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
 
@@ -46,13 +51,30 @@ def text_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _snapshot_text(path: Path | None, expected: str | None) -> str | None:
+    if path and path.is_file():
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == expected:
+            return raw.decode("utf-8-sig")
+    return None
+
+
+def _decode_input(raw: bytes, fingerprint: bool) -> tuple[str, str | None]:
+    return raw.decode("utf-8-sig"), hashlib.sha256(raw).hexdigest() if fingerprint else None
+
+
 def read_json(path: Path) -> dict:
-    if path.stat().st_size > 20 * 1024 * 1024:
-        raise ValueError("JSON input exceeds 20 MB")
-    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    return _json_input(path, fingerprint=False)[0]
+
+
+def _json_input(path: Path, *, fingerprint: bool) -> tuple[dict, str | None]:
+    raw = read_bounded(path, 20 * 1024 * 1024, "JSON input exceeds 20 MB")
+    text, file_hash = _decode_input(raw, fingerprint)
+    del raw
+    data = loads(text)
     if not isinstance(data, dict):
         raise ValueError("JSON root must be an object")
-    return data
+    return data, file_hash
 
 
 def load_protocol(name: str) -> dict:
@@ -62,7 +84,7 @@ def load_protocol(name: str) -> dict:
             raise ValueError("invalid protocol name")
         path = Path(__file__).with_name("profiles") / (name + ".json")
     p = read_json(path)
-    if p.get("schema_version") != 1 or p.get("domain") != "engineering":
+    if type(p.get("schema_version")) is not int or p.get("schema_version") != 1 or p.get("domain") != "engineering":
         raise ValueError("engineering protocol schema_version=1 required")
     if not isinstance(p.get("facets"), list) or not p["facets"]:
         raise ValueError("protocol requires facets")
@@ -92,8 +114,12 @@ def canonical_url(url: str) -> str:
 
 
 def load_catalog(path: Path) -> list[dict]:
-    data = read_json(path)
-    if data.get("schema_version") != 1 or not isinstance(data.get("sources"), list):
+    return _catalog_sources(read_json(path))
+
+
+def _catalog_sources(data: dict) -> list[dict]:
+    if (type(data.get("schema_version")) is not int or data.get("schema_version") != 1
+            or not isinstance(data.get("sources"), list)):
         raise ValueError("catalog schema_version=1 with sources required")
     seen = set()
     for s in data["sources"]:
@@ -117,17 +143,23 @@ def load_catalog(path: Path) -> list[dict]:
 
 
 def document_paragraphs(path: Path) -> list[str]:
+    return _document_input(path, fingerprint=False)[0]
+
+
+def _document_input(path: Path, *, fingerprint: bool) -> tuple[list[str], str | None]:
     if path.suffix.lower() == ".docx":
+        # DOCX uses selective ZIP reads. Do not buffer the entire archive to extract text.
         with ZipFile(path) as z:
             info = z.getinfo("word/document.xml")
             if info.file_size > 30 * 1024 * 1024:
                 raise ValueError("DOCX XML exceeds 30 MB")
             root = ET.fromstring(z.read(info))
             return ["".join(
-                t.text or "" for t in p.findall(".//w:t", NS)) for p in root.findall(".//w:body//w:p", NS)]
+                t.text or "" for t in p.findall(".//w:t", NS)) for p in root.findall(".//w:body//w:p", NS)], None
     if path.suffix.lower() not in {".md", ".txt"}:
         raise ValueError("document must be DOCX/Markdown/plain text")
-    return path.read_text(encoding="utf-8-sig").splitlines()
+    text, file_hash = _decode_input(path.read_bytes(), fingerprint)
+    return text.splitlines(), file_hash
 
 
 def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
@@ -165,9 +197,14 @@ def _citations(text: str) -> set[str]:
     return ids
 
 
-def _contains(text: str, term: str) -> bool:
-    text, term = (unicodedata.normalize("NFKC", x).casefold() for x in (text, term))
-    return bool(re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", text))
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _matches_terms(text: str, terms: list[str]) -> bool:
+    text = _fold(text)
+    return any(term in text and re.search(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", text)
+               for term in terms)
 
 
 def quantity_hints(text: str) -> list[str]:
@@ -178,9 +215,13 @@ def quantity_hints(text: str) -> list[str]:
 
 
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
-    sources = load_catalog(catalog_path)
+    catalog, catalog_hash = _json_input(catalog_path, fingerprint=True)
+    sources = _catalog_sources(catalog)
+    del catalog
     by_id = {s["id"]: s for s in sources}
-    body, refs, hard = split_document(document_paragraphs(document))
+    paragraphs, document_hash = _document_input(document, fingerprint=True)
+    body, refs, hard = split_document(paragraphs)
+    del paragraphs
     used = set().union(*(_citations(x) for x in body)) if body else set()
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
@@ -218,8 +259,9 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                                                if len(set(v)) > 1)]
     coverage = []
     for f in protocol["facets"]:
-        hits = [i for i, p in enumerate(body) if any(_contains(p, term) for term in f["terms"])]
-        cited_sources = set().union(*(map_ids.get(n, set()) for i in hits for n in _citations(body[i]))) if hits else set()
+        terms = list(map(_fold, f["terms"]))
+        hits = [p for p in body if _matches_terms(p, terms)]
+        cited_sources = {sid for p in hits for n in _citations(p) for sid in map_ids.get(n, ())}
         kinds = {by_id[s]["kind"] for s in cited_sources}
         supported = bool(kinds.intersection(f["source_kinds"]))
         coverage.append({"id": f["id"], "label": f["label"], "mention_count": len(hits),
@@ -228,23 +270,29 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                              "mentioned_without_matching_source" if hits else "missing"),
                          "semantic_completeness": "not_assessed"})
     claim_checks: dict[str, dict] = {}
+    claims_hash = None
     if claims_path:
-        claims = read_json(claims_path)
-        if claims.get("schema_version") != 1 or claims.get("document_sha256") != digest(document):
+        claims, claims_hash = _json_input(claims_path, fingerprint=True)
+        if (type(claims.get("schema_version")) is not int or claims.get("schema_version") != 1
+                or claims.get("document_sha256") != (document_hash or digest(document))):
             raise ValueError("claim ledger is stale or has invalid schema")
         if not isinstance(claims.get("checks"), list):
             raise ValueError("claim ledger requires checks")
+        invalid_hash = "claim ledger has duplicate/unmatched paragraph hash"
         for c in claims["checks"]:
             key = c.get("paragraph_sha256") if isinstance(c, dict) else None
-            if not isinstance(key, str) or key in claim_checks or key not in {text_digest(p) for p in body}:
-                raise ValueError("claim ledger has duplicate/unmatched paragraph hash")
+            if not isinstance(key, str) or key in claim_checks:
+                raise ValueError(invalid_hash)
             claim_checks[key] = c
+        if claim_checks and claim_checks.keys() - map(text_digest, body):
+            raise ValueError(invalid_hash)
     quantities = []
     for i, paragraph in enumerate(body, 1):
         hints = quantity_hints(paragraph)
         if not hints:
             continue
-        check = claim_checks.get(text_digest(paragraph))
+        paragraph_hash = text_digest(paragraph)
+        check = claim_checks.get(paragraph_hash)
         issues = []
         if check is None:
             issues.append("structured_data_check_missing")
@@ -266,11 +314,11 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                 issues.append("snapshot_source_binding_missing")
             snap = check.get("snapshot_path", "")
             path = (claims_path.parent / snap).resolve() if snap else None
-            if not path or not path.is_file() or digest(path) != check.get("snapshot_sha256"):
+            content = _snapshot_text(path, check.get("snapshot_sha256"))
+            if content is None:
                 issues.append("source_snapshot_missing_or_changed")
             else:
                 quote = check.get("quote", "")
-                content = path.read_text(encoding="utf-8-sig")
                 if not quote or norm_title(quote) not in norm_title(content) or not check.get("locator"):
                     issues.append("quote_or_locator_not_replayable")
                 elif any(norm_title(x) not in norm_title(quote) for x in hints):
@@ -282,15 +330,15 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                     if (not re.search(r"(?<![\d.])" + re.escape(value) + r"(?![\d.])", norm_title(quote))
                             or unit not in norm_title(quote)):
                         issues.append("context_value_or_unit_not_in_quote")
-        quantities.append({"paragraph": i, "paragraph_sha256": text_digest(paragraph), "hints": hints,
+        quantities.append({"paragraph": i, "paragraph_sha256": paragraph_hash, "hints": hints,
                            "text": paragraph, "issues": issues,
                            "status": "needs_review" if issues else "mechanical_checks_complete",
                            "scientific_support": "not_automatically_assessed"})
     return {"schema_version": 1, "tool_version": VERSION, "status": "preflight_only",
             "scientific_approval": False,
-            "inputs": {"document": {"path": str(document.resolve()), "sha256": digest(document)},
-                       "catalog": {"path": str(catalog_path.resolve()), "sha256": digest(catalog_path)},
-                       "claims_sha256": digest(claims_path) if claims_path else None,
+            "inputs": {"document": {"path": str(document.resolve()), "sha256": document_hash or digest(document)},
+                       "catalog": {"path": str(catalog_path.resolve()), "sha256": catalog_hash},
+                       "claims_sha256": claims_hash,
                        "protocol_sha256": text_digest(json.dumps(protocol, sort_keys=True, ensure_ascii=False))},
             "hard_issues": hard, "references": references, "duplicate_groups": duplicates,
             "uncited_reference_numbers": sorted(refs.keys() - used, key=int),
@@ -299,15 +347,27 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                             + sum(x["status"] != "mentioned_with_source" for x in coverage) + len(duplicates)}
 
 
-def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int = 30, page_size: int = 20) -> dict:
+def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int = 30, page_size: int = 20,
+                    *, on_checkpoint: Callable[[str, frozenset[str], bool], None] | None = None) -> dict:
     """Bounded keyword candidate retrieval with raw page checkpoints.
 
     The bounded relevance-ranked search uses offsets (maximum 1000 records),
     rather than deep cursors which may use index order instead of relevance.
     Completion uses item count/total-results. Repeated DOI-only pages fail.
     No keyword hit is promoted to verified identity or relevant evidence.
+    After a candidate file is committed, on_checkpoint receives the file SHA256,
+    this page's DOIs and whether the page ended before the expected count.
     """
     records, facets, identities = [], [], {}
+    columns = tuple(f.name for f in fields(Record))
+
+    def save_records(page_dois, short_page):
+        text = json.dumps([{name: getattr(r, name) for name in columns} for r in records],
+                          ensure_ascii=False, separators=(",", ":"))
+        _atomic_write_text(out / "raw_records.json", text)
+        if on_checkpoint is not None:
+            on_checkpoint(text_digest(text), frozenset(page_dois), short_page)
+
     for facet in protocol["facets"]:
         received, page, seen_pages = 0, 0, set()
         result = {"facet": facet["id"], "query": facet["query"], "status": "running", "received": 0}
@@ -319,7 +379,7 @@ def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int =
                 data = client.get_json(url)
                 page += 1
                 raw_path = out / f"raw_{facet['id']}_{page:03}.json"
-                _atomic_write_text(raw_path, json.dumps(data, ensure_ascii=False, indent=2))
+                _atomic_write_text(raw_path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
                 _atomic_write_text(out / f"provenance_{facet['id']}_{page:03}.json", json.dumps({
                     "url": url, "fetched_at_utc": datetime.now(timezone.utc).isoformat(),
                     "raw_file": raw_path.name, "sha256": digest(raw_path)}, ensure_ascii=False, indent=2))
@@ -340,16 +400,16 @@ def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int =
                         raise ValueError("Crossref candidate DOI/title missing")
                     date = (item.get("published") or item.get("issued") or {}).get("date-parts") or [[]]
                     rec = Record(title=norm_title(" ".join(item["title"])), doi=norm_doi(item["DOI"]),
-                                 year=str(date[0][0]) if date[0] else "",
+                                 year=str(date[0][0]) if date[0] and date != [[None]] else "",
                                  journal=norm_title(" ".join(item.get("container-title") or [])),
                                  authors=[" ".join(str(a.get(k) or "") for k in ("given", "family")).strip()
                                           for a in item.get("author") or []],
                                  volume=str(item.get("volume") or ""), issue=str(item.get("issue") or ""),
                                  pages=str(item.get("page") or item.get("article-number") or ""),
                                  publication_types=[str(item.get("type") or "")],
-                                 url="https://doi.org/" + norm_doi(item["DOI"]),
+                                 url=doi_url(item["DOI"]),
                                  abstract=norm_title(item.get("abstract") or ""),
-                                 source_ids=["Crossref-query:" + facet["id"]])
+                                 source_ids=["Crossref-query:" + facet["id"]], source_notices=crossref_links(item))
                     batch.append(rec)
                 sig = tuple(sorted(r.doi for r in batch))
                 if batch and sig in seen_pages:
@@ -361,15 +421,17 @@ def search_crossref(protocol: dict, client: HttpClient, out: Path, budget: int =
                         records.append(r)  # preserve conflicting identities for later verification
                     elif existing:
                         existing.source_ids = sorted(set(existing.source_ids + r.source_ids))
+                        existing.source_notices = distinct_links(existing.source_notices + r.source_notices)
                     else:
                         identities[r.doi] = r
                         records.append(r)
                 received += len(batch)
                 result.update(received=received, total=total)
-                _atomic_write_text(out / "raw_records.json", json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2))
-                if received >= total or len(items) < rows:
-                    if received < total:
-                        raise ValueError("short Crossref page before total exhausted")
+                short_page = received < total and len(items) < rows
+                save_records(sig, short_page)
+                if short_page:
+                    raise ValueError("short Crossref page before total exhausted")
+                if received >= total:
                     result["status"] = "complete_for_query"
                     break
                 if received >= budget:

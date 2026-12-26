@@ -20,11 +20,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .core import norm_doi, norm_title
+from .jsonio import loads
 from .models import Record
-from .net import HttpClient, NetworkError, Response, ResponseTooLarge, redact_url, validate_public_http_url
+from .net import (HttpClient, NetworkError, Response, ResponseTooLarge, redact_url,
+                  registry_failed, registry_page_failed, validate_public_http_url)
 from .outputs import _atomic_write_text
-from .pdfs import extract_text_from_pdf, pdf_matches_record
+from .pdf_identity import PDF_ISSUES, PdfIdentityHold, pdf_identity_issue
+from .pdfs import extract_text_from_pdf
 from .sources import _openalex_batch, fetch_europepmc, fetch_pubmed, record_from_openalex
+from .article_ids import IdentifierIssue
 from .verification import EPMC_SEARCH, _metadata_conflicts, epmc_record, verify_record
 
 
@@ -58,7 +62,7 @@ def page_contract(total: int, items: list, offset: int, size: int) -> None:
 
 
 def epmc_contract(data: dict, size: int | None = None, offset: int = 0) -> tuple[list[dict], int]:
-    if data.get("error") or not isinstance(data.get("resultList"), dict):
+    if not isinstance(data.get("resultList"), dict) or registry_page_failed(data, "resultList", "result"):
         raise ContractError("Invalid Europe PMC envelope")
     items = data["resultList"].get("result")
     total = integer(data.get("hitCount"))
@@ -81,7 +85,10 @@ def epmc_contract(data: dict, size: int | None = None, offset: int = 0) -> tuple
         for name in ("journalInfo", "authorList", "fullTextUrlList", "pubTypeList"):
             if name in item and not isinstance(item[name], dict):
                 raise ContractError("Invalid Europe PMC nested object")
-        epmc_record(item)  # Exercise the production adapter too.
+        try:
+            epmc_record(item)  # Exercise the production adapter too.
+        except IdentifierIssue as exc:
+            raise ContractError("Invalid or inconsistent Europe PMC identifiers") from exc
     return items, total
 
 
@@ -140,8 +147,8 @@ class SnapshotClient:
     def json(self, url: str) -> dict:
         response = self.request(url)
         try:
-            value = json.loads(response.body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            value = loads(response.body)
+        except ValueError as exc:
             raise ContractError("Invalid JSON") from exc
         if not isinstance(value, dict):
             raise ContractError("JSON response must be an object")
@@ -155,7 +162,8 @@ class SnapshotClient:
             url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(params)))
             value = self.json(url)
             search = value.get("esearchresult")
-            if value.get("error") or not isinstance(search, dict) or search.get("errorlist"):
+            if (not isinstance(search, dict) or registry_page_failed(value, "esearchresult", "idlist")
+                    or value.get("errorlist") or search.get("errorlist")):
                 raise ContractError("Invalid PubMed search envelope")
             ids = search.get("idlist")
             total = integer(search.get("count"))
@@ -200,11 +208,13 @@ class SnapshotClient:
                 epmc_contract(value)
             elif "/works?" in url:
                 msg = value.get("message")
-                if value.get("status") != "ok" or not isinstance(msg, dict) or not isinstance(msg.get("items"), list):
+                if (registry_page_failed(value, "message", "items") or value.get("status") != "ok" or not isinstance(msg, dict)
+                        or not isinstance(msg.get("items"), list)):
                     raise ContractError("Invalid Crossref updates envelope")
                 page_contract(integer(msg.get("total-results")), msg["items"], 0, 100)
             elif "api.crossref.org/works/" in url:
-                if value.get("status") != "ok" or not isinstance(value.get("message"), dict):
+                if (registry_failed(value) or value.get("status") != "ok" or not isinstance(value.get("message"), dict)
+                        or registry_failed(value["message"])):
                     raise ContractError("Invalid Crossref identity envelope")
             self.memory[url] = (value, {"url": self.safe_label(redact_url(url)), "fetched_at_utc": utc_now(),
                                        "sha256": hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()})
@@ -228,7 +238,8 @@ def crossref_search(client: SnapshotClient, query: str, page_size: int, max_page
         data = client.json("https://api.crossref.org/works?" + urllib.parse.urlencode(
             {"query": query, "rows": page_size, "cursor": cursor}))
         message = data.get("message")
-        if data.get("status") != "ok" or not isinstance(message, dict) or not isinstance(message.get("items"), list):
+        if (registry_page_failed(data, "message", "items") or data.get("status") != "ok" or not isinstance(message, dict)
+                or not isinstance(message.get("items"), list)):
             raise ContractError("Invalid Crossref search envelope")
         available = integer(message.get("total-results"))
         if total is not None and total != available:
@@ -261,7 +272,8 @@ def pubmed_search(client: SnapshotClient, query: str, page_size: int, max_pages:
     client.pubmed_total = None
     for page in range(max_pages):
         client.pubmed_offset, client.pubmed_size = page * page_size, page_size
-        batch = fetch_pubmed(page_size, client=client, email=email, topic=Query(query), sleeper=sleeper)
+        batch = fetch_pubmed(page_size, client=client, email=email, topic=Query(query), sleeper=sleeper,
+                             start=client.pubmed_offset)
         if any(rec.pmid in ids for rec in batch):
             raise ContractError("Duplicate PubMed IDs across pages")
         ids.update(rec.pmid for rec in batch)
@@ -361,8 +373,15 @@ def pdf_stage(client: SnapshotClient, record: Record, max_candidates: int = 3) -
                 continue
             path = client.output / f"oa_candidate_{index:02d}.pdf"
             path.write_bytes(response.body)
-            if not pdf_matches_record(record, extract_text_from_pdf(path, max_pages=1)):
-                attempts.append({"candidate": index, "status": "rejected", "reason": "pdf_identity_not_confirmed", "file": path.name})
+            try:
+                opening = extract_text_from_pdf(response.body, max_pages=1, for_identity=True)
+                issue = pdf_identity_issue(record, opening)
+            except PdfIdentityHold as exc:
+                issue = str(exc) or "unknown"
+            if issue:
+                code = next((k for k, label in PDF_ISSUES.items() if label == issue), "unknown")
+                attempts.append({"candidate": index, "status": "rejected", "reason": "pdf_identity_not_confirmed",
+                                 "issue": code, "file": path.name})
                 continue
             attempts.append({"candidate": index, "status": "pass", "file": path.name})
             return {"status": "pass", "file": path.name, "sha256": hashlib.sha256(response.body).hexdigest(),
@@ -405,6 +424,8 @@ def run_probe(args: argparse.Namespace, *, client: Any | None = None,
                 result = action()
             except (NetworkError, ValueError, TypeError, KeyError, AttributeError, IndexError, ET.ParseError, OSError) as exc:
                 result = {"status": "fail", "error_type": type(exc).__name__}
+                if isinstance(exc, NetworkError):
+                    result["failure_category"] = exc.category
                 if isinstance(exc, NetworkError) and exc.status is not None:
                     result["http_status"] = exc.status
             result.update(stage=name, completed_at_utc=utc_now())

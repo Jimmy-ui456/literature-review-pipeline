@@ -3,6 +3,36 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
+from .source_notices import checked_link
+
+
+SOURCE_QUARANTINE = "来源返回了未请求的记录或同一标识符的冲突内容，仅供排查"
+IDENTIFIER_CONFLICT = "同标识符元数据冲突，保留隔离待核实"
+MERGED_CITATION_CONFLICT = "合并前的书目定位信息不一致，请核对原始题录"
+MERGED_AUTHOR_CONFLICT = "合并前的首位作者不同，请核对原始署名顺序"
+
+
+@dataclass(slots=True)
+class BibliographyRow:
+    """One file position for round-trip checks. No abstract, URL or review state."""
+
+    position: int
+    title: str
+    doi: str
+    pmid: str
+    authors: list[str]
+    year: str
+    journal: str
+    volume: str
+    issue: str
+    pages: str
+    publication_types: list[str]
+    publisher: str
+    article_number: str
+    standard_numbers: list[str]
+    pmcid: str = ""
+    notice_labels: tuple[str, ...] = ()
+
 
 @dataclass
 class Record:
@@ -48,6 +78,10 @@ class Record:
     review_status: str = "pending"
     review_notes: str = ""
     publication_types: list[str] = field(default_factory=list)
+    publisher: str = ""
+    article_number: str = ""
+    standard_numbers: list[str] = field(default_factory=list)
+    source_notices: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, item: dict[str, Any]) -> "Record":
@@ -64,16 +98,23 @@ class Record:
                 raise ValueError(f"record.{key} must be {type(default).__name__}")
             if isinstance(default, list):
                 element_type = int if key == "results_pages" else (
-                    dict if key in {"identity_checks", "evidence"} else str
+                    dict if key in {"identity_checks", "evidence", "source_notices"} else str
                 )
                 if any(type(element) is not element_type for element in value):
                     raise ValueError(f"record.{key} contains invalid elements")
                 if key == "results_pages" and any(page < 1 for page in value):
                     raise ValueError("results_pages must contain positive page numbers")
+                if key == "source_notices" and any(not checked_link(link) for link in value):
+                    raise ValueError("Invalid source notice")
         return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def input_conflicts(self) -> list[str]:
+        return [w for w in (IDENTIFIER_CONFLICT, MERGED_CITATION_CONFLICT, MERGED_AUTHOR_CONFLICT)
+                if w in self.processing_warnings]
 
     def clear_derived_fields(self) -> None:
         """Drop values produced by an older pipeline run, keeping source metadata."""
@@ -90,8 +131,17 @@ class Record:
         self.screening_reasons = []
         self.results_pages = []
         self.duplicate_keys = []
-        self.processing_warnings = []
+        # Preserve only fixed input restrictions. Re-importing a merged
+        # candidate cannot recover the original, contradictory observations.
+        quarantine = [SOURCE_QUARANTINE] if SOURCE_QUARANTINE in self.processing_warnings else []
+        self.processing_warnings = quarantine + self.input_conflicts
         self.clear_trust_fields()
+
+    def invalidate_evidence(self) -> None:
+        """Rebuild from the current sources before reapplying an inclusion."""
+        self.evidence = []
+        if self.review_status == "approved":
+            self.review_status, self.review_notes = "pending", ""
 
     def clear_trust_fields(self) -> None:
         """Imported JSON is not an authority; re-establish these fields on every run."""

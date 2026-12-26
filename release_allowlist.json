@@ -6,7 +6,11 @@
     "LICENSE-CANDIDATE.txt",
     "LICENSE-STATUS.md",
     "pyproject.toml",
+    "package.json",
     "MANIFEST.in",
+    "Sync-DeepSeek.cmd",
+    "Library-Assistant.cmd",
+    "Public-Search.cmd",
     "release_allowlist.json",
     "LICENSE"
   ],
@@ -17,6 +21,15 @@
     ],
     "docs": [
       ".md"
+    ],
+    "dsh": [
+      ".js",
+      ".yml",
+      ".md",
+      ".svg"
+    ],
+    "locale": [
+      ".json"
     ],
     "examples/synthetic": [
       ".json"
@@ -36,7 +49,8 @@
       ".yaml"
     ],
     "tests": [
-      ".py"
+      ".py",
+      ".mjs"
     ]
   },
   "forbidden_parts": [

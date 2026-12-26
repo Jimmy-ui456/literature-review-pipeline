@@ -1,0 +1,167 @@
+"""Compare two retained lists by explicit identifiers, without reusing any trust decisions."""
+from __future__ import annotations
+
+import csv
+import re
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from .core import norm_doi
+from .models import BibliographyRow, Record
+from .outputs import excel_safe
+from .review_queue import _SOURCE_GROUPS, publication_group
+from .source_notices import distinct_links, incomplete_notices
+
+
+_ORDER = ("需核对编号", "仅第二轮", "同编号有变化", "仅第一轮", "两轮相同")
+_COLUMNS = ("序号", "资料分组", "题名", "DOI", "PMID", "PMCID", "年份", "来源编号")
+_COMPARE = {"title": "题名", "abstract": "摘要", "authors": "作者", "year": "年份",
+            "journal": "期刊", "volume": "卷", "issue": "期", "pages": "页码"}
+_AMBIGUOUS = -1
+
+
+def _identifiers(rec: Record | BibliographyRow) -> dict[str, str]:
+    # Preserve invalid fields as empty values. Even a valid second key
+    # must not make a malformed record look like an unambiguous match.
+    keys = {}
+    if rec.doi:
+        keys["DOI"] = norm_doi(rec.doi)
+    if rec.pmid:
+        keys["PMID"] = rec.pmid if re.fullmatch(r"[1-9][0-9]*", rec.pmid) else ""
+    if rec.pmcid:
+        keys["PMCID"] = rec.pmcid.upper() if re.fullmatch(r"(?ai:PMC)[1-9][0-9]*", rec.pmcid) else ""
+    return keys
+
+
+def _links(keys: list[dict[str, str]], peers: list[dict[str, str]]) -> list[int | None]:
+    """Return a unique peer, no overlap, or an unresolved link in linear time."""
+    index = {}
+    for j, ids in enumerate(peers):
+        for key in ids.items():
+            index[key] = _AMBIGUOUS if key in index else j
+    counts = Counter(key for ids in keys for key in ids.items())
+    links = []
+    for ids in keys:
+        hits = {index[key] for key in ids.items() if key in index}
+        if not ids or not all(ids.values()) or any(counts[k] > 1 for k in ids.items()) or len(hits) > 1:
+            links.append(_AMBIGUOUS)
+        elif not hits:
+            links.append(None)
+        else:
+            j = hits.pop()
+            if j != _AMBIGUOUS and any(ids[k] != peers[j][k] for k in ids.keys() & peers[j].keys()):
+                j = _AMBIGUOUS
+            links.append(j)
+    return links
+
+
+def _paired_indices(a: list[dict[str, str]], b: list[dict[str, str]]):
+    """Only pair reciprocal unique links. Account for every other row once."""
+    forward, reverse = _links(a, b), _links(b, a)
+    for i, j in enumerate(forward):
+        if j is None:
+            yield i, None, False
+        elif j == _AMBIGUOUS or reverse[j] != i:
+            yield i, None, True
+        else:
+            yield i, j, False
+    for j, i in enumerate(reverse):
+        if i is None:
+            yield None, j, False
+        elif i == _AMBIGUOUS or forward[i] != j:
+            yield None, j, True
+
+
+def _fields(records: list[Record], pos: int | None) -> tuple:
+    if pos is None:
+        return ("",) * len(_COLUMNS)
+    r = records[pos]
+    # Keep the original source identifier for manual lookup, not as a join
+    # key. Never dump arbitrary source metadata or local paths into the sheet.
+    source = " | ".join(v for v in r.source_ids if re.fullmatch(r"EuropePMC:[A-Z]{2,4}:[\w-]{1,80}", v, re.ASCII))
+    return pos + 1, _SOURCE_GROUPS[publication_group(r)], r.title, r.doi, r.pmid, r.pmcid, r.year, source
+
+
+def _check_reason(ids: dict[str, str]) -> str:
+    if not ids:
+        return "缺少 DOI、PMID 和 PMCID。请对照题名、年份和来源编号。"
+    if not all(ids.values()):
+        return "编号格式待核。请查看原始书目。"
+    return "编号重复、互相矛盾或另一条记录有异常，无法一一对应。"
+
+
+def _page_identifiers(record: Record) -> dict[str, str]:
+    # This fallback is only for two screenings of the same public snapshots.
+    keys = _identifiers(record)
+    for value in record.source_ids:
+        if re.fullmatch(r"EuropePMC:[A-Z]{2,4}:[\w-]{1,80}", value, re.ASCII):
+            _, provider, number = value.split(":")
+            key = "epmc:" + provider
+            keys[key] = number if keys.get(key, number) == number else ""
+    return keys
+
+
+def _missing_reason(keys: dict[str, str], withheld: set[str], screened: set[tuple[str, str]]) -> str:
+    source = {"DOI": "doi", "PMID": "epmc:MED", "PMCID": "epmc:PMC"}
+    if any(f"{source.get(k, k)}:{v}" in withheld for k, v in keys.items()):
+        return "该编号涉及书目信息冲突。请对照 import_issues.csv 中的各来源记录。"
+    if screened.intersection(keys.items()):
+        return "该编号仍在本次筛选记录中。请核对 screening_decisions.csv 中的筛选理由和更新通知。"
+    return "本次候选中未找到该编号。请检查未导入记录和各来源的检索状态。"
+
+
+def write_comparison(path: Path, first: list[Record], second: list[Record], *,
+                     withheld: set[str] | None = None, screened: set[tuple[str, str]] | None = None) -> Counter:
+    identifiers = _page_identifiers if withheld is not None else _identifiers
+    a, b = ([identifiers(r) for r in run] for run in (first, second))
+    groups = defaultdict(list)
+    for i, j, ambiguous in _paired_indices(a, b):
+        if ambiguous:
+            groups["需核对编号"].append((i, j, ""))
+        elif j is None:
+            groups["仅第一轮"].append((i, None, ""))
+        elif i is None:
+            groups["仅第二轮"].append((None, j, ""))
+        else:
+            old, new = first[i], second[j]
+            changes = [k for k in ("DOI", "PMID", "PMCID") if a[i].get(k) != b[j].get(k)]
+            changes.extend(label for k, label in _COMPARE.items() if getattr(old, k) != getattr(new, k))
+            if sorted(old.publication_types) != sorted(new.publication_types):
+                changes.append("文献类型")
+            if distinct_links(old.source_notices) != distinct_links(new.source_notices):
+                if incomplete_notices(old.source_notices) or incomplete_notices(new.source_notices):
+                    changes.append("来源更新信息（有一轮未读全）")
+                elif not old.source_notices:
+                    changes.append("来源通知（仅第二轮有）")
+                elif not new.source_notices:
+                    changes.append("来源通知（仅第一轮有）")
+                else:
+                    changes.append("来源通知（内容不同）")
+            if publication_group(old) != publication_group(new):
+                changes.append("资料分组")
+            groups["同编号有变化" if changes else "两轮相同"].append((i, j, "、".join(changes)))
+
+    with path.open("x", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["变化", "变化字段", "核对原因", *(s + k for s in ("第一轮", "第二轮") for k in _COLUMNS)])
+        for label in _ORDER:
+            for i, j, changed in groups[label]:
+                fields = (*_fields(first, i), *_fields(second, j))
+                reason = _check_reason(a[i] if i is not None else b[j]) if label == "需核对编号" else ""
+                if label == "仅第一轮" and withheld is not None:
+                    reason = _missing_reason(a[i], withheld, screened or set())
+                if "来源通知" in changed:
+                    reason = "对照两轮复核清单的“版本提示”。本轮未列通知不能说明旧通知已撤销。"
+                writer.writerow([label, changed, reason, *map(excel_safe, fields)])
+    return Counter({label: len(groups[label]) for label in _ORDER})
+
+
+def write_page_changes(out: Path, page: int | None, previous: list[Record], merged: list[Record],
+                       retained: list[Record], withheld: set[str]) -> dict:
+    path = out / ("source_changes.csv" if page is None else "page_changes.csv")
+    screened = {key for record in merged for key in _page_identifiers(record).items()}
+    counts = write_comparison(path, previous, retained, withheld=withheld, screened=screened)
+    delta = {"previous": len(previous), "current": len(retained), "file": path.name, "counts": dict(counts)}
+    if page is not None:
+        delta["page"] = page
+    return delta

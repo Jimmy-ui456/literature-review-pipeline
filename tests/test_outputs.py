@@ -1,17 +1,189 @@
 from __future__ import annotations
 
 import csv
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import load_workbook
 
-from litsearch.models import Record
-from litsearch.outputs import excel_safe, write_outputs
+from litsearch.core import key_for, record_fingerprint
+from litsearch.evidence import write_review_bundle
+from litsearch.models import SOURCE_QUARANTINE, AuditEvent, Record
+from litsearch.outputs import (
+    TABLE_HEADERS, CheckpointError, RawRecordCheckpoints, _write_workbook, excel_safe,
+    write_outputs, write_records_json, write_run_audit,
+)
+from litsearch.topics import keyword_topic
 
 
 class OutputSafetyTests(unittest.TestCase):
+    def test_streamed_xlsx_preserves_filters_styles_and_text_cells(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table.xlsx"
+            titles = ["#N/A", "校准表", "=1", "段落\n换行", "  +1"]
+            for batch in ([], titles):
+                _write_workbook(({"序号": i, "标题": title} for i, title in enumerate(batch, 1)), path)
+                book = load_workbook(path)
+                try:
+                    sheet = book["文献总结"]
+                    self.assertEqual(sheet.freeze_panes, "A2")
+                    self.assertEqual(sheet.auto_filter.ref, f"A1:M{len(batch)+1}")
+                    self.assertEqual([cell.value for cell in sheet[1]], TABLE_HEADERS)
+                    self.assertTrue(sheet["A1"].font.bold)
+                    self.assertEqual(sheet["A1"].fill.fgColor.rgb[-6:], "1F4E78")
+                    self.assertEqual(sheet.column_dimensions["C"].width, 48)
+                    for i, title in enumerate(batch, 2):
+                        cell = sheet.cell(i, 3)
+                        self.assertEqual((cell.data_type, cell.value), ("s", excel_safe(title)))
+                        self.assertEqual(sheet.cell(i, 1).data_type, "n")
+                        self.assertEqual(cell.alignment.vertical, "top")
+                        self.assertTrue(cell.alignment.wrap_text)
+                finally:
+                    book.close()
+
+    def test_failed_workbook_replace_does_not_leave_parts_or_touch_old_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table.xlsx"
+            path.write_bytes(b"previous")
+            with patch("litsearch.outputs.os.replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+                _write_workbook([{"标题": "new"}], path)
+            self.assertEqual(path.read_bytes(), b"previous")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_partial_events_and_rejections_are_counted_as_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            manifest = {}
+            events = [AuditEvent("stage", status, "synthetic record") for status in
+                      ("success", "truncated", "truncated", "rejected", "skipped", "failed")]
+            write_run_audit(out, events, manifest)
+            self.assertEqual(manifest["event_summary"]["truncated"], 2)
+            self.assertEqual(sum(manifest["event_summary"].values()), len(events))
+            self.assertEqual([json.loads(line) for line in (out / "events.jsonl").read_bytes().splitlines()],
+                             [e.to_dict() for e in events])
+
+    def test_streamed_card_bundle_preserves_original_json_bytes(self):
+        rows = [Record(title=f"Sensor {i}", evidence=[{"quote": f"段落 {i}", "pages": [1, 2]}] * n)
+                for i, n in enumerate([0, 15, 256, 1, 600, 33, 2] + [0] * 140)]
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            for subset in ([], rows[:1], rows):
+                write_review_bundle(out, subset, keyword_topic(["sensor"]), [])
+                expected = json.dumps([
+                    {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence}
+                    for rec in subset
+                ], ensure_ascii=False, indent=2)
+                self.assertEqual((out / "evidence_cards.json").read_bytes(), expected.replace("\n", os.linesep).encode())
+
+    def test_failed_compaction_preserves_each_complete_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoints = RawRecordCheckpoints(root, [])
+            for title in ("A", "B", "C"):
+                checkpoints.append([Record(title=title)])
+            with patch("litsearch.outputs.os.replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+                checkpoints.finish()
+            self.assertFalse((root / "raw_records.json").exists())
+            self.assertEqual([json.loads(p.read_bytes())[0]["title"] for p in sorted(root.iterdir())],
+                             ["A", "B", "C"])
+            checkpoints.finish()
+            self.assertEqual(list(root.iterdir()), [root / "raw_records.json"])
+
+    def test_compaction_reuses_only_unchanged_batch_bytes_across_chunk_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [Record(title="原始\n题名 []", abstract="第一行 📝 第二行 " * 32_000),
+                    Record(title='Last ["]'), Record(title="Final")]
+            checkpoints = RawRecordCheckpoints(root, [])
+            checkpoints.append(rows[:1])
+            checkpoints.append(rows[1:])
+            with patch("litsearch.outputs.json.dumps", side_effect=AssertionError("encoded twice")):
+                checkpoints.finish()
+            expected = json.dumps([r.to_dict() for r in rows], ensure_ascii=False, indent=2) + "\n"
+            self.assertEqual((root / "raw_records.json").read_bytes(), expected.replace("\n", os.linesep).encode())
+
+    def test_late_hold_retains_only_original_verified_fields_and_new_restrictions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = Record("第一篇 ✎", pmid="1", abstract="Before\n" * 40000)
+            second = Record("Next", pmid="2")
+            expected = [first.to_dict(), second.to_dict()]
+            checkpoints = RawRecordCheckpoints(root, [])
+            checkpoints.append([first, second])
+            first.title = "Unrelated later change"
+            first.processing_warnings.extend(["ignore this", SOURCE_QUARANTINE])
+            second.source_notices.append({"source": "pubmed", "type": "retraction in", "pmid": "3"})
+            expected[0]["processing_warnings"] = [SOURCE_QUARANTINE]
+            expected[1]["source_notices"] = list(second.source_notices)
+            checkpoints.finish()
+            text = json.dumps(expected, ensure_ascii=False, indent=2) + "\n"
+            self.assertEqual(checkpoints.path.read_bytes(), text.replace("\n", os.linesep).encode("utf-8"))
+
+    def test_checkpoint_tampering_still_fails_when_a_later_page_adds_a_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            row = Record("Good", pmid="1")
+            checkpoints = RawRecordCheckpoints(root, [])
+            checkpoints.path.write_bytes(b"prior")
+            checkpoints.append([row])
+            row.processing_warnings.append(SOURCE_QUARANTINE)
+            part = root / "raw_records.batch-000001.json"
+            before = part.read_bytes()
+            part.write_bytes(before.replace(b"Good", b"Fake"))
+            with self.assertRaises(CheckpointError):
+                checkpoints.finish()
+            self.assertEqual(checkpoints.path.read_bytes(), b"prior")
+            part.write_bytes(before)
+            checkpoints.finish()
+            self.assertEqual(json.loads(checkpoints.path.read_bytes())[0]["processing_warnings"], [SOURCE_QUARANTINE])
+
+    def test_checkpoint_cannot_be_swapped_truncated_or_modified_before_compaction(self):
+        for count in (1, 3):
+            for mode in ("replace", "truncate", "grow"):
+                with self.subTest(count=count, mode=mode), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    target = root / "raw_records.json"
+                    target.write_bytes(b"prior")
+                    checkpoints = RawRecordCheckpoints(root, [])
+                    for i in range(count):
+                        checkpoints.append([Record(title=f"Good title {i}")])
+                    batch = root / f"raw_records.batch-{count:06d}.json"
+                    data = batch.read_bytes()
+                    batch.write_bytes({"replace": data.replace(b"Good", b"Fake"),
+                                       "truncate": data[:-3], "grow": data + b" "}[mode])
+                    with self.assertRaises(CheckpointError):
+                        checkpoints.finish()
+                    self.assertEqual(target.read_bytes(), b"prior")
+                    self.assertEqual(len(list(root.iterdir())), count + 1)
+                    batch.write_bytes(data)
+                    checkpoints.finish()
+                    self.assertEqual(len(json.loads(target.read_bytes())), count)
+
+    def test_block_json_matches_original_bytes_and_omits_non_fields(self) -> None:
+        rows = [Record(title=f"\n示例 {i} [ ]", authors=["A", "B"], evidence=[
+            {"quote": "第一行\n第二行", "pages": [i, i + 1], "source": {"id": str(i)}}
+        ]) for i in range(273)]
+        rows[0].non_record_attribute = "ignore this"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.json"
+            for batch in ([], rows[:1], rows[:128], rows):
+                write_records_json(path, batch)
+                expected = json.dumps([r.to_dict() for r in batch], ensure_ascii=False, indent=2) + "\n"
+                self.assertEqual(path.read_bytes(), expected.replace("\n", os.linesep).encode())
+
+    def test_failed_json_replace_keeps_previous_file_without_part_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "records.json"
+            path.write_bytes(b"[]")
+            with patch("litsearch.outputs.os.replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+                write_records_json(path, [Record(title="New row")])
+            self.assertEqual(path.read_bytes(), b"[]")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_excel_safe_prefixes_formula_characters(self) -> None:
         for value in ("=cmd()", "+1+1", "-2+3", "@SUM(A1:A2)", "  =1+1"):
             with self.subTest(value=value):
