@@ -57,6 +57,7 @@ MODULES = (
     "litsearch/review_overview.py", "litsearch/screening_sheet.py", "litsearch/screening_report.py",
     "litsearch/reading_groups.py",
     "litsearch/evidence.py", "litsearch/claim_checks.py",
+    "litsearch/claim_links.py",
     "litsearch/quantities.py", "litsearch/citation_numbers.py", "litsearch/pdf_notation.py",
     "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
     "litsearch/pubmed_text.py",
@@ -127,6 +128,7 @@ class ToolReleaseContractTests(unittest.TestCase):
                          "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
                          "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
                          "docs/REVIEW_QUICKSTART.md", "docs/SYNTHESIS.md", "skills/literature-research/references/synthesis.md",
+                         "docs/CLAIM_LINKS.md",
                          "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
                          "Public-Search.cmd",
                          "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
@@ -220,6 +222,12 @@ class ToolReleaseContractTests(unittest.TestCase):
         metadata = METADATA.replace('Requires-Dist: Pillow<13,>=10; extra == "ocr"\n', "")
         report = self.inspect(metadata=metadata)
         self.assertIn("optional_dependency_missing", {x["rule"] for x in report["findings"]})
+
+    def test_claim_links_requires_its_module_and_usage_guide(self):
+        for kind, item in (("wheel", "litsearch/claim_links.py"), ("sdist", "docs/CLAIM_LINKS.md")):
+            with self.subTest(item=item):
+                report = self.inspect(omitted=item, kind=kind)
+                self.assertIn("required_member_missing", {r["rule"] for r in report["findings"]})
 
     def test_synthesis_requires_its_imports_skill_guide_and_word_extra(self):
         for kind, item in (("wheel", "litsearch/synthesis_editor.py"),
