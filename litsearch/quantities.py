@@ -119,19 +119,68 @@ _ENGINEERING_UNIT = (
     r"(?:nm\s*/\s*(?:min|s|cycle|循环)|[ÅÅ]\s*/\s*(?:min|s|cycle)|"
     r"[uμµ]m\s*/\s*(?:h|min)|[ÅÅ]|wph|片\s*/\s*(?:小时|h|批)|英寸|腔室|腔|LPM|(?-i:M))"
 )
-_KNOWN_QUANTITY_UNIT = (
-    rf"(?:{_ENGINEERING_UNIT}|{_RATIO_UNIT}|{_PERCENT_ERROR}|"
-    rf"(?:mM|μM|µM|uM|nM|pM)|{_PERCENT_UNIT}|{_PHYSICAL_UNIT})"
+_MEASURE_UNIT = (
+    rf"(?:{_ENGINEERING_UNIT}|{_RATIO_UNIT}|[mμµunp]M|{_PERCENT_UNIT}|{_PHYSICAL_UNIT})"
 )
+_UNIT_END = r"(?:(?![A-Za-z0-9_Ωμµ])|(?<=%)(?=CI\b))"
+_KNOWN_QUANTITY_UNIT = rf"(?:{_PERCENT_ERROR}|{_MEASURE_UNIT})"
 _KNOWN_QUANTITY_RE = re.compile(
     rf"{_CHINESE_RATIO}|(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*{_KNOWN_QUANTITY_UNIT}"
-    rf"(?:(?![A-Za-z0-9_])|(?<=%)(?=CI\b))", re.I
+    rf"{_UNIT_END}", re.I
+)
+_REPEATED_REVIEW_UNIT = re.compile(
+    rf"(?<![a-zA-Z])(?P<first>{_MEASURE_UNIT})\s*{_ERROR}\s*(?P<second>{_MEASURE_UNIT}){_UNIT_END}", re.I
+)
+# A following power changes dimensions. A plain h, for instance, cannot
+# satisfy h⁻¹. Retain unhandled forms for review without changing card hints.
+_POWER_SUFFIX = re.compile(
+    rf"\s*(?:[⁺⁻]?[{_SUP_DIGITS}]|\^\s*[\(\{{]?\s*[-+−]?\s*\d|"
+    rf"[−-]\s*1(?!\d|\.\d|\s*{_MEASURE_UNIT}{_UNIT_END}))", re.I
 )
 _STAT_PREFIX = r"(?<![A-Za-z0-9_])(?:p(?:[- ]?value|\s+for\s+trend)?|n|r(?:²|\^2)?)\s*(?:[<>]=?|[=≤≥≈])\s*"
 _STATISTIC = re.compile(rf"{_STAT_PREFIX}{_SIGNED}(?![A-Za-z0-9_])", re.I)
 _STAT_COMMA = re.compile(rf"{_STAT_PREFIX}[+−-]?\d+,\d", re.I)
 _RATIO = re.compile(rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*:\s*{_DECIMAL}(?![A-Za-z0-9_:]|\.\d)")
-_SPLIT_EXPONENT = re.compile(rf"{_DECIMAL}\s+[eE]\s*\d+\s*{_KNOWN_QUANTITY_UNIT}(?![A-Za-z0-9_])")
+_SPLIT_EXPONENT = re.compile(rf"(?<![\d.]){_DECIMAL}\s+[eE]\s*\d+\s*{_KNOWN_QUANTITY_UNIT}{_UNIT_END}")
+SCORE_METRICS = {
+    "accuracy": r"(?<![A-Za-z])accuracy(?![A-Za-z])|准确率",
+    "precision": r"(?<![A-Za-z])precision(?![A-Za-z])|精确率|查准率",
+    "recall": r"(?<![A-Za-z])recall(?![A-Za-z])|召回率|查全率",
+    "f1": r"(?<![A-Za-z0-9])F1(?:[- ]score|分数|值)?(?![A-Za-z0-9])",
+    "roc_auc": r"(?<![A-Za-z])(?:AUROC|ROC[- ]?AUC)(?![A-Za-z])",
+    "pr_auc": r"(?<![A-Za-z])(?:AUPRC|PR[- ]?AUC)(?![A-Za-z])",
+    "auc": r"(?<![A-Za-z])(?<!ROC )(?<!ROC-)(?<!PR )(?<!PR-)AUC(?![A-Za-z])",
+    "mae": r"(?<![A-Za-z])MAE(?![A-Za-z])|平均绝对误差",
+    "rmse": r"(?<![A-Za-z])RMSE(?![A-Za-z])|均方根误差",
+    "mse": r"(?<![A-Za-z])MSE(?![A-Za-z])|均方误差",
+    "iou": r"(?<![A-Za-z])IoU(?![A-Za-z])|交并比",
+}
+# Only accept a score attached to a named metric. Do not reinterpret a
+# percentage, a model/year label, or the first operand of an incomplete error.
+_SCORE_NAME = rf"(?:{'|'.join(SCORE_METRICS.values())})"
+_SCORE_PREFIX = rf"{_SCORE_NAME}(?:\s*(?:of|is|was|为|达到?|=|:))?\s*"
+_SCORE_NUMBER = rf"(?:(?:[<>]=?|[≤≥≈~])\s*)?{_VALUE_RANGE}"
+_SCORE = re.compile(
+    rf"{_SCORE_PREFIX}(?P<score>{_SCORE_NUMBER})"
+    rf"(?![0-9A-Za-z_]|[.,][\d{_SUP_DIGITS}]|\s*(?:{_MEASURE_UNIT}{_UNIT_END}|{_PLUS_MINUS}|[/⁄]|{_RANGE_SEP}\s*\d))",
+    re.I,
+)
+_SCORE_AFTER = re.compile(
+    rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)(?P<score>{_SCORE_NUMBER})\s+{_SCORE_NAME}", re.I
+)
+_SUSPECT_SCORE = re.compile(rf"{_SCORE_PREFIX}(?:[<>]=?|[≤≥≈~])?\s*[+−-]?(?:\d*[.]\d+|\d+,\d+)", re.I)
+
+
+def _scores(text: str):
+    if "." not in text and "=" not in text:
+        return
+    for match in _SCORE.finditer(text):
+        if "." in match["score"] or match["score"].strip() in {"0", "1"}:
+            yield match
+    if "." in text and any(ch.isspace() for ch in text):
+        for match in _SCORE_AFTER.finditer(text):
+            if "." in match["score"] and not _BROKEN_PREFIX.search(text[max(match.start() - 48, 0):match.start()]):
+                yield match
 _LABEL = re.compile(
     r"(?:\b(?:fig(?:ure)?|panel|table)\.?|图|表)\s*\d+\s*(?-i:[A-Z])(?![A-Za-z0-9_])|"
     r"\b(?:"
@@ -189,7 +238,7 @@ _HINT_MARKER = re.compile(r"[/％%‰‱]|[百千万]分之|个百分点|pct\.|p
 _HAS_PRODUCT = re.compile(r"[×*·⋅]|\d\s*[xX]")
 
 
-def _comparable(text: str) -> str:
+def _comparable(text: str, *, review: bool = False) -> str:
     # Single-character translation only. Match coordinates must still address
     # the original sentence when it contains mixed-width numbers or units.
     if not text.isascii() and _WIDTH_CHANGE.search(text):
@@ -200,7 +249,8 @@ def _comparable(text: str) -> str:
         def mask_unit(m: re.Match) -> str:
             first = m["first"]
             return (" " * len(first) + m[0][len(first):]) if first == m["second"] else m[0]
-        text = _REPEATED_UNIT.sub(mask_unit, text)
+        pattern = _REPEATED_REVIEW_UNIT if review else _REPEATED_UNIT
+        text = pattern.sub(mask_unit, text)
     return text
 
 
@@ -234,14 +284,13 @@ def quantity_candidates(text: str) -> list[str]:
 # Review-time detection is broader than the versioned card hints. Always
 # re-read the actual quote, never trust an imported list of candidate numbers.
 _REVIEW_UNIT = (
-    rf"(?:{_ENGINEERING_UNIT}|{_RATIO_UNIT}|[mμµunp]M|{_PERCENT_UNIT}|{_PHYSICAL_UNIT}|"
-    r"(?:[-‐‑–—]\s*)?folds?|倍)(?:(?![A-Za-z0-9_])|(?<=%)(?=CI\b))"
+    rf"(?:{_MEASURE_UNIT}|(?:[-‐‑–—]\s*)?folds?|倍){_UNIT_END}"
 )
 _REVIEW_RE = re.compile(
     rf"(?P<literal>{_CHINESE_RATIO}|{_STATISTIC.pattern}|{_RATIO.pattern})|"
     rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)"
     rf"(?P<value>(?:(?:[<>]=|[<>≤≥≈~])\s*)?{_VALUE_WITH_ERROR}"
-    rf"(?:\s*(?:{_REVIEW_UNIT}\s*)?(?:{_RANGE_SEP}|{_PLUS_MINUS})\s*{_VALUE_WITH_ERROR})?)"
+    rf"(?:\s*(?:{_REVIEW_UNIT}\s*)?{_RANGE_SEP}\s*{_VALUE_WITH_ERROR})?)"
     rf"\s*(?P<unit>{_REVIEW_UNIT})",
     re.I,
 )
@@ -273,20 +322,30 @@ def readings(text: str) -> list[Reading]:
     """Return whole readings and their original character offsets, never a suffix."""
     if not _NUMERAL.search(text):
         return []
-    view = _comparable(text)
+    view = _comparable(text, review=True)
     labels = _Covered(m.span() for m in _LABEL.finditer(view))
     unclear = _Covered(m.span() for m in _UNCLEAR_PRODUCT.finditer(view)) if _HAS_PRODUCT.search(view) else None
     result = []
     for match in _REVIEW_RE.finditer(view):
         if (labels.contains(match) or (unclear and unclear.overlaps(match))
-                or _incomplete(match, hint=True)):
+                or _incomplete(match, hint=True) or _POWER_SUFFIX.match(view, match.end())):
             continue
         start, end = match.span()
         raw = text[start:end]
         # Statistics and ratios retain the operator and both operands.
         key = (reading_key(raw, "") if match["literal"] is not None
-               else reading_key(text[match.start("value"):match.end("value")], match["unit"]))
+               else reading_key(match["value"], match["unit"]))
         result.append(Reading(raw, start, end, key))
+    occupied = _Covered((r.start, r.end) for r in result) if result else None
+    seen = set()
+    for match in _scores(view):
+        start, end = match.span("score")
+        if ((start, end) not in seen and not (occupied and occupied.covers(start, end))
+                and not _incomplete(match) and not _POWER_SUFFIX.match(view, end)):
+            result.append(Reading(text[start:end], start, end, reading_key(match["score"], "")))
+            seen.add((start, end))
+    if len(result) > 1:
+        result.sort(key=lambda r: r.start)
     return result
 
 
@@ -301,8 +360,11 @@ class _Covered:
             self.ends.append(max(end, self.ends[-1]) if self.ends else end)
 
     def contains(self, match: re.Match) -> bool:
-        index = bisect_right(self.starts, match.start()) - 1
-        return index >= 0 and self.ends[index] >= match.end()
+        return self.covers(*match.span())
+
+    def covers(self, start: int, end: int) -> bool:
+        index = bisect_right(self.starts, start) - 1
+        return index >= 0 and self.ends[index] >= end
 
     def overlaps(self, match: re.Match) -> bool:
         index = bisect_right(self.starts, match.end() - 1) - 1
@@ -325,7 +387,7 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     """
     if not _NUMERAL.search(text):
         return QuantitySignal.NONE
-    normalized = _comparable(text)
+    normalized = _comparable(text, review=True)
     if "<" in normalized and ">" in normalized:
         normalized = render_numeric_superscripts(normalized)
     if (("," in normalized and (_COMMA_NUMBER.search(normalized) or _STAT_COMMA.search(normalized)))
@@ -338,9 +400,13 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     known_matches.extend(_FOLD_QUANTITY_RE.finditer(normalized))
     known_matches.extend(_STATISTIC.finditer(normalized))
     known_matches.extend(_RATIO.finditer(normalized))
-    if any(_incomplete(match) for match in known_matches):
+    known_matches.extend(_scores(normalized))
+    if any(_incomplete(match) or _POWER_SUFFIX.match(normalized, match.end()) for match in known_matches):
         return QuantitySignal.NEEDS_REVIEW
     consumed_spans = _Covered(match.span() for match in known_matches)
+    if ("." in normalized or "," in normalized) and any(
+            not consumed_spans.covers(m.end() - 1, m.end()) for m in _SUSPECT_SCORE.finditer(normalized)):
+        return QuantitySignal.NEEDS_REVIEW
     if (_has_unconsumed_match(_UNKNOWN_UNIT_RE, normalized, consumed_spans)
             or _has_unconsumed_match(_BARE_UNIT_RE, normalized, consumed_spans)):
         return QuantitySignal.NEEDS_REVIEW

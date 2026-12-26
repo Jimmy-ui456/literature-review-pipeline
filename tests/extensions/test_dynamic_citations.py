@@ -140,6 +140,38 @@ class DynamicCitationTests(unittest.TestCase):
         body = document_root(self.output).find(f".//{{{W}}}p")
         self.assertEqual(paragraph_text(body), "Left [1,2,3,4] right.")
 
+    def test_distinct_numeric_ids_must_never_collapse_onto_one_reference(self):
+        refs = {"1": "10.1000/Test", "2": "https://doi.org/10.1000/test"}
+        for line in ("Claim [1,2].", "Claim [1] then [2].", "Claim [1]–[2]."):
+            with self.subTest(line=line):
+                docx(self.source, [line])
+                with self.assertRaisesRegex(ValueError, "Multiple reference numbers"):
+                    prepare(self.source, [item()], references=refs)
+        docx(self.source, ["Same reference [1] then [1]."])
+        plan = prepare(self.source, [item()], references=refs)
+        self.assertTrue(plan["ready"])
+        self.assertEqual(len(plan["groups"]), 2)
+
+    def test_url_indices_wrapped_dois_and_unclosed_clusters(self):
+        docx(self.source, ["See https://example.org/a[4] and 10.1234/x[7] then ",
+                           "[DOI: (https://doi.org/10.1000/foo(2024))]."])
+        result = scan(self.source)
+        self.assertFalse(result["unresolved_numeric"])
+        self.assertEqual(result["dois"], ["10.1000/foo(2024)"])
+        for display in ("[1,3", "[1]–[3", "[2,4–5."):
+            with self.subTest(display=display):
+                docx(self.source, ["Use [DOI: 10.1000/test] and ", display])
+                with self.assertRaisesRegex(ValueError, "Unclosed"):
+                    prepare(self.source, [item()])
+        docx(self.source, ["Model [0.91] and estimate [0.81, 0.92] are unrelated."])
+        self.assertFalse(scan(self.source)["unresolved_numeric"])
+
+    def test_huge_or_illegal_groups_are_rejected_before_mapping(self):
+        for display in ("[" + ",".join(["1"] * 4200) + "]", "[1–502]", "[1]–[502]", "[3–4]–[5]"):
+            with self.subTest(length=len(display)), self.assertRaises(ValueError):
+                rendered_numbers(display)
+        self.assertEqual(len(rendered_numbers("[1–501]")), 501)
+
     def test_same_five_paper_document_in_word_and_report_preflight(self):
         from litsearch.engineering import audit_report, load_protocol
         catalog = self.root / "sources.json"

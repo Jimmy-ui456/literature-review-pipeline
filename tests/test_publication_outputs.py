@@ -36,7 +36,7 @@ def _approved_fixture():
         title="=SYNTHETIC_TITLE",
         doi="10.1234/synthetic-publication-output",
         identity_status="verified",
-        verified_abstract="SYNTHETIC_SOURCE_QUOTE_1 is an abstract fixture reporting 12 g/L.",
+        verified_abstract="SYNTHETIC_SOURCE_QUOTE_1 is an abstract fixture reporting a titer of 12 g/L.",
         pdf_identity_status="matched",
         pdf_sha256="d" * 64,
         results_pages=[4, 6],

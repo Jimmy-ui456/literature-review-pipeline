@@ -95,6 +95,7 @@ class EngineeringAuditTests(unittest.TestCase):
             "[1,2]": "12", "[1, 3–5]": "1345", "[1–3]": "123", "[1，3-5]": "1345",
             "[1], [3–5]": "1345", "[2-4,7]": "2347", "[1,2,3]": "123", "[1—3]": "123",
             "[ 1 , ３ – ５ ]": "1345", "[1], [3]–[5]": "1345",
+            "［１、３–５］": "1345", "［1］–［3］": "123", "[1;3；5]": "135",
         }
         for display, numbers in cases.items():
             with self.subTest(display=display):
@@ -103,6 +104,22 @@ class EngineeringAuditTests(unittest.TestCase):
         self.assertEqual(_citations("See [1][2] and [1]."), {"1", "2"})
         self.assertFalse(_citations("See https://example.org/p[4] and [A] at [0.5] [ ] [-]"))
         self.assertEqual(rendered_numbers("[1]\n–[3]"), [])
+        self.assertFalse(_citations("HTTPS://example.org/a[4] and 10.1234/x[7]"))
+
+    def test_truncated_reference_is_an_issue_not_a_partial_range(self):
+        for partial in ("[1,3", "[1]–[3", "［１"):
+            with self.subTest(partial=partial):
+                errors = []
+                self.assertEqual(_citations("Claim [4] and " + partial, errors, 8), {"4"})
+                self.assertEqual(errors, ["invalid_citation_group:paragraph_8:" + partial])
+
+    def test_wrapped_reference_preserves_balanced_parentheses_in_doi(self):
+        self.source["doi"] = "10.1000/foo(2024)"
+        self.write_catalog()
+        self.doc.write_text("Test [1].\nReferences\n[1] Nanomaterials (https://doi.org/10.1000/foo(2024)).",
+                            encoding="utf8")
+        result = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertEqual(result["references"][0]["source_ids"], ["s1"])
 
     def test_invalid_clusters_do_not_create_partial_associations(self):
         for display in ("[0]", "[1,1]", "[1], [1]", "[3]–[1]", "[1–90000]", "[1,3–5,4]", "[1,,4]",

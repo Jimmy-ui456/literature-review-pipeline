@@ -19,7 +19,7 @@ from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
-from .citation_numbers import NUMERIC_GROUPS, REFERENCE_LABEL, rendered_numbers
+from .citation_numbers import NUMERIC_GROUPS, REFERENCE_LABEL, rendered_numbers, trim_doi_punctuation
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import DOI_CONTRIBUTION, doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -35,8 +35,8 @@ LEVELS = {"full_text", "official_document", "abstract", "excerpt", "bibliographi
 CONTEXT = ("target_material", "protected_material", "composition", "chemistry", "temperature",
            "duration", "geometry", "metric", "value", "unit", "measurement", "uncertainty", "limitations")
 _LINK_BODY = rf"(?:[^\s<>]|{DOI_CONTRIBUTION})+(?=\s|>|$)"
-URL_RE = re.compile(r"https?://" + _LINK_BODY)
-DOI_RE = re.compile(r"(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
+URL_RE = re.compile(r"(?i:https?://)" + _LINK_BODY)
+DOI_RE = re.compile(r"(?<![A-Za-z0-9])(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
 NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
 
@@ -278,7 +278,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     references, map_ids = [], {}
     identity_groups: dict[str, list[str]] = {}
     for n, entry in refs.items():
-        dois = {norm_doi(x.rstrip(".,;。；")) for x in DOI_RE.findall(entry)}
+        dois = {norm_doi(trim_doi_punctuation(x)) for x in DOI_RE.findall(entry)}
         urls = {canonical_url(x) for x in URL_RE.findall(entry)}
         matched = [s for s in sources if (s.get("doi") and norm_doi(s["doi"]) in dois)
                    or urls.intersection(canonical_url(u) for u in s["urls"])]

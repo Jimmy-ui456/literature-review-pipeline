@@ -170,7 +170,7 @@ class PublicationBindingTests(unittest.TestCase):
 
     def test_duplicate_review_json_fields_are_rejected_before_approval(self):
         rec = _record()
-        rec.verified_abstract = "The first synthetic reading was 12 g/L. The second synthetic reading was 13 g/L."
+        rec.verified_abstract = "The first synthetic titer was 12 g/L. The second synthetic titer was 13 g/L."
         build_evidence_cards(rec, self.topic)
         body = json.dumps(_decision_payload(rec, self.topic, "verified_abstract"))
         payload = json.loads(body)
@@ -198,7 +198,7 @@ class PublicationBindingTests(unittest.TestCase):
                         apply_review_decisions([rec], self.topic, path)
                     self.assertEqual(rec.review_status, "pending")
             payload["decisions"][0]["claims"].append({
-                **claim, "text": "The second synthetic reading was 13 g/L.",
+                **claim, "text": "The second synthetic titer was 13 g/L.",
                 "context": {**claim["context"], "value": "13"}, "evidence_ids": [rec.evidence[1]["id"]],
             })
             path.write_text(json.dumps(payload), encoding="utf-8-sig")
