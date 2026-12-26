@@ -89,6 +89,61 @@ class EvidenceComparison(unittest.TestCase):
         self.assertEqual(rows[1]["变化"], "仅版本或校验变化")
         self.assertNotIn("引用书目", rows[1]["变化字段"])
 
+    def test_same_cards_still_warn_about_source_issues_on_either_side(self):
+        left, right = [[self.paper(f"10.1234/sample{i}") for i in range(5)] for _ in range(2)]
+        left[0].identity_status = "retracted"
+        right[1].identity_status = "metadata_conflict"
+        for row in (left[2], right[2]):
+            row.source_notices = [{"source": "pubmed", "type": "erratum in", "pmid": "77"}]
+        left[3].review_status = "excluded_by_reviewer"
+        left[3].processing_warnings = ["Private warning"]
+        right[4].pdf_identity_status = "mismatch_or_unconfirmed"
+        rows = self.compare(self.save("first", left), self.save("next", right))
+        self.assertEqual([r["变化"] for r in rows], ["两轮相同"] * 5)
+        self.assertTrue(all(not r["变化字段"] for r in rows))
+        reasons = [r["核对原因"] for r in rows]
+        self.assertIn("第一轮有撤稿或撤回线索", reasons[0])
+        self.assertIn("第二轮有题录冲突", reasons[1])
+        self.assertIn("两轮均有出版变动线索", reasons[2])
+        self.assertEqual(reasons[3], "")
+        self.assertIn("第二轮需核对 PDF 身份", reasons[4])
+        raw = self.path.read_text("utf-8-sig")
+        self.assertNotIn("Private", raw)
+        self.assertNotIn("excluded_by_reviewer", raw)
+
+    def test_empty_side_can_still_have_a_warning_and_ambiguous_rows_remain_separate(self):
+        left = [Record("Empty", doi="10.1234/same", identity_status="retracted"), self.paper(doi="")]
+        right = [self.paper("10.1234/same"), self.paper(doi="")]
+        right[1].identity_status = "metadata_conflict"
+        rows = self.compare(self.save("left", left), self.save("right", right))
+        self.assertEqual([r["变化"] for r in rows], ["需核对编号", "需核对编号", "仅第二轮有证据"])
+        self.assertNotIn("题录冲突", rows[0]["核对原因"])
+        self.assertIn("缺少 DOI", rows[1]["核对原因"])
+        self.assertIn("第二轮有题录冲突", rows[1]["核对原因"])
+        self.assertIn("第一轮有撤稿或撤回线索", rows[2]["核对原因"])
+
+    def test_notice_direction_and_incomplete_updates_do_not_hide_each_other(self):
+        left, right = self.paper(), self.paper()
+        left.source_notices = [{"source": "crossref", "relation": "update-to", "type": "retraction"}]
+        right.source_notices = [{"source": "crossref", "relation": "updated-by", "type": "retraction"},
+                                {"source": "pubmed", "type": "incomplete"}]
+        rows = self.compare(self.save("first", [left]), self.save("next", [right]))
+        self.assertEqual(rows[0]["变化"], "两轮相同")
+        self.assertEqual(rows[0]["核对原因"], "第一轮有出版变动线索。第二轮有撤稿或撤回线索，缺少完整的更新信息。")
+
+    def test_preserves_typed_nested_values_and_card_order(self):
+        left, right = self.paper(), self.paper()
+        for row in (left, right):
+            row.evidence[0]["quantity_candidates"] = [{"text": "A", "value": 1}]
+            row.evidence.append(dict(row.evidence[0], id="0" * 24, quote="Private extra reading",
+                                     quantity_candidates=[{"text": "A", "value": True}]))
+        right.evidence.reverse()
+        rows = self.compare(self.save("first", [left]), self.save("next", [right]))
+        self.assertEqual(rows[0]["变化"], "证据有变化")
+        for field in ("原句或顺序", "数值提示", "卡编号"):
+            self.assertIn(field, rows[0]["变化字段"])
+        self.assertNotIn("Private", self.path.read_text("utf-8-sig"))
+
     def test_duplicate_ids_missing_keys_new_or_lost_evidence_are_not_paired_by_title(self):
         a = self.save("first", [self.paper(), self.paper(doi=""), self.paper("10.1234/lost")])
         b = self.save("next", [self.paper(), self.paper(), self.paper(doi=""), self.paper("10.1234/new"),

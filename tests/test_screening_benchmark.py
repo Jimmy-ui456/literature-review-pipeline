@@ -646,6 +646,66 @@ class ScreeningBenchmarkTests(unittest.TestCase):
             "来源通知（仅第二轮有）", "来源通知（仅第一轮有）", "来源通知（内容不同）", ""])
         self.assertTrue(all("版本提示" in row["核对原因"] for row in rows[:3]))
 
+    def test_equal_bibliography_keeps_alerts_and_does_not_disclose_review_decisions(self):
+        from litsearch.candidate_diff import write_comparison
+        from litsearch.models import MERGED_AUTHOR_CONFLICT
+
+        withdrawal = {"source": "pubmed", "type": "retraction in", "pmid": "45"}
+        a, b = [[Record(f"Test {i}", pmid=str(i)) for i in range(1, 6)] for _ in range(2)]
+        for batch in (a, b):
+            batch[0].source_notices = [withdrawal]
+        a[1].identity_status = "metadata_conflict"
+        b[1].identity_status = "verified"
+        a[2].review_status = "approved"
+        b[2].review_status = "excluded_by_reviewer"
+        a[2].review_notes = "Private decision"
+        b[2].processing_warnings = ["Private unrelated warning"]
+        a[3].processing_warnings = [MERGED_AUTHOR_CONFLICT]
+        b[3].relevance_status = "document_type_check"
+        b[4].identity_status = "verified_updates_unknown"
+        counts = write_comparison(self.labels, a, b)
+        self.assertEqual(counts["两轮相同"], 5)
+        with self.labels.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertTrue(all(not row["变化字段"] for row in rows))
+        reasons = [row["核对原因"] for row in rows]
+        self.assertIn("两轮均有撤稿或撤回线索", reasons[0])
+        self.assertIn("第一轮有题录冲突", reasons[1])
+        self.assertEqual(reasons[2], "")
+        self.assertIn("第一轮有题录冲突", reasons[3])
+        self.assertIn("第二轮需核对文献类型", reasons[3])
+        self.assertIn("第二轮缺少完整的更新信息", reasons[4])
+        self.assertNotIn("Private", self.labels.read_text(encoding="utf-8-sig"))
+
+    def test_cautions_do_not_hide_identifier_ambiguity_or_page_loss_information(self):
+        from litsearch.candidate_diff import write_comparison
+
+        rows = [Record("A", pmid="7", identity_status="publication_update"),
+                Record("B", doi="10.1234/x", processing_warnings=[SOURCE_QUARANTINE]),
+                Record("C", pmid="8", source_notices=[{"source": "pubmed", "type": "erratum for", "pmid": "2"}])]
+        peers = [Record("A1", pmid="7"), Record("A2", pmid="7"), Record("C", pmid="8")]
+        write_comparison(self.labels, rows, peers, withheld={"doi:10.1234/x"})
+        with self.labels.open(encoding="utf-8-sig", newline="") as handle:
+            items = {r["第一轮题名"]: r["核对原因"] for r in csv.DictReader(handle)}
+        self.assertIn("无法一一对应", items["A"])
+        self.assertIn("第一轮有出版变动线索", items["A"])
+        self.assertIn("import_issues.csv", items["B"])
+        self.assertIn("来源隔离", items["B"])
+        self.assertIn("版本提示", items["C"])
+        self.assertIn("第一轮有出版变动线索", items["C"])
+        self.assertNotIn("撤稿", items["C"])
+
+    def test_publication_type_caution_survives_metadata_reordering(self):
+        from litsearch.candidate_diff import write_comparison
+
+        old = Record("A", pmid="5", publication_types=["Article", " Retracted Publication "])
+        new = Record("A", pmid="5", publication_types=old.publication_types[::-1])
+        counts = write_comparison(self.labels, [old], [new])
+        self.assertEqual(counts["两轮相同"], 1)
+        with self.labels.open(encoding="utf-8-sig", newline="") as handle:
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row["核对原因"], "两轮均有撤稿或撤回线索。")
+
     def test_comparison_uses_only_reciprocal_identifiers_preserving_ambiguous_rows(self):
         rows_a = [Record("ABC", doi="10.1234/part%23b"), Record("A", doi="10.1234/A", pmid="2"),
                   Record("B", doi="10.1234/b", pmid="3"),
