@@ -31,7 +31,7 @@ from .outputs import (
 )
 from .pdfs import PdfTextCache, _sha256_file, download_pdfs, enrich_from_pdfs, link_existing_pdfs
 from .reference_export import REFERENCE_FILES
-from .review_queue import write_import_issues, write_publication_dates, write_review_queue
+from .review_queue import preprint_links, write_import_issues, write_publication_dates, write_review_queue
 from .review_overview import write_overview
 from .source_notices import typed_notices
 from .sources import fetch_europepmc, fetch_openalex, fetch_pubmed
@@ -367,6 +367,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
     raw_records: list[Record] = []
     provenance = None
     query_coverage = None
+    versions = None
     if collection is not None:
         if (args.from_discovery or args.from_library or args.from_json or args.verify_online or args.download_pdfs
                 or not args.skip_download or not args.skip_pdf_extraction or args.review_decisions
@@ -518,6 +519,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
                 if isinstance(topic, KeywordTopic):
                     from .query_coverage import QueryCoverage
                     query_coverage = QueryCoverage.from_provenance(provenance)
+                versions = preprint_links(provenance)
                 del provenance
             else:
                 raw_records = _load_records(Path(args.from_json), manifest=manifest)
@@ -666,7 +668,8 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
             if differing := manifest["input"]["differing_records"]:
                 events.append(AuditEvent("library_import", "needs_review",
                               f"{differing} 条合并记录存在字段差异，见 library_field_changes.csv"))
-        manifest["review_queue"] = write_review_queue(out_dir, merged, candidates, library_groups=library_groups)
+        manifest["review_queue"] = write_review_queue(out_dir, merged, candidates, library_groups=library_groups,
+                                                     versions=versions)
         if selection is not None:
             manifest["selected_checks"] = selection.report(out_dir, to_verify, candidates)
         if isinstance(topic, KeywordTopic):

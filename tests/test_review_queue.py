@@ -9,7 +9,7 @@ from pathlib import Path
 from litsearch.core import key_for, record_fingerprint
 from litsearch.models import Record
 from litsearch.pdf_identity import PDF_ISSUES
-from litsearch.review_queue import write_import_issues, write_review_queue
+from litsearch.review_queue import preprint_links, write_import_issues, write_review_queue
 from litsearch.verification import verify_record
 
 
@@ -35,10 +35,10 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual([(r["文献类型"], r["资料分组"]) for r in rows], cases)
         self.assertTrue(all(r["人工审核"] == "pending" for r in rows))
 
-    def queue(self, records, candidates):
+    def queue(self, records, candidates, **options):
         before = copy.deepcopy(records)
         with tempfile.TemporaryDirectory() as folder:
-            summary = write_review_queue(Path(folder), records, candidates)
+            summary = write_review_queue(Path(folder), records, candidates, **options)
             with (Path(folder) / summary["file"]).open(encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
         self.assertEqual(records, before)
@@ -220,6 +220,59 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("posted-content", rows[1]["文献类型"])
         self.assertIn("核对", rows[1]["版本提示"])
         self.assertEqual(rows[2]["版本提示"], "")
+
+    def test_screening_displays_a_preprint_target_without_adding_a_notice(self):
+        from litsearch import cli, discovery
+        from litsearch.topics import keyword_topic
+        from tests.test_discovery import FakeClient, article, page
+
+        ref = {"source": "PPR", "id": "PPR81", "type": "Preprint in"}
+        item = article("123", "Optical sensor", commentCorrectionList={"commentCorrection": [ref]})
+        plan = discovery.build_plan(keyword_topic(["sensor"]), [], [], discovery.Budgets(depth=0))
+        with tempfile.TemporaryDirectory() as directory:
+            capture, out = Path(directory) / "capture", Path(directory) / "out"
+            discovery.execute(plan, capture, online=True, client=FakeClient(lambda _: page(rows=[item])))
+            self.assertEqual(cli.main(["--from-discovery", str(capture), "--out-dir", str(out),
+                                      "--skip-download", "--skip-pdf-extraction", "--cache-dir", str(out / "cache"),
+                                      "--pdf-dir", str(out / "empty")]), 0)
+            with (out / "review_queue.csv").open(encoding="utf-8-sig", newline="") as f:
+                row, = csv.DictReader(f)
+            self.assertIn("PPR81", row["版本提示"])
+            self.assertEqual((row["PMID"], row["资料分组"], row["人工审核"]), ("123", "其他或未标明", "pending"))
+
+    def test_version_targets_follow_only_imported_europe_pmc_observations(self):
+        to_med = {"source": "MED", "id": "123", "type": "Preprint of"}
+        to_post = {"source": "PPR", "id": "PPR81", "type": "Preprint in"}
+
+        def link(key, source, identifier, *entries, provider="europepmc", index=0):
+            data = {"source": source, "id": identifier, "commentCorrectionList": {"commentCorrection": list(entries)}}
+            return {"source_id": key, "record_index": index,
+                    "observation": {"payload": data, "route": {"provider": provider}}}
+
+        links = [link("first", "ppr", "PPR81", to_med, to_med),
+                 link("second", "MED", "123", to_post),
+                 link("held", "MED", "123", to_post, index=None),
+                 link("unrelated", "MED", "123", to_post, provider="crossref"),
+                 link("wrong", "PPR", "PPR81", to_post, None, {**to_med, "id": "0"},
+                      {**to_med, "error": "unknown"}, {**to_med, "type": "Retraction of"}),
+                 link("bad", "MED", "123", {**to_post, "id": "PPR81 extra"}, {**to_post, "source": "PMC"})]
+        versions = preprint_links({"observations": links})
+        self.assertEqual(set(versions), {"first", "second"})
+        records = [Record("Posted", source_ids=["first"], publication_types=["Preprint"]),
+                   Record("Article", source_ids=["second"], pmid="123", identity_status="retracted"),
+                   Record("Other", source_ids=["held", "unrelated", "wrong", "bad"])]
+        summary, rows = self.queue(records, records)
+        actual, updated = self.queue(records, records, versions=versions)
+        self.assertEqual(actual, summary)
+        for original, row in zip(rows, updated, strict=True):
+            old, new = original.pop("版本提示"), row.pop("版本提示")
+            self.assertEqual(original, row)
+            self.assertIn(old, new)
+            if row["题名"] == "Other":
+                self.assertEqual(new, "")
+            else:
+                self.assertEqual(new.count("PPR81"), 1)
+                self.assertEqual(new.count("PMID 123"), 1)
 
     def test_source_group_never_infers_journal_status_from_a_title_or_peer_review(self):
         records = [
