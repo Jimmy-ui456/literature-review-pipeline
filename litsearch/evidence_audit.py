@@ -22,7 +22,8 @@ _MARKER = re.compile(
     r"(?=\s*(?:[\[\],，、;；/–—-]|E\d|\Z))"
 )
 _GROUP_ITEM = re.compile(r"\s*(E\d+)\s*([,，、;；\]])")
-_PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
+# Count CRLF once, at its LF. A lone CR also ends a line.
+_PARAGRAPH_BREAK = re.compile(r"(?:\n|\r(?!\n))[^\S\r\n]*[\r\n]")
 
 
 def _evidence_index(path: Path, *, expected: str | None = None,
@@ -51,21 +52,30 @@ def _evidence_index(path: Path, *, expected: str | None = None,
     return evidence, digest
 
 
+def _line_breaks(text: str, start: int, end: int) -> int:
+    count = text.count("\n", start, end)
+    if cr := text.count("\r", start, end):
+        count += cr - text.count("\r\n", start, end)
+    return count
+
+
 class _DraftLines:
     """Count uses on each line while the gate is already scanning the draft."""
 
     def __init__(self) -> None:
         self.by_id: dict[str, dict[str, int]] = {}
         self.line = 1
+        self.line_key = "1"
         self.start = 0
 
     def record(self, draft: str, key: str, offset: int) -> None:
-        self.line += (draft.count("\n", self.start, offset) + draft.count("\r", self.start, offset)
-                      - draft.count("\r\n", self.start, offset))
+        # Reuse the JSON key across all citations on the same physical line.
+        if breaks := _line_breaks(draft, self.start, offset):
+            self.line += breaks
+            self.line_key = str(self.line)
         self.start = offset
         counts = self.by_id.setdefault(key, {})
-        line = str(self.line)
-        counts[line] = counts.get(line, 0) + 1
+        counts[self.line_key] = counts.get(self.line_key, 0) + 1
 
 
 def _references(draft: str, lines: _DraftLines | None = None) -> set[str]:
@@ -86,7 +96,7 @@ def _references(draft: str, lines: _DraftLines | None = None) -> set[str]:
             if item[2] == "]":
                 break
         if item is None or _PARAGRAPH_BREAK.search(draft, start, position):
-            line = draft.count("\n", 0, start) + 1
+            line = _line_breaks(draft, 0, start) + 1
             raise ValueError(f"List each evidence ID explicitly on line {line}, e.g. [E01, E02]")
     if not references:
         raise ValueError("No evidence IDs in draft; use [E01] after a supported claim")
