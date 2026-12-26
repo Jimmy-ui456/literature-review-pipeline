@@ -346,7 +346,9 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     # Less-than must not terminate the inert script element. Do not interpret any
     # untrusted text as markup, CSS, a URL, or a filename in the browser.
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
-    script = _SCRIPT.replace("@XML_NOTES@", _XML_NOTES if linked else "")
+    # XML grids have no image overlays. Include just the active renderer.
+    renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if "jats" in report else _IMAGE_VIEW
+    script = "".join((_SCRIPT_START, renderer, _SCRIPT_END))
     signature = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
     html = (_HEADER.replace("@SIGNATURE@", signature) + payload + "</script><script>" +
             script + "</script></body></html>\n").encode()
@@ -508,7 +510,7 @@ _XML_NOTES = r"""  const linked=[], shown=new Set();
   }
 """
 
-_SCRIPT = r"""
+_SCRIPT_START = r"""
 'use strict';
 const el=id=>document.getElementById(id);
 const txt=(id,text)=>{el(id).textContent=text};
@@ -647,7 +649,9 @@ function position(m, box){
   const [w,h]=group.size,[a,b,c,d]=box;
   Object.assign(m.style,{left:100*a/w+'%',top:100*b/h+'%',width:100*(c-a)/w+'%',height:100*(d-b)/h+'%'});
 }
-function detail(box,panel,crop){
+"""
+
+_IMAGE_VIEW = r"""function detail(box,panel,crop){
   const scan=el('scan');
   panel.hidden=true;
   if(!box || !group.png || !scan.complete || scan.currentSrc!==scan.src)return;
@@ -682,6 +686,9 @@ function marker(){
   v.scrollLeft=canvas.offsetWidth*(a+c)/(2*w)-v.clientWidth/2;
   v.scrollTop=canvas.offsetHeight*(b+d)/(2*h)-v.clientHeight/2;
 }
+"""
+
+_XML_VIEW = r"""function marker(){}
 let xmlButtons, xmlSelected;
 function xmlGrid(g){
   const holder=el('xmlGrid'), table=document.createElement('table');
@@ -723,18 +730,28 @@ function xmlPosition(g,c){
   txt('hint','按全文 XML 排列。点选格子或用左右键切换。脚注、幂和单位请结合表注核对。');
   if(c.value==null)txt('value','（缺格）');
   const seen=new Set(), labels=[];
+  let partial=false;
   for(const row of g.headers){
     if(row>=c.r)break;
     const header=g.keys.get(row+','+c.c);
     if(header && !seen.has(header)){
       seen.add(header);
+      if(c.cols>1 && header.c+(header.cols||1)<c.c+c.cols)partial=true;
       labels.push(header.value==null?'（缺格）':blank(header.value));
     }
   }
 @XML_NOTES@  if(labels.length){
-    txt('above-title','同列表头');
+    txt('above-title',partial?'起始列表头 · 本格跨列，请核对其余列':'同列表头');
     txt('heading',labels.join(' / '));
     el('above').hidden=false;
+  }else if(c.cols>1 && c.r>1){
+    const top=g.keys.get('1,'+c.c);
+    if(top && top.c+(top.cols||1)<c.c+c.cols)txt('above-title','起始列的首行 · 请核对其余列');
+  }
+  if(c.rows>1 && c.c>1){
+    const left=g.keys.get(c.r+',1');
+    if(left)txt('along-title',left.r+(left.rows||1)<c.r+c.rows?
+      '起始行首格 · 本格跨行，请核对其余行':'多行共用首格 · 请逐行核对行名');
   }
   if(xmlSelected)xmlSelected.removeAttribute('aria-current');
   xmlSelected=xmlButtons.get(c);
@@ -744,7 +761,9 @@ function xmlPosition(g,c){
   if(cell.left<box.left || cell.right>box.right)holder.scrollLeft+=cell.left-box.left-(box.width-cell.width)/2;
   if(cell.top<box.top || cell.bottom>box.bottom)holder.scrollTop+=cell.top-box.top-(box.height-cell.height)/2;
 }
-function referenceGrid(g){
+"""
+
+_SCRIPT_END = r"""function referenceGrid(g){
   const ref=g.region && g.native && doc.xml_comparison?.region_references.find(
     item=>item.page===g.page && item.label===g.id);
   el('reference').hidden=!ref;

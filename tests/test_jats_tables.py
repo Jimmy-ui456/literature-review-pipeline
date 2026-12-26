@@ -1,4 +1,5 @@
 """Offline article tables, with no EndNote parsing or XML network access."""
+import base64
 import hashlib
 import importlib.util
 import io
@@ -64,6 +65,30 @@ class ArticleTableTests(unittest.TestCase):
         self.assertEqual(group["cells"][2]["footnote_refs"], cells[2]["footnote_refs"])
         self.assertNotIn("footnote_refs", group["cells"][3])
         self.assertEqual(out.getvalue().count(b"Validation split only."), 1)
+
+    def test_merge_across_distinct_headings_retains_each_heading_and_the_full_span(self):
+        rows = ('<thead><tr><th rowspan="2">Site</th><th colspan="2">Score</th></tr>'
+                '<tr><th>Left</th><th>Right</th></tr></thead>'
+                '<tbody><tr><td>North</td><td colspan="2" rowspan="2">0.74</td></tr>'
+                '<tr><td>South</td></tr></tbody>')
+        out = io.BytesIO()
+        parse_document(DocumentBytes(article(wrap(rows)), ".xml"), Options(), html_review=out)
+        html = out.getvalue()
+        group, = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>',
+                                     html, re.S)[1])["groups"]
+        self.assertEqual(group["headers"], [1, 2])
+        cells = {(c["r"], c["c"]): c for c in group["cells"]}
+        self.assertEqual([cells[p]["value"] for p in ((2, 2), (2, 3), (3, 1), (4, 1))],
+                         ["Left", "Right", "North", "South"])
+        merged = cells[3, 2]
+        self.assertEqual((merged["value"], merged["rows"], merged["cols"]), ("0.74", 2, 2))
+        self.assertEqual(len(cells), 7)
+        script = re.search(rb"<script>(.*?)</script>", html, re.S)[1]
+        self.assertIn(b"sha256-" + base64.b64encode(hashlib.sha256(script).digest()), html)
+        self.assertIn("起始列表头".encode(), script)
+        self.assertIn("起始行首格".encode(), script)
+        self.assertIn("多行共用首格".encode(), script)
+        self.assertNotIn(b"drawImage(", script)
 
     def test_ambiguous_missing_and_cross_table_footnotes_never_resolve_by_position(self):
         rows = ('<tr><td>One<xref ref-type="table-fn" rid="shared">1</xref>'
