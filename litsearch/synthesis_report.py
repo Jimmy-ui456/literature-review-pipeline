@@ -151,6 +151,37 @@ def _point(block: Block, n: int) -> str:
     return "".join(html) + "</article>"
 
 
+def _lead_preview(row: dict) -> str:
+    limit = 8
+    ids = row["涉及问题"].split()
+    required = row["指定 DOI 的问题"].split()
+    advice = row["按问题核对"]
+    if len(ids) > limit:
+        # Only shorten a shared instruction. The original queue action can
+        # predate a cross-batch hold or a question's full-text requirement.
+        prefix = "、".join(ids) + " · "
+        advice = (advice[len(prefix):] if advice.startswith(prefix)
+                  else "各问题的核对要求不同，请查看线索表的“按问题核对”列")
+
+    def links(keys: list[str]) -> str:
+        return "".join(f'<a href="#q-{uid}">{uid}</a>' for uid in keys)
+
+    if required:
+        targets = set(required)
+        other = [uid for uid in ids if uid not in targets]
+        anchors = "指定 DOI 的问题　" + links(required[:limit])
+        if other and len(required) < limit:
+            anchors += "　其他命中　" + links(other[:limit - len(required)])
+    else:
+        anchors = links(ids[:limit])
+    if len(ids) > limit:
+        anchors += f"　共 {len(ids)} 个问题"
+        if required and len(required) < len(ids):
+            anchors += f"，其中 {len(required)} 个指定此 DOI"
+        anchors += "，完整列表见线索表"
+    return f'<small>{h(advice)}</small><small>{anchors}</small>'
+
+
 def _reading(leads: list[dict], summary: dict) -> str:
     """Show a bounded set from each group. Frequent verification gaps mustn't bury readable cards."""
     if not leads:
@@ -179,15 +210,8 @@ def _reading(leads: list[dict], summary: dict) -> str:
         html.append(f'<details class="lead-group"{opened}><summary>{group} · {count:,} 条</summary>'
                     '<ul class="lead-list">')
         for row in sample[group]:
-            ids = row["涉及问题"].split()
-            links = "".join(f'<a href="#q-{uid}">{uid}</a>' for uid in ids[:8])
-            if len(ids) > 8:
-                links += f'等 {len(ids)} 个问题'
-            exact = " · 指定 DOI" if row["指定 DOI 的问题"] else ""
             ref = f'来源 {row["来源组"]} · 总表第 {row["总表序号"]} 条'
-            label = h(row["按问题核对"]) if len(ids) <= 8 else h(row["原复核清单操作"]) + " · 逐题要求见线索表"
-            html.append(f'<li><small>{ref}{exact}</small>{h(row["题名"])}'
-                        f'<small>{label}</small><small>{links}</small></li>')
+            html.append(f'<li><small>{ref}</small>{h(row["题名"])}{_lead_preview(row)}</li>')
         html.append('</ul></details>')
     html.append('</section>')
     return "".join(html)

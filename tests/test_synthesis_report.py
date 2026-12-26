@@ -123,6 +123,48 @@ class ReportTests(unittest.TestCase):
             self.assertIn("未列入补查计划的 DOI", (out / "index.html").read_text(encoding="utf8"))
             self.assertFalse((out / "search").exists())
 
+    def long_preview(self, points, leads):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            out = root / "report"
+            spec = save(root / "outline.json", dict(outline(), points=points))
+            with patch("litsearch.synthesis.load_catalog", return_value=Catalog(leads=leads)):
+                summary = prepare(out, outline_file=spec)
+            self.assertEqual(summary["lead_matches"], len(points) * len(leads))
+            self.assertEqual((summary["gaps"], summary["exported_points"]), (len(points), 0))
+            page = (out / "index.html").read_text(encoding="utf-8")
+            with (out / "reading_leads.csv").open(encoding="utf-8-sig", newline="") as src:
+                return page.split('id="reading">')[1].split("</section>")[0], list(csv.DictReader(src))
+
+    def test_long_preview_keeps_holds_and_points_to_the_question_requiring_the_doi(self):
+        points = [dict(id=f"p{i}", section="验证", question="测试集？", terms=["machine learning"], pdf=True)
+                  for i in range(1, 10)]
+        points[-1]["dois"] = ["10.1234/target"]
+        hold = pointer(2, "review_abstract", doi="10.1234/target")
+        hold.caution = "另一批有数值疑点，需核对 <原文>"
+        preview, (first, second) = self.long_preview(points, [hold, pointer(3, "review_abstract")])
+        self.assertIn("另一批有数值疑点，需核对 &lt;原文&gt;", preview)
+        self.assertIn("需补全文证据", preview)
+        self.assertNotIn("核对摘要", preview)
+        self.assertIn('指定 DOI 的问题　<a href="#q-p9">p9</a>', preview)
+        self.assertIn("共 9 个问题，其中 1 个指定此 DOI", preview)
+        self.assertEqual(preview.count('href="#q-'), 16)
+        self.assertEqual((first["指定 DOI 的问题"], second["指定 DOI 的问题"]), ("p9", ""))
+        self.assertEqual(first["原复核清单操作"], "核对摘要")
+        self.assertEqual(first["涉及问题"].split(), [p["id"] for p in points])
+
+    def test_long_preview_does_not_give_one_instruction_for_mixed_requirements(self):
+        points = [dict(id=f"p{i}", section="验证", question="测试集？", terms=["machine learning"],
+                       pdf=i % 2 == 0, dois=["10.1234/target"]) for i in range(10)]
+        row = pointer(2, "review_abstract", doi="10.1234/target")
+        preview, (result,) = self.long_preview(points, [row])
+        self.assertIn("各问题的核对要求不同", preview)
+        self.assertNotIn("核对摘要", preview)
+        self.assertIn("共 10 个问题", preview)
+        self.assertEqual(preview.count('href="#q-'), 8)
+        self.assertIn("需补全文证据", result["按问题核对"])
+        self.assertIn("核对摘要", result["按问题核对"])
+
     def test_preview_is_bounded_and_preserves_raw_links_without_leaking_abstracts(self):
         self.spec = outline()
         leads = [pointer(i, "verify", title=f"Machine learning {i}", abstract="Private sample")
