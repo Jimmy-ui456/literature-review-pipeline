@@ -193,6 +193,27 @@ class LocationTests(unittest.TestCase):
                 main(args + ["--xml-path", "body/p[2]"])
             self.assertEqual(path.read_bytes(), raw)
 
+    def test_cli_rejects_repeated_source_identifiers_before_reading_files(self):
+        raw = article("<p>First item.</p><p>Second item.</p>")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            args = [str(path), "--doi", DOI, "--source-anchor", "body/p[2]", "--source-sha256", digest]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            self.assertEqual([row["preview"] for row in json.loads(out.getvalue())["locations"]], ["Second item."])
+            for extra in (["--source-anchor", "body/p[1]"], ["--doi", "10.1234/other"],
+                          ["--source-sha256", "0" * 64], ["--reading", "a.txt", "--reading", "b.txt"]):
+                with self.subTest(option=extra[0]), contextlib.redirect_stderr(io.StringIO()), \
+                        contextlib.redirect_stdout(io.StringIO()) as out, \
+                        patch("litsearch.jats_passages._read", return_value=raw) as read:
+                    with self.assertRaises(SystemExit) as error:
+                        main(extra + args)
+                    self.assertEqual(error.exception.code, 2)
+                    read.assert_not_called()
+                    self.assertEqual(out.getvalue(), "")
+
     def test_missing_text_in_a_marker_does_not_borrow_a_different_paragraphs_line(self):
         raw = article('<p id="one">First <unknown>raw<fn> hidden</fn></unknown> test.</p>'
                       '<p id="two">First raw hidden test.</p>')
