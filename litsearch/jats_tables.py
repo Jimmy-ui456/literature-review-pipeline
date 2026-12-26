@@ -6,6 +6,7 @@ import re
 from xml.etree import ElementTree as ET
 
 JATS_SUFFIXES = frozenset({".xml", ".nxml"})
+MAX_JATS_BYTES = 12_000_000
 _INLINE = frozenset({"bold", "italic", "underline", "monospace", "overline", "roman", "sans-serif",
                      "small-caps", "sc", "styled-content", "ext-link", "named-content", "xref",
                      "sup", "sub", "p", "break", "br", "label", "fn", "title", "fn-group"})
@@ -18,8 +19,8 @@ _DTD_ID = r"""(?:"[^"<>\[\]]{1,1024}"|'[^'<>\[\]]{1,1024}')"""
 _DOCTYPE = re.compile(rf"<!DOCTYPE\s+article(?:\s+(?:PUBLIC\s+{_DTD_ID}\s+|SYSTEM\s+){_DTD_ID})?\s*>")
 
 
-def _article(raw: bytes) -> ET.Element:
-    if len(raw) > 12_000_000:
+def _article(raw: bytes, *, normalize_xhtml: bool = True) -> ET.Element:
+    if len(raw) > MAX_JATS_BYTES:
         raise ValueError("JATS article exceeds the 12 MB XML limit")
     try:
         xml = raw.decode("utf-8-sig")
@@ -46,7 +47,9 @@ def _article(raw: bytes) -> ET.Element:
                     raise ValueError("JATS XML structure exceeds limits")
                 local = node.tag.rsplit("}", 1)[-1]
                 if node.tag.startswith(_XHTML) and (local in _GRID or local in _INLINE):
-                    node.tag = local
+                    # Prose locations must preserve the original sibling names.
+                    if normalize_xhtml:
+                        node.tag = local
                 elif local != node.tag and (local in _GRID or local in {"article", "table-wrap"}):
                     raise ValueError("Unsupported JATS namespace on article or table")
             else:

@@ -1,0 +1,357 @@
+"""Locate ordinary prose in a local JATS body. A match is a reading aid only."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from xml.etree.ElementTree import Element
+
+from .access_checks import (
+    _NOTICE_RELATIONS, READING_TYPES, _article_ids, _excluded, _text, iter_reading_paragraphs,
+)
+from .core import norm_doi, title_key, title_notice
+from .discovery_bridge import _redirected
+from .jats_tables import MAX_JATS_BYTES, _article
+from .jsonio import read_bounded
+from .models import Record
+
+
+_CONTAINERS = frozenset({"body", "sec", "list", "list-item", "disp-quote", "boxed-text", "statement"})
+_NON_PROSE = frozenset({
+    "article", "floats-group", "ref", "table-wrap-foot", "tbody", "td", "tfoot", "th", "thead", "tr",
+    "title", "label",
+})
+_FORMATTING = frozenset({"bold", "italic", "underline", "overline", "monospace", "sc", "roman",
+                         "sans-serif", "styled-content", "named-content", "ext-link", "uri"})
+_MARKERS = {"xref": "引用", "sup": "上标", "sub": "下标", "inline-formula": "公式", "disp-formula": "公式",
+            "tex-math": "公式", "{http://www.w3.org/1998/Math/MathML}math": "公式", "inline-graphic": "图片"}
+_SPACE = re.compile(r"\s+")
+
+
+def _segments(chunks: list[str | Element]) -> Iterator[str | Element]:
+    """Join transparent formatting, but keep semantic markup as a search boundary."""
+    words = []
+    for item in chunks:
+        if isinstance(item, str):
+            words.append(item)
+        else:
+            if words:
+                yield _SPACE.sub(" ", "".join(words))
+                words.clear()
+            yield item
+    if words:
+        yield _SPACE.sub(" ", "".join(words))
+
+
+@dataclass(frozen=True)
+class JatsPassage:
+    """The XML path and the remote reader count different kinds of siblings."""
+
+    xml_path: str
+    source_anchor: str
+    node: Element
+    part: int
+    segments: tuple[str | Element, ...]
+
+    @property
+    def id(self) -> str | None:
+        return self.node.get("id")
+
+    @property
+    def text(self) -> str:
+        """Only for alignment to legacy reading.txt. Never search flattened markers."""
+        raw = "".join(x if isinstance(x, str) else "".join(x.itertext()) for x in self.segments)
+        return " ".join(raw.split())
+
+
+@dataclass
+class _Paragraph:
+    xml_path: str
+    source_anchor: str
+    node: Element
+    chunks: list[str | Element] = field(default_factory=list)
+    part: int = 0
+
+    def add(self, text: str | None) -> None:
+        if text:
+            self.chunks.append(text)
+
+    def finish_run(self) -> Iterator[JatsPassage]:
+        segments = tuple(_segments(self.chunks))
+        self.chunks.clear()
+        if any(not isinstance(x, str) or x.strip() for x in segments):
+            self.part += 1
+            yield JatsPassage(self.xml_path, self.source_anchor, self.node, self.part, segments)
+
+
+def _children(element: Element, path: str, source: str) -> Iterator[tuple[Element, str, str]]:
+    counts: dict[str, int] = {}
+    for index, child in enumerate(element, 1):
+        tag = child.tag
+        if tag not in _CONTAINERS and tag != "p" and tag not in _FORMATTING:
+            yield child, "", ""
+            continue
+        counts[tag] = counts.get(tag, 0) + 1
+        yield child, f"{path}/{tag}[{counts[tag]}]", f"{source}/{tag}[{index}]"
+
+
+@dataclass
+class _Frame:
+    children: Iterator[tuple[Element, str, str]]
+    paragraph: _Paragraph | None = None
+    tail: str | None = None
+    closes_paragraph: bool = False
+
+
+def iter_jats_passages(body: Element) -> Iterator[JatsPassage]:
+    """Yield nonempty prose in document order from an unnamespaced JATS body.
+
+    XML paths count siblings of the same tag. The remote reader's anchor
+    counts all elements. Lists, quotations, statements and boxes can contain further
+    paragraphs. Block children interrupt their containing paragraph, whose
+    preceding and following runs have the same anchor and distinct part values.
+    Titles, captions, tables and note bodies belong to separate reading paths.
+    Inline text is whitespace-normalized. The XML path resolves to the original element.
+    """
+    if body.tag != "body":
+        raise ValueError("Expected a JATS body element")
+    stack = [_Frame(_children(body, "body", "body"))]
+    while stack:
+        frame = stack[-1]
+        paragraph = frame.paragraph
+        child = next(frame.children, None)
+        if child is None:
+            if frame.closes_paragraph and paragraph is not None:
+                yield from paragraph.finish_run()
+            stack.pop()
+            if stack and (parent := stack[-1].paragraph) is not None:
+                parent.add(frame.tail)
+            continue
+
+        element, path, source = child
+        tag = element.tag
+        if not isinstance(tag, str):
+            if paragraph is not None:
+                paragraph.add(element.tail)
+            continue
+        excluded = tag in _NON_PROSE or _excluded(element)
+        if excluded or tag in _CONTAINERS or tag == "p":
+            if paragraph is not None:
+                yield from paragraph.finish_run()
+            if excluded:
+                if paragraph is not None:
+                    paragraph.add(element.tail)
+            elif tag == "p":
+                scoped = _Paragraph(path, source, element)
+                scoped.add(element.text)
+                stack.append(_Frame(_children(element, path, source), scoped, element.tail, True))
+            else:
+                stack.append(_Frame(_children(element, path, source), tail=element.tail))
+        elif paragraph is not None and tag in _FORMATTING:
+            paragraph.add(element.text)
+            stack.append(_Frame(_children(element, path, source), paragraph, element.tail))
+        elif paragraph is not None:
+            paragraph.chunks.append(element)
+            paragraph.add(element.tail)
+
+
+def _checked_article(raw: bytes, doi: str) -> Element:
+    root = _article(raw, normalize_xhtml=False)
+    if (root.get("article-type") not in READING_TYPES | {"methods-article"}
+            or len(root.findall("front")) != 1 or len(root.findall("body")) != 1):
+        raise ValueError("请提供单篇出版文章的完整 JATS XML")
+    meta = root.find("front/article-meta")
+    titles = meta.findall("title-group/article-title")
+    translated = meta.findall("title-group/trans-title-group/trans-title")
+    if (len(titles) != 1 or any(len(_text(t)) > 16_384 or title_notice(_text(t)) for t in titles + translated)
+            or not title_key(_text(titles[0]))
+            or any(_NOTICE_RELATIONS.search(node.get("related-article-type", ""))
+                   for node in meta.iter("related-article"))):
+        raise ValueError("题名不完整或含出版变动提示，请先核对原文")
+    _article_ids(meta, Record(title=_text(titles[0]), doi=doi), "", "", 1)
+    return root
+
+
+@dataclass
+class _Alignment:
+    text: str
+    lines: dict[Element, tuple[int, str]]
+
+    def line(self, passage: JatsPassage) -> int | None:
+        if passage.node not in self.lines:
+            return None
+        number, line = self.lines[passage.node]
+        text = passage.text
+        if not text or text not in line or self.text.find(text) != self.text.rfind(text):
+            return None
+        return number
+
+
+def _align(body: Element, reading: bytes) -> _Alignment | None:
+    try:
+        text = reading.decode("utf-8-sig").replace("\r\n", "\n").removesuffix("\n")
+    except UnicodeDecodeError:
+        return None
+    lines = {}
+    pos = 0
+    for i, (node, paragraph) in enumerate(iter_reading_paragraphs(body)):
+        if i:
+            if not text.startswith("\n\n", pos):
+                return None
+            pos += 2
+        if not text.startswith(paragraph, pos):
+            return None
+        pos += len(paragraph)
+        # A nested list and its enclosing paragraph can share one reading line.
+        for child in node.iter("p"):
+            lines[child] = 2 * i + 1, paragraph
+    return _Alignment(text, lines) if pos == len(text) else None
+
+
+def _marker(element: Element) -> str:
+    label = _MARKERS.get(element.tag, "嵌入内容")
+    if element.tag in ("xref", "sub", "sup") and not len(element):
+        value = _text(element)
+        if value and len(value) <= 48:
+            return f"〔{label} {value}〕"
+    return f"〔{label}〕"
+
+
+def _match(passage: JatsPassage, terms: dict[str, str]) -> tuple[list[str], tuple[int, int] | None]:
+    found = set()
+    first = None
+    for i, segment in enumerate(passage.segments):
+        if not isinstance(segment, str):
+            continue
+        folded = segment.casefold()
+        for term in terms:
+            if (pos := folded.find(term)) >= 0:
+                found.add(term)
+                if first is None or (i, pos) < first:
+                    first = (i, pos)
+    return [terms[t] for t in terms if t in found], first
+
+
+def _original_offset(text: str, pos: int) -> int:
+    if pos and len(text.casefold()) != len(text):
+        for i, ch in enumerate(text):
+            pos -= len(ch.casefold())
+            if pos < 0:
+                return i
+    return pos
+
+
+def _details(passage: JatsPassage, match: tuple[int, int] | None) -> dict:
+    refs = []
+    parts = []
+    start = 0
+    count = 0
+    if len(passage.id or "") > 1024:
+        raise ValueError("段落标识过长，请查阅原件")
+    for i, item in enumerate(passage.segments):
+        if isinstance(item, str):
+            if match and i == match[0]:
+                start = sum(map(len, parts)) + _original_offset(item, match[1])
+            parts.append(item)
+        else:
+            parts.append(_marker(item))
+            if item.tag not in {"xref", "sub", "sup"}:
+                continue
+            for ref in item.iter("xref"):
+                count += 1
+                kind, target = ref.get("ref-type", ""), ref.get("rid", "")
+                if len(refs) < 64 and len(kind) <= 64 and len(target) <= 1024:
+                    refs.append({"type": kind, "target": target})
+    text = "".join(parts)
+    left = max(0, start - 160)
+    right = left + 560
+    preview = ("…" if left else "") + text[left:right].strip() + ("…" if len(text) > right else "")
+    return {"preview": preview, "references": refs, "reference_count": count,
+            "references_complete": len(refs) == count}
+
+
+def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
+           source_anchor: str = "", source_sha256: str = "", offset: int = 0, limit: int = 20) -> dict:
+    """Find literal phrases in prose. No evidence, approval or text file is produced."""
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("请指定非负起始序号，每次返回 1 至 100 条")
+    if len(raw) > MAX_JATS_BYTES or (reading is not None and len(reading) > MAX_JATS_BYTES):
+        raise ValueError("输入文件超过 12 MB")
+    checksum = hashlib.sha256(raw).hexdigest()
+    if source_anchor:
+        if terms or len(source_anchor) > 4096 or not re.fullmatch(
+                r"body/(?:[\w-]+\[[1-9][0-9]{0,5}\]/)*p\[[1-9][0-9]{0,5}\]", source_anchor):
+            raise ValueError("请单独提供远程解析结果中正文段落的 anchor")
+        if source_sha256 != checksum:
+            raise ValueError("请提供远程解析结果的 source_sha256，且必须与本地原件一致")
+    elif source_sha256 or not 1 <= len(terms) <= 16:
+        raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
+    needles = {}
+    for term in terms:
+        if not isinstance(term, str) or not term.strip() or len(term) > 200:
+            raise ValueError("检索词不能为空或超过 200 个字符")
+        text = " ".join(term.split())
+        needles.setdefault(text.casefold(), text)
+    article = _checked_article(raw, doi)
+    body = article.find("body")
+    aligned = None if reading is None else _align(body, reading)
+    status = "not_supplied" if reading is None else "verified" if aligned else "different_text"
+    matches, rows = 0, []
+    for passage in iter_jats_passages(body):
+        if source_anchor and source_anchor != passage.source_anchor:
+            continue
+        found, match = _match(passage, needles) if needles else ([], None)
+        if needles and not found:
+            continue
+        matches += 1
+        if not offset < matches <= offset + limit:
+            continue
+        rows.append({"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
+                     "part": passage.part, "id": passage.id, "terms": found,
+                     "reading_line": aligned.line(passage) if aligned else None, **_details(passage, match)})
+    return {"status": "pending_review" if matches else "no_matching_passages",
+            "science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
+            "source_bytes": len(raw), "scope": "body_prose",
+            "selection": "source_anchor" if source_anchor else "text",
+            "source_sha256": checksum, "reading_status": status,
+            "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+
+
+def _read(path: Path) -> bytes:
+    path = path.absolute()
+    if (path.drive.startswith("\\\\") or str(path).startswith("//")
+            or any(_redirected(p) for p in (*reversed(path.parents), path)) or not path.is_file()):
+        raise ValueError("请直接指定本地原始文件")
+    return read_bounded(path, MAX_JATS_BYTES, "输入文件超过 12 MB", changed="读取期间文件大小已改变")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="在本地 JATS 正文定位待核对的段落。只读，结果需人工复核。")
+    parser.add_argument("article", type=Path, help="本地 article.xml 路径")
+    parser.add_argument("--doi", required=True, help="待核对文献的 DOI")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
+    mode.add_argument("--source-anchor", default="", help="literature-parse-remote 输出的正文段落 anchor")
+    parser.add_argument("--source-sha256", default="", help="按远程编号定位时必填，来自同一报告的 source_sha256")
+    parser.add_argument("--reading", type=Path, help="可选。核对同一篇文章的 reading.txt 行号")
+    parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
+    parser.add_argument("--limit", type=int, default=20, help="返回条数上限，默认 20")
+    args = parser.parse_args(argv)
+    try:
+        data = locate(_read(args.article), args.doi, args.find, offset=args.offset, limit=args.limit,
+                      source_anchor=args.source_anchor, source_sha256=args.source_sha256,
+                      reading=_read(args.reading) if args.reading else None)
+    except (OSError, ValueError) as exc:
+        print(f"无法定位正文。{exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
