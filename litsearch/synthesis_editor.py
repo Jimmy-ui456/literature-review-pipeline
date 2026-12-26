@@ -140,18 +140,23 @@ function redrawChoices(){
       box.append(quotePreview(c));
     }
   }
-  assigned.forEach(row); list.slice(0,visible).forEach(c=>row(c.id));
+  assigned.forEach(row);
   if(!list.length&&!assigned.size) box.textContent=choices.length?'没有符合条件的论点。请更换关键词或核对条件。':'尚无通过人工审核的论点，可以先规划问题和检索词。';
   const more=$('choice-more');
-  more.hidden=list.length<=visible;
-  if(!more.hidden) more.textContent='再显示 '+Math.min(batchSize,list.length-visible)+' 项 · 已显示 '+visible+' / '+list.length+' 项待选论点';
+  function appendChoices(from){
+    list.slice(from,visible).forEach(c=>row(c.id));
+    more.hidden=list.length<=visible;
+    if(!more.hidden) more.textContent='再显示 '+Math.min(batchSize,list.length-visible)+' 项 · 已显示 '+visible+' / '+list.length+' 项待选论点';
+  }
+  appendChoices(0);
+  more.onclick=()=>{
+    // Rebuilding open quotations would collapse them and invalidate this scroll position.
+    const start=box.scrollHeight, from=visible;
+    visible+=batchSize;
+    appendChoices(from);
+    box.scrollTop=start;
+  };
 }
-$('choice-more').onclick=()=>{
-  const box=$('candidates'), start=box.scrollHeight;
-  visible+=batchSize;
-  redrawChoices();
-  box.scrollTop=start;
-};
 function show(point){
   current=point;
   $('point').replaceChildren();

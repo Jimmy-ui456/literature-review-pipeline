@@ -203,6 +203,43 @@ test('browse past 60 matching claims without changing links or forgetting the ex
   assert.equal(more.hidden, true)
 })
 
+test('paging past open quotations keeps the same previews and appends each ranked choice once', async () => {
+  const choices = sameTitleChoices(122)
+  for (const [i, c] of choices.entries()) {
+    c.text = c.id
+    if (i % 2) c.quotes = [{ id: 'card-' + i, quote: '原句 ' + i }]
+  }
+  const assigned = choices[1].id, suggested = choices.at(-1).id
+  const e = editor(['q1', 'q2'], [], choices, [assigned], { q1: [suggested] })
+  e.open('q1')
+  const box = e.get('candidates'), more = e.get('choice-more')
+  const rows = () => box.children.filter(el => el.children[0].type === 'checkbox')
+  const ids = () => rows().map(el => el.children[1].textContent.slice(-24))
+  const order = [assigned, suggested, ...choices.filter(c => c.id !== assigned && c.id !== suggested).map(c => c.id)]
+  const preview = box.children[3]
+  preview.open = true
+  preview.ontoggle()
+  assert.equal(preview.children[1].textContent, '原句 121')
+  assert.deepEqual(ids(), order.slice(0, 61))
+  for (const end of [121, 122]) {
+    const previous = [...box.children]
+    more.onclick()
+    assert.deepEqual(ids(), order.slice(0, end))
+    assert.ok(previous.every((el, i) => box.children[i] === el))
+    assert.equal(box.children[3].open, true)
+  }
+  assert.equal(more.hidden, true)
+  assert.deepEqual((await e.download())[0].claims, [assigned])
+  const last = rows().at(-1).children[0]
+  last.checked = true
+  last.onchange()
+  assert.deepEqual((await e.download())[0].claims, [assigned, order.at(-1)])
+  e.open('q2')
+  assert.deepEqual(ids(), choices.slice(0, 60).map(c => c.id))
+  more.onclick()
+  assert.deepEqual(ids(), choices.slice(0, 120).map(c => c.id))
+})
+
 test('new filters reset the window and never expose held choices or unlock a point', () => {
   const choices = sameTitleChoices(125)
   choices[0].caution = '需要核对'
