@@ -21,7 +21,7 @@ from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL,
                                         bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
-                                        rendered_numbers)
+                                        rendered_numbers, word_piece, word_text)
 from litsearch.core import norm_doi as canonical_doi
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -189,7 +189,7 @@ def document_root(path: Path):
 
 
 def paragraph_text(paragraph) -> str:
-    return "".join(paragraph.xpath(".//w:t/text()", namespaces=NS))
+    return word_text(paragraph)
 
 
 def scan(path: Path, references: dict | None = None) -> dict:
@@ -348,7 +348,7 @@ def replace_span(paragraph, start: int, end: int, nodes: list) -> None:
     """Replace only simple text runs touched by the span; preserve other XML."""
     cursor, touched = 0, []
     for child in paragraph:
-        text = "".join(child.xpath(".//w:t/text()", namespaces=NS))
+        text = word_text(child)
         stop = cursor + len(text)
         if text and start < stop and end > cursor:
             if child.tag != f"{{{W}}}r" or any(c.tag not in {f"{{{W}}}rPr", f"{{{W}}}t", f"{{{W}}}lastRenderedPageBreak"} for c in child):
@@ -471,7 +471,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         props = None
         cursor = 0
         for child in par:
-            t = "".join(child.xpath(".//w:t/text()", namespaces=NS))
+            t = word_text(child)
             if cursor <= group["start"] < cursor + len(t):
                 props = child.find(f"{{{W}}}rPr")
                 break
@@ -557,9 +557,9 @@ def _main_field_coverage(root) -> dict:
         elif el.tag == f"{{{W}}}fldSimple":
             if paragraph is not None:
                 outside.setdefault(paragraph, []).append("\x00")
-        elif el.tag == f"{{{W}}}t" and not depth and paragraph is not None:
+        elif not depth and paragraph is not None and (piece := word_piece(el)):
             if not any(p.tag == f"{{{W}}}fldSimple" for p in el.iterancestors()):
-                outside.setdefault(paragraph, []).append(el.text or "")
+                outside.setdefault(paragraph, []).append(piece)
     candidates = []
     paragraphs = root.xpath("//w:p", namespaces=NS)
     for index, paragraph in enumerate(paragraphs):
@@ -608,10 +608,10 @@ def _verify_root(root) -> dict:
                     fields.append(stack.pop())
         elif stack and el.tag == f"{{{W}}}instrText":
             stack[-1]["code"] += el.text or ""
-        elif stack and stack[-1]["result"] and el.tag == f"{{{W}}}t":
-            stack[-1]["display"] += el.text or ""
-        elif stack and stack[-1]["result"] and el.tag == f"{{{W}}}p":
-            stack[-1]["display"] += "\n"
+        elif stack and stack[-1]["result"]:
+            piece = "\n" if el.tag == f"{{{W}}}p" else word_piece(el)
+            if piece:
+                stack[-1]["display"] += piece
     if stack:
         errors.append("unclosed_fields")
     uris, uri_dois, ids, singles, numeric_groups = {}, {}, set(), {}, []
