@@ -2,13 +2,14 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from xml.sax.saxutils import escape
 from zipfile import ZipFile
 
 from litsearch.claim_links import audit
 from litsearch.engineering import NS, digest
 from litsearch.synthesis_sources import load_catalog
-from tests.synthesis_fixture import fixture
+from tests.synthesis_fixture import Record, fixture
 from tests.test_claim_links import CLAIM, DOI
 
 
@@ -72,6 +73,35 @@ class WordClaimProvenanceTests(unittest.TestCase):
             result = self.inspect(text(CLAIM + " ") + result_field)
             self.assertEqual(result["status"], "needs_review")
             self.assertFalse(result["claim_index"])
+
+    def test_inline_identifiers_require_static_text_for_the_whole_marker(self):
+        def with_pmid(**kwargs):
+            if kwargs["doi"] == DOI:
+                kwargs["pmid"] = "12345678"
+            return Record(**kwargs)
+
+        with tempfile.TemporaryDirectory() as temp, patch("tests.synthesis_fixture.Record", side_effect=with_pmid):
+            self.catalog = load_catalog([fixture(Path(temp) / "review")])
+            for identifier in (DOI, "https://doi.org/" + DOI, "PMID: 12345678", DOI + "; PMID: 12345678"):
+                for simple in (True, False):
+                    for start, end in ((0, len(identifier)), (len(identifier) - 1, len(identifier))):
+                        with self.subTest(identifier=identifier, simple=simple, start=start):
+                            before = text(CLAIM + " [" + identifier[:start])
+                            marker = field("REF _Ref123", text(identifier[start:end]), simple)
+                            static = text(CLAIM + " [" + identifier.split(";")[0] + "]")
+                            result = self.inspect(before + marker + text("]  ") + static)
+                            bad, good = result["sentences"]
+                            self.assertIn("word_fields_uncertain", bad["issues"])
+                            if ";" in identifier:
+                                self.assertIn("ambiguous_reference", bad["issues"])
+                            self.assertFalse(bad["claim_ids"])
+                            self.assertEqual(bad["candidate_ids"], good["claim_ids"])
+                            self.assertEqual(good["status"], "matched")
+                            self.assertTrue(good["claim_ids"])
+
+    def test_bracketed_non_citation_field_is_not_a_source(self):
+        result = self.inspect(field("REF label", text("[Appendix]")), text(CLAIM + " [" + DOI + "]"))
+        self.assertEqual(result["counts"], {"matched": 1, "needs_review": 0, "unassessed": 1})
 
     def test_an_unrelated_page_or_reference_field_does_not_block_a_static_citation(self):
         for code in ("PAGE", "NUMPAGES", "REF section"):

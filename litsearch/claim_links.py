@@ -117,8 +117,7 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
                 else:
                     cited.append(references[n])
         else:
-            parts = [s.strip() for s in re.split("[;；]", display[1:-1])]
-            keys = [norm_doi(s) or ("pmid:" + m[1] if (m := _PMID.fullmatch(s)) else "") for s in parts]
+            keys = _inline_keys(display)
             if not any(keys):
                 return display
             if any(not k for k in keys):
@@ -140,6 +139,12 @@ def _citations(sentence: str, references: dict[str, set[str]], duplicate: set[st
     if end and _wording(sentence[end:]):
         issues.append("citation_position")
     return body, markers, cited, issues
+
+
+def _inline_keys(display: str) -> list[str]:
+    """Keep empty slots to prevent partial matches in a multi-source marker."""
+    parts = (s.strip() for s in re.split("[;；]", display[1:-1]))
+    return [norm_doi(s) or ("pmid:" + m[1] if (m := _PMID.fullmatch(s)) else "") for s in parts]
 
 
 def _has_reading(text: str) -> bool:
@@ -236,7 +241,7 @@ def _claim_entry(claim) -> dict:
 
 
 def _ordinary_field_markers(root) -> dict[int, list[int]]:
-    """Locate numeric markers that borrow visible text from non-citation fields."""
+    """Locate citation markers that borrow visible text from non-citation fields."""
     from .citation_numbers import NUMERIC_GROUPS, ordinary_field_text_nodes, word_field_mask, word_text
 
     ordinary = ordinary_field_text_nodes(root)
@@ -257,7 +262,9 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
         mask = word_field_mask(paragraph, ordinary, strip_zero_width=True)
         leading = len(raw) - len(raw.lstrip())
         for mark in bracket_matches(raw):
-            if NUMERIC_GROUPS.fullmatch(mark[0]) and mask.find(b"\x01", mark.start(), mark.end()) >= 0:
+            if mask.find(b"\x01", mark.start(), mark.end()) < 0:
+                continue
+            if NUMERIC_GROUPS.fullmatch(mark[0]) or any(_inline_keys(mark[0])):
                 affected.setdefault(number, []).append(mark.start() - leading)
     return affected
 
