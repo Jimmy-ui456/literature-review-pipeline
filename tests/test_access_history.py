@@ -429,6 +429,27 @@ class HistoryTests(ReadingLists):
         (past / "paper-0002/article.pdf").write_bytes(b"%PDF-edited!")
         self.assertFalse(access_history.skip_existing_pdfs(catalog, past).skip)
 
+    def test_same_screen_suggestions_check_originals_and_leave_text_links_to_the_shelf(self):
+        checked = []
+        original = access_history._complete
+
+        def count(path, entry, expected):
+            checked.append(path.name)
+            return original(path, entry, expected)
+
+        with patch.object(access_history, "_complete", new=count):
+            history = self.inspect()
+        self.assertEqual(checked, ["article.xml"])
+        self.assertEqual(history.missing_pdf, {2})
+        self.assertIn("reading.txt", access_history.checked_items(self.catalog, self.directory)[0].files)
+        text = self.paper / "reading.txt"
+        text.write_bytes(b"x" * text.stat().st_size)
+        self.assertEqual(self.inspect(), history)
+        self.assertEqual(access_history.checked_items(self.catalog, self.directory)[0].files, ("article.xml",))
+        xml = self.paper / "article.xml"
+        xml.write_bytes(b"x" * xml.stat().st_size)
+        self.assertEqual(self.inspect().unchecked, {2})
+
     def test_match_a_required_subset_without_rechecking_derivatives_or_other_papers(self):
         choice = next(c for c in self.catalog.choices if c.number == 2)
         required = {choice.doi: replace(choice, number=901)}
