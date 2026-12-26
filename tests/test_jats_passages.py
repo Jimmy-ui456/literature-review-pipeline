@@ -11,6 +11,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 from litsearch.document_source import _jats_body
+from litsearch import jats_passages
 from litsearch.jats_passages import iter_jats_passages, locate, main
 
 
@@ -213,6 +214,85 @@ class LocationTests(unittest.TestCase):
                     self.assertEqual(error.exception.code, 2)
                     read.assert_not_called()
                     self.assertEqual(out.getvalue(), "")
+
+    def test_batch_replays_the_requested_system_in_order_including_a_missing_position(self):
+        raw = article('<sec><title>Results</title><p id="a">Same.</p><p id="b">Same.</p></sec>')
+        digest = hashlib.sha256(raw).hexdigest()
+        paths = ["body/sec[1]/p[2]", "body/sec[1]/p[20]", "body/sec[1]/p[1]"]
+        for kind, expected_id in (("xml_path", "b"), ("source_anchor", "a")):
+            with self.subTest(kind=kind):
+                with patch.object(jats_passages, "_checked_article", wraps=jats_passages._checked_article) as parse, \
+                        patch.object(jats_passages, "iter_jats_passages", wraps=iter_jats_passages) as walk:
+                    report = jats_passages.locate_batch(raw, DOI, source_sha256=digest, **{kind + "s": paths})
+                self.assertEqual((parse.call_count, walk.call_count), (1, 1))
+                self.assertEqual(report["science_approval"], "none")
+                self.assertEqual(report["source_sha256"], digest)
+                self.assertEqual(report["selection"], kind)
+                self.assertEqual([r["requested"] for r in report["results"]], paths)
+                self.assertEqual(report["results"][0]["locations"][0]["id"], expected_id)
+                self.assertEqual(report["results"][1]["status"], "no_matching_passages")
+                for row in report["results"]:
+                    one = locate(raw, DOI, [], source_sha256=digest, **{kind: row["requested"]})
+                    for key in ("status", "matches", "more", "locations"):
+                        self.assertEqual(row[key], one[key])
+
+    def test_batch_paginates_parts_per_path_and_keeps_reading_uncertainty(self):
+        raw = article("<p>Start.<table-wrap><caption>Hidden.</caption></table-wrap>End.</p><p>Other.</p>")
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), xml_paths=["body/p[1]", "body/p[2]"],
+                    reading=b"different", limit=1)
+        first = jats_passages.locate_batch(raw, DOI, **args)
+        self.assertEqual(first["reading_status"], "different_text")
+        self.assertEqual([r["more"] for r in first["results"]], [True, False])
+        final = jats_passages.locate_batch(raw, DOI, offset=1, **args)
+        self.assertEqual([r["matches"] for r in final["results"]], [2, 1])
+        self.assertEqual(final["results"][1]["locations"], [])
+        row = final["results"][0]["locations"][0]
+        self.assertEqual((row["part"], row["preview"], row["reading_line"]), (2, "End.", None))
+
+    def test_default_batch_budget_reports_all_parts_even_when_only_some_are_displayed(self):
+        split = "<table-wrap/>".join(f"Part {i}." for i in range(7))
+        raw = article(f"<p>{split}</p>" * 16)
+        paths = [f"body/p[{i + 1}]" for i in range(16)]
+        report = jats_passages.locate_batch(raw, DOI, source_sha256=hashlib.sha256(raw).hexdigest(),
+                                            xml_paths=paths)
+        self.assertEqual(report["limit"], 6)
+        self.assertEqual(len(report["results"]), 16)
+        for row in report["results"]:
+            self.assertEqual((row["matches"], len(row["locations"]), row["more"]), (7, 6, True))
+
+    def test_batch_rejects_mixed_duplicated_unbound_or_unbounded_positions(self):
+        raw = article("<p>One.</p><p>Two.</p>")
+        paths = ["body/p[1]", "body/p[2]"]
+        args = dict(xml_paths=paths, source_sha256=hashlib.sha256(raw).hexdigest())
+        for change in (dict(source_anchors=paths), dict(xml_paths=[]), dict(xml_paths=paths * 2),
+                       dict(xml_paths=paths + ["body//p[1]"]), dict(xml_paths=paths + [None]),
+                       dict(xml_paths=[f"body/p[{i + 1}]" for i in range(17)]),
+                       dict(source_sha256="0" * 64), dict(source_sha256=""), dict(offset=-1),
+                       dict(limit=51), dict(limit=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                jats_passages.locate_batch(raw, DOI, **(args | change))
+        with self.assertRaises(ValueError):
+            jats_passages.locate_batch(raw, "10.1234/wrong", **args)
+
+    def test_cli_batch_checks_one_article_and_reading_once_and_does_not_mix_modes(self):
+        raw = article("<p>One.</p><p>Two.</p>")
+        with tempfile.TemporaryDirectory() as tmp:
+            path, reading = Path(tmp) / "article.xml", Path(tmp) / "reading.txt"
+            path.write_bytes(raw)
+            reading.write_bytes(b"One.\n\nTwo.")
+            args = [str(path), "--doi", DOI, "--source-sha256", hashlib.sha256(raw).hexdigest(),
+                    "--reading", str(reading), "--batch-xml-paths", "body/p[2]", "body/p[1]"]
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    patch.object(jats_passages, "_read", wraps=jats_passages._read) as read:
+                self.assertEqual(main(args), 0)
+                self.assertEqual([c.args[0] for c in read.call_args_list], [path, reading])
+            batch = json.loads(out.getvalue())
+            self.assertEqual([x["locations"][0]["reading_line"] for x in batch["results"]], [3, 1])
+            for other in (["--find", "One"], ["--xml-path", "body/p[1]"],
+                          ["--batch-source-anchors", "body/p[1]", "body/p[2]"]):
+                with self.subTest(other=other), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(args + other)
+            self.assertEqual(set(Path(tmp).iterdir()), {path, reading})
 
     def test_missing_text_in_a_marker_does_not_borrow_a_different_paragraphs_line(self):
         raw = article('<p id="one">First <unknown>raw<fn> hidden</fn></unknown> test.</p>'

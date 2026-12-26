@@ -95,11 +95,19 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --find "vali
 python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-anchor "body/sec[1]/p[3]" --source-sha256 "<原报告的完整校验值>"
 ```
 
-回查本工具输出的 `xml_path` 时用 `--xml-path`。每次指定一个路径，结果按 `part` 列出该节点的正文片段。两种路径看起来一样，却可能命中不同的真实段落。请按原报告的字段选用，来源不清时先用 `--find` 核对原句。文件校验值只能确认原件相同。
+回查本工具输出的 `xml_path` 时用 `--xml-path`。单段模式每次指定一个路径，结果按 `part` 列出该节点的正文片段。两种路径看起来一样，却可能命中不同的真实段落。请按原报告的字段选用，来源不清时先用 `--find` 核对原句。文件校验值只能确认原件相同。
 
 ```powershell
 python -m litsearch.jats_passages article.xml --doi 10.1234/example --xml-path "body/sec[1]/p[2]" --source-sha256 "<原报告的完整校验值>"
 ```
+
+在同一份原件上核对多处引文时，一次给出 2 至 16 个不同位置。用 `--batch-xml-paths` 查本工具的 XML 路径，用 `--batch-source-anchors` 查远程报告的段落编号。两种编号不能混用，也不能混用不同文章或不同版本的位置。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha256 "<原报告的完整校验值>" --batch-xml-paths "body/sec[1]/p[2]" "body/sec[3]/p[1]"
+```
+
+`results` 保留输入顺序。逐项核对 `requested`，未命中的位置会标为 `no_matching_passages`。每个位置分别应用 `--offset` 和 `--limit`，默认每处最多 20 个片段，超出总上限 100 时按位置数均分并向下取整。请检查各自的 `more`，需要时单查未显示完的位置。命中只用于定位，仍须核对上下文。
 
 - `source_anchor` 沿用远程命令的编号，计入同级所有元素。`xml_path` 只计同名元素，可从原文的 `article` 根节点查找。标题后面的第一段可能分别是 `p[2]` 和 `p[1]`。
 - `part` 从 1 开始，区分同一段中被表格、列表等隔开的文字。`reading_line` 也从 1 开始。全文不一致、内容重复或无法对应原始节点时不报行号。列表中的多段可能共用阅读文本的一行。
