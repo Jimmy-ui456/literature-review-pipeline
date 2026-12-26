@@ -57,6 +57,39 @@ def word_text(element) -> str:
     return "".join(word_piece(node) for node in element.iter())
 
 
+def ordinary_field_text_nodes(root) -> set:
+    """Find text in simple or non-Zotero fields, including nested and multi-paragraph results."""
+    ordinary = set()
+    stack = []
+    for el in root.iter():
+        if el.tag == _W + "fldSimple":
+            ordinary.update(el.iter(_W + "t"))
+        elif el.tag == _W + "fldChar":
+            kind = el.get(_W + "fldCharType")
+            if kind == "begin":
+                stack.append("")
+            elif kind == "end" and stack:
+                stack.pop()
+        elif el.tag == _W + "instrText" and stack and len(stack[-1]) < 32:
+            # The full payload is checked separately by the Zotero verifier.
+            stack[-1] = (stack[-1] + (el.text or "")).lstrip()[:32]
+        elif el.tag == _W + "t" and stack and any(not code.startswith("ADDIN ZOTERO_") for code in stack):
+            ordinary.add(el)
+    return ordinary
+
+
+def word_field_mask(paragraph, ordinary: set, *, strip_zero_width: bool = False) -> bytes:
+    """One byte per visible character, using the caller's text coordinates."""
+    mask = bytearray()
+    for el in paragraph.iter():
+        piece = word_piece(el)
+        if strip_zero_width:
+            piece = piece.replace("\u200b", "")
+        if piece:
+            mask.extend((b"\x01" if el in ordinary else b"\x00") * len(piece))
+    return bytes(mask)
+
+
 def bracket_matches(text: str):
     """Return original offsets, excluding brackets embedded in URLs or DOI names."""
     for match in _INLINE.finditer(text):

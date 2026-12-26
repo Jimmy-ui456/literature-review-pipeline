@@ -237,25 +237,9 @@ def _claim_entry(claim) -> dict:
 
 def _ordinary_field_markers(root) -> dict[int, list[int]]:
     """Locate numeric markers that borrow visible text from non-citation fields."""
-    from .citation_numbers import NUMERIC_GROUPS, word_piece
+    from .citation_numbers import NUMERIC_GROUPS, ordinary_field_text_nodes, word_field_mask, word_text
 
-    w = "{" + NS["w"] + "}"
-    ordinary = set()
-    stack = []
-    for el in root.iter():
-        if el.tag == w + "fldSimple":
-            ordinary.update(el.iter(w + "t"))
-        elif el.tag == w + "fldChar":
-            kind = el.get(w + "fldCharType")
-            if kind == "begin":
-                stack.append("")
-            elif kind == "end" and stack:
-                stack.pop()
-        elif el.tag == w + "instrText" and stack and len(stack[-1]) < 32:
-            # The full payload is checked separately by the Zotero verifier.
-            stack[-1] = (stack[-1] + (el.text or "")).lstrip()[:32]
-        elif el.tag == w + "t" and stack and any(not code.startswith("ADDIN ZOTERO_") for code in stack):
-            ordinary.add(el)
+    ordinary = ordinary_field_text_nodes(root)
     if not ordinary:
         return {}
 
@@ -264,15 +248,13 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
     for paragraph in root.findall(".//w:body//w:p", NS):
         # Mirror split_document's trimming and numbering without modifying the
         # draft, its text, the position of a repeated sentence or its digest.
-        parts = [(piece.replace("\u200b", ""), el in ordinary) for el in paragraph.iter()
-                 if (piece := word_piece(el))]
-        raw = "".join(s for s, _ in parts)
+        raw = word_text(paragraph).replace("\u200b", "")
         if not raw.strip():
             continue
         number += 1
-        if not any(flag for _, flag in parts):
+        if not any(el in ordinary for el in paragraph.iter()):
             continue
-        mask = b"".join((b"\x01" if flag else b"\x00") * len(s) for s, flag in parts)
+        mask = word_field_mask(paragraph, ordinary, strip_zero_width=True)
         leading = len(raw) - len(raw.lstrip())
         for mark in bracket_matches(raw):
             if NUMERIC_GROUPS.fullmatch(mark[0]) and mask.find(b"\x01", mark.start(), mark.end()) >= 0:

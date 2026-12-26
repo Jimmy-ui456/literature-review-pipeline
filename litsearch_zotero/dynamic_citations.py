@@ -21,6 +21,7 @@ from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL,
                                         bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
+                                        ordinary_field_text_nodes, word_field_mask,
                                         rendered_numbers, word_piece, word_text)
 from litsearch.core import norm_doi as canonical_doi
 
@@ -193,11 +194,16 @@ def paragraph_text(paragraph) -> str:
 
 
 def scan(path: Path, references: dict | None = None) -> dict:
+    return _scan(path, references, converting=False)
+
+
+def _scan(path: Path, references: dict | None, *, converting: bool) -> dict:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
             or not isinstance(d, str) or not norm_doi(d) for n, d in references.items())):
         raise ValueError("References must map positive reference-number strings to complete DOI strings")
     root = document_root(path)
+    ordinary = ordinary_field_text_nodes(root) if converting else set()
     groups, unresolved_numeric = [], []
     used_dois = {}
     in_bibliography = False
@@ -207,6 +213,7 @@ def scan(path: Path, references: dict | None = None) -> dict:
             in_bibliography = True
         if in_bibliography:
             continue
+        field_mask = None
         for match in bracket_matches(text):
             dois = []
             if DOI_RE.search(match[0]):
@@ -232,6 +239,11 @@ def scan(path: Path, references: dict | None = None) -> dict:
                             raise ValueError(f"Multiple reference numbers map to one DOI: {used_dois[doi]}, {n}")
                         dois.append(doi)
             if dois:
+                if ordinary and field_mask is None:
+                    field_mask = word_field_mask(paragraph, ordinary)
+                if field_mask and field_mask.find(b"\x01", match.start(), match.end()) >= 0:
+                    raise ValueError(f"Citation in paragraph {index + 1} intersects a Word field; "
+                                     "check the field in Word before conversion")
                 groups.append({"paragraph": index, "start": match.start(), "end": match.end(),
                                "original": match[0], "dois": dois})
     field_codes = root.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS)
@@ -277,7 +289,7 @@ def item_binding(row: dict) -> dict:
 
 def prepare(path: Path, snapshot: list[dict], selections: dict | None = None,
             references: dict | None = None, style: str = DEFAULT_STYLE) -> dict:
-    result = scan(path, references)
+    result = _scan(path, references, converting=True)
     if not result["groups"]:
         raise ValueError("No explicit DOI citations found; numeric citations require --references JSON")
     if result["unresolved_numeric"]:
@@ -427,7 +439,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         raise ValueError("Output must be a new file; source is never overwritten")
     if sha256(source) != plan["input_sha256"]:
         raise ValueError("Source changed after planning; prepare again")
-    fresh = scan(source, plan.get("references"))
+    fresh = _scan(source, plan.get("references"), converting=True)
     if any(plan.get(key) != fresh[key] for key in ("groups", "dois", "input_sha256", "existing_bibliography")):
         raise ValueError("Plan citation inventory no longer matches a fresh scan")
     codes = "".join(fresh["existing_fields"])
