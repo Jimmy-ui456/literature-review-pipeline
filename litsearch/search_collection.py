@@ -114,7 +114,8 @@ def load(folders: list[str]) -> Collection:
     first_seen = {}
     observations = 0
     for n, folder in enumerate(folders, 1):
-        search = public_search.from_folder(Path(folder))
+        inspected = public_search.inspect_capture(Path(folder))
+        search = inspected.search
         capture = search.capture
         if (capture in seen or not capture or
                 any(p["responses_sha256"] == search.index_hash for p in parts)):
@@ -124,9 +125,8 @@ def load(folders: list[str]) -> Collection:
         observations += plan["budgets"]["records"]
         if observations > 5000:
             raise ValueError("合并后的原始检索预算超过 5000 条，请减少批数。")
-        runner = discovery.Discovery(plan, None, replay_dir=capture, preserve_failures=True,
-                                     expected_index_hash=search.index_hash)
-        replay = runner.run()
+        runner, replay = inspected.replay()
+        del inspected
         if (set(runner.replay) | runner.replay_failures != {r["url"] for r in runner.requests}
                 or public_search.from_folder(capture) != search):
             raise ValueError("检索响应缺失或已改变，请核对原目录。")

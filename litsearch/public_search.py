@@ -380,10 +380,11 @@ def _source_replay(request: SourceExpansion, parent: Path) -> discovery.Discover
         added += (_PUBLISHER_EXTRA,)
     if choices.select(added, journal_only="crossref" in added and combined.journal_only) != request:
         raise ValueError("检索来源或原始内容有变化，请重新核对。")
-    replayed, runner = _inspect(prior.capture, advancing=True)
-    if replayed != prior:
+    inspected = inspect_capture(prior.capture, advancing=True)
+    if inspected.search != prior:
         raise ValueError("检索来源或原始内容有变化，请重新核对。")
-    return runner
+    assert inspected.checked is not None
+    return inspected.checked[0]
 
 
 @dataclass(frozen=True)
@@ -433,11 +434,12 @@ def _review_forms(folder: Path) -> tuple[Spellings, discovery.Discovery]:
     from .discovery_bridge import replay_records
     from .models import SOURCE_QUARANTINE
 
-    search = from_folder(folder)
+    inspected = inspect_capture(folder)
+    search = inspected.search
     try:
-        runner = discovery.Discovery(search.plan(), None, replay_dir=search.capture, preserve_failures=True,
-                                     expected_index_hash=search.index_hash)
-        raw = replay_records(runner.run())
+        runner, report = inspected.replay()
+        raw = replay_records(report)
+        del inspected, report
         original = keyword_topic(list(search.terms))
         merged = merge_records((r for r in raw if SOURCE_QUARANTINE not in r.processing_warnings),
                                original, shared_titles={})
@@ -487,7 +489,24 @@ def _saved_terms(directory: Path, query: Search) -> tuple[str, ...]:
     return terms
 
 
-def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discovery.Discovery | None]:
+@dataclass(frozen=True)
+class _Inspection:
+    search: Search
+    checked: tuple[discovery.Discovery, dict] | None
+
+    def replay(self) -> tuple[discovery.Discovery, dict]:
+        """Reuse pagination work within this read only. Still check all input files."""
+        search = self.search
+        plan = search.plan()
+        if self.checked is not None:
+            discovery._response_index(search.capture, plan, expected_index_hash=search.index_hash)
+            return self.checked
+        runner = discovery.Discovery(plan, None, replay_dir=search.capture, preserve_failures=True,
+                                     expected_index_hash=search.index_hash)
+        return runner, runner.run()
+
+
+def inspect_capture(folder: Path, *, advancing: bool = False) -> _Inspection:
     """Rebuild later pages from prior responses, without trusting a stored URL or report."""
     root = Path(folder).absolute()
     if root.name == "screen" and not (root / "capture").is_dir() and (root.parent / "capture").is_dir():
@@ -532,12 +551,12 @@ def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discover
                     raise ValueError
             elif row["status"] != "unavailable":
                 raise ValueError
-        previous = None
+        checked = None
         history = ()
         if advancing or len(rows) > len(initial):
             previous = discovery.Discovery(plan, None, replay_dir=directory, preserve_failures=True,
                                            expected_index_hash=index_hash)
-            previous.run()
+            checked = previous, previous.run()
             for entry, regenerated in zip(rows, previous.requests, strict=True):
                 if (entry["url"] != regenerated["url"] or entry["route"] != regenerated["route"]
                         or type(entry["route"]["page"]) is not int):
@@ -556,19 +575,22 @@ def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discover
         if query.crossref_window_from and not any(
                 p.source == "crossref" and p.number == query.crossref_window_from for p in history):
             raise ValueError
-        return replace(query, capture=directory, failures=tuple(failed), failure_codes=tuple(codes), history=history,
-                       index_hash=index_hash, local_terms=_saved_terms(directory, query)), previous
+        search = replace(query, capture=directory, failures=tuple(failed), failure_codes=tuple(codes), history=history,
+                         index_hash=index_hash, local_terms=_saved_terms(directory, query))
+        return _Inspection(search, checked)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as exc:
         raise ValueError("请选择公开检索生成的完整结果文件夹，或其中的 capture 文件夹。") from exc
 
 
 def from_folder(folder: Path) -> Search:
-    return _inspect(folder)[0]
+    return inspect_capture(folder).search
 
 
 def _advance(folder: Path, *, keep_failures: bool = False) -> tuple[Search, discovery.Discovery]:
-    query, previous = _inspect(folder, advancing=True)
-    assert previous is not None
+    inspected = inspect_capture(folder, advancing=True)
+    query = inspected.search
+    assert inspected.checked is not None
+    previous = inspected.checked[0]
     if query.failures and not keep_failures:
         raise ValueError("请先补查失败项，再从补查结果继续。")
     if previous.errors and not keep_failures:
