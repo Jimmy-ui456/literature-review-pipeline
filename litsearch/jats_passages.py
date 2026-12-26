@@ -338,25 +338,32 @@ def _read(path: Path) -> bytes:
     return read_bounded(path, MAX_JATS_BYTES, "输入文件超过 12 MB", changed="读取期间文件大小已改变")
 
 
+class _SingleSourceValue(argparse.Action):
+    """Do not silently discard a source or locator when a command is pasted twice."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None or values == "":
+            parser.error(f"请仅提供一个非空的 {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在本地 JATS 正文定位待核对的段落。只读，结果需人工复核。")
     parser.add_argument("article", type=Path, help="本地 article.xml 路径")
-    parser.add_argument("--doi", required=True, help="待核对文献的 DOI")
+    parser.add_argument("--doi", required=True, action=_SingleSourceValue, help="待核对文献的 DOI")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
-    mode.add_argument("--source-anchor", default="", help="literature-parse-remote 输出的正文段落 anchor")
-    mode.add_argument("--xml-path", action="append", help="正文段落的 xml_path，同名元素从 1 开始计数")
-    parser.add_argument("--source-sha256", default="", help="按编号或路径定位时必填，来自同一报告的 source_sha256")
-    parser.add_argument("--reading", type=Path, help="可选。核对同一篇文章的 reading.txt 行号")
+    mode.add_argument("--source-anchor", action=_SingleSourceValue, help="literature-parse-remote 输出的正文段落 anchor")
+    mode.add_argument("--xml-path", action=_SingleSourceValue, help="正文段落的 xml_path，同名元素从 1 开始计数")
+    parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号或路径定位时必填，来自同一报告的 source_sha256")
+    parser.add_argument("--reading", type=Path, action=_SingleSourceValue, help="可选。核对同一篇文章的 reading.txt 行号")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
     parser.add_argument("--limit", type=int, default=20, help="返回条数上限，默认 20")
     args = parser.parse_args(argv)
-    if args.xml_path and (len(args.xml_path) != 1 or not args.xml_path[0]):
-        parser.error("请仅提供一个非空的 --xml-path")
     try:
         data = locate(_read(args.article), args.doi, args.find, offset=args.offset, limit=args.limit,
-                      source_anchor=args.source_anchor, source_sha256=args.source_sha256,
-                      xml_path=args.xml_path[0] if args.xml_path else "",
+                      source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
+                      xml_path=args.xml_path or "",
                       reading=_read(args.reading) if args.reading else None)
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
