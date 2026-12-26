@@ -275,6 +275,37 @@ def _quote_replays(quote: str, content: str, normalize: Callable[[str], str] = n
     return snapshot_contains_quote(source, norm_title(quote))
 
 
+def _reference_matches(refs: dict[str, str], sources: list[dict]):
+    """Resolve each entry once, retaining all matches in catalog order."""
+    if not refs:
+        return
+    by_doi: dict[str, list[int]] = {}
+    # A large catalog can have many more URLs than the draft uses.
+    urls = {n: {canonical_url(x) for x in links}
+            for n, entry in refs.items() if (links := URL_RE.findall(entry))}
+    wanted = {u for group in urls.values() for u in group}
+    by_url: dict[str, list[int]] = {}
+    for i, source in enumerate(sources):
+        if source.get("doi"):
+            by_doi.setdefault(norm_doi(source["doi"]), []).append(i)
+        if wanted:
+            # Many anchors on the same page still represent a single URL.
+            for url in wanted.intersection(canonical_url(u) for u in source["urls"]):
+                by_url.setdefault(url, []).append(i)
+    for n, entry in refs.items():
+        tokens = [bibliography_dois(x, by_doi) for x in BIBLIOGRAPHY_TOKEN.findall(entry)]
+        ambiguous = any(len(ids) > 1 for ids in tokens)
+        dois = {doi for ids in tokens for doi in ids if doi} if not ambiguous else set()
+        # A repeated URL or a DOI plus its link must not count a row twice.
+        indices = set()
+        if not ambiguous:
+            for doi in dois:
+                indices.update(by_doi.get(doi, ()))
+            for url in urls.get(n, ()):
+                indices.update(by_url.get(url, ()))
+        yield n, entry, dois, ambiguous, [sources[i] for i in sorted(indices)]
+
+
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
     catalog, catalog_hash = _json_input(catalog_path, fingerprint=True)
     sources = _catalog_sources(catalog)
@@ -294,15 +325,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
     identity_groups: dict[str, list[str]] = {}
-    known_dois = {norm_doi(s["doi"]) for s in sources if s.get("doi")}
-    for n, entry in refs.items():
-        tokens = [bibliography_dois(x, known_dois) for x in BIBLIOGRAPHY_TOKEN.findall(entry)]
-        ambiguous = any(len(ids) > 1 for ids in tokens)
-        dois = {doi for ids in tokens for doi in ids if doi} if not ambiguous else set()
-        urls = {canonical_url(x) for x in URL_RE.findall(entry)}
-        matched = [] if ambiguous else [
-            s for s in sources if (s.get("doi") and norm_doi(s["doi"]) in dois)
-            or urls.intersection(canonical_url(u) for u in s["urls"])]
+    for n, entry, dois, ambiguous, matched in _reference_matches(refs, sources):
         # A publisher path and an exact catalog URL may point to different
         # records. Keep both for diagnostics, but do not cite either by guess.
         catalog_dois = {norm_doi(s["doi"]) for s in matched if s.get("doi")}
