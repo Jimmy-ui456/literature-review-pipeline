@@ -67,6 +67,32 @@ class WordClaimProvenanceTests(unittest.TestCase):
                         self.assertEqual(len(good["claim_ids"]), 1)
                         self.assertFalse(good["issues"])
 
+    def test_page_numbers_in_a_reported_value_only_affect_their_own_sentence(self):
+        before, after = CLAIM.split("82.1")
+        static = text(CLAIM + " [1]")
+        for code in (" PAGE ", r"NumPages \* Arabic", "SECTIONPAGES", "pageref mark"):
+            for simple in (False, True):
+                for first in (False, True):
+                    with self.subTest(code=code, simple=simple, first=first):
+                        variable = text(before + "82.") + field(code, text("1"), simple) + text(after + " [1]")
+                        a, b = (variable, static) if first else (static, variable)
+                        report = self.inspect(text("  \u200b") + a + text(" ") + b)
+                        left, right = report["sentences"]
+                        bad, good = (left, right) if first else (right, left)
+                        self.assertEqual(good["status"], "matched")
+                        self.assertEqual(bad["text"], good["text"])
+                        self.assertIn("word_fields_uncertain", bad["issues"])
+                        self.assertFalse(bad["claim_ids"])
+                        self.assertEqual(bad["candidate_ids"], good["claim_ids"])
+
+    def test_split_page_code_and_an_unrelated_page_or_bookmark_name(self):
+        before, after = CLAIM.split("82.1")
+        for code in ("NUMPAGES", "REF PAGE", "PAGENUMBER"):
+            value = field(code, text("82")).replace("NUMPAGES", "NUM</w:instrText></w:r><w:r><w:instrText>PAGES")
+            paragraph = field("PAGE", text("4")) + text("。") + text(before) + value + text(".1" + after + " [1]")
+            row = self.inspect(paragraph)["sentences"][-1]
+            self.assertEqual(row["status"], "needs_review" if code == "NUMPAGES" else "matched")
+
     def test_a_whole_marker_nested_in_a_field_cannot_pass(self):
         outer = field("REF bookmark", field("PAGE", text("[1]")))
         for result_field in (outer, field("SEQ Fig", text("[1]")), field("REF bookmark", text("[1]"), True)):
