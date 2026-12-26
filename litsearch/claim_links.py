@@ -332,16 +332,40 @@ def run(document: Path, runs: list[Path], out: Path) -> dict:
     return report
 
 
+def _input_error(exc: ValueError | OSError, document: Path, runs: list[Path]) -> str:
+    """Clarify missing inputs without disguising integrity or output errors."""
+    if not isinstance(exc, (FileNotFoundError, NotADirectoryError)) or not exc.filename:
+        return str(exc)
+    missing = Path(exc.filename)
+    if missing == document:
+        return f"找不到 --document 指定的稿件 {document}。"
+    for n, folder in enumerate(runs, 1):
+        if folder != missing.parent:
+            continue
+        if folder.is_file():
+            reason = "指定了单个文件"
+        elif not folder.exists():
+            reason = "目录不存在"
+        elif missing.name == "run_manifest.json" and (folder / "synthesis_manifest.json").is_file():
+            reason = "指定了综述编排结果"
+        else:
+            reason = f"缺少 {missing.name}"
+        return (f"第 {n} 个 --run {reason}。请选择包含 run_manifest.json 和 review_ready.json 的"
+                f"完整主管线审核目录。当前路径为 {folder}")
+    return str(exc)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="离线核对正文与已审结论的逐句关联，不改稿件，不评定科学支持度")
-    parser.add_argument("--run", type=Path, action="append", required=True, help="已审核的主管线输出目录，可重复")
+    parser.add_argument("--run", type=Path, action="append", required=True,
+                        help="包含 run_manifest.json 的完整主管线审核目录，可重复")
     parser.add_argument("--document", type=Path, required=True, help="现有 DOCX、Markdown 或 TXT 稿件")
     parser.add_argument("--out-dir", type=Path, required=True, help="新的核对结果目录")
     args = parser.parse_args(argv)
     try:
         report = run(args.document, args.run, args.out_dir)
     except (ValueError, OSError) as exc:
-        print(f"正文核对未完成。{exc}", file=sys.stderr)
+        print(f"正文核对未完成。{_input_error(exc, args.document, args.run)}", file=sys.stderr)
         return 1
     print(json.dumps({**report["counts"], "status": report["status"], "scientific_approval": False,
                       "report": str((args.out_dir / "claim_links.csv").resolve())}, ensure_ascii=False))
