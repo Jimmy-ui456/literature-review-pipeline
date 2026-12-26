@@ -18,6 +18,15 @@ _STATES = {
 }
 
 
+def input_check_note(run: dict) -> str:
+    """Treat a batch conflict as a reason to look locally before repeating a search."""
+    files = run.get("input_check_files", [])
+    changes = [name for name in ("page_changes.csv", "source_changes.csv") if name in files]
+    hint = f"先在{'、'.join(changes)} 查看“仅第一轮”的核对原因，再" if changes else "先"
+    return (f"有 {len(run['not_in_input']):,} 个 DOI 在输入中未见。本批书目冲突不一定涉及这些 DOI。"
+            f"请{hint}按 DOI 查 import_issues.csv，核对各来源后再决定是否补检索。")
+
+
 def _version_sources(report, names):
     """Keep warnings across exports, without changing DOI counts or inferring a retraction."""
     sources = defaultdict(list)
@@ -129,6 +138,9 @@ def write_coverage(out: Path, report: dict) -> tuple[Path, bool]:
         before, after = (set(r["retained"]) for r in runs)
         for heading, keys in (("新增保留", after - before), ("不再保留", before - after)):
             lines.append(f'<p><strong>{heading} {len(keys):,}</strong>　{_preview(sorted(keys))}</p>')
+    for name, run in zip(names, runs):
+        if run.get("input_check_files"):
+            lines.append(f'<p><strong>{name}</strong>　{escape(input_check_note(run))}</p>')
     if ref:
         lines.append(f'<p>书目共 {ref["entries"]:,} 条，其中 {len(ref["doi_url_only_rows"]):,} 条仅在网址中找到 DOI。</p>')
     lines.append(f'<p>重复 {report["duplicate_rows"]:,} 行，同一 DOI 只计一次。编号相同也需核对题名和原文。</p>'
