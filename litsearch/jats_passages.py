@@ -276,18 +276,24 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None) -> dict:
 
 
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
-           source_anchor: str = "", source_sha256: str = "", offset: int = 0, limit: int = 20) -> dict:
-    """Find literal phrases in prose. No evidence, approval or text file is produced."""
+           source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
+           offset: int = 0, limit: int = 20) -> dict:
+    """Find phrases or replay one numbered location. No evidence or approval is produced."""
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("请指定非负起始序号，每次返回 1 至 100 条")
     if len(raw) > MAX_JATS_BYTES or (reading is not None and len(reading) > MAX_JATS_BYTES):
         raise ValueError("输入文件超过 12 MB")
     checksum = hashlib.sha256(raw).hexdigest()
-    if source_anchor:
-        if terms or len(source_anchor) > 4096 or not re.fullmatch(
-                r"body/(?:[\w-]+\[[1-9][0-9]{0,5}\]/)*p\[[1-9][0-9]{0,5}\]", source_anchor):
-            raise ValueError("请单独提供远程解析结果中正文段落的 anchor")
+    if source_anchor and xml_path:
+        raise ValueError("远程编号和 XML 路径计数方式不同，请只提供一种")
+    position = xml_path or source_anchor
+    if position:
+        if terms or not isinstance(position, str) or len(position) > 4096 or not re.fullmatch(
+                r"body/(?:[\w-]+\[[1-9][0-9]{0,5}\]/)*p\[[1-9][0-9]{0,5}\]", position):
+            raise ValueError("请单独提供正文段落的 xml_path" if xml_path else "请单独提供远程解析结果中正文段落的 anchor")
         if source_sha256 != checksum:
+            if xml_path:
+                raise ValueError("请提供与本地原件一致的 source_sha256")
             raise ValueError("请提供远程解析结果的 source_sha256，且必须与本地原件一致")
     elif source_sha256 or not 1 <= len(terms) <= 16:
         raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
@@ -305,6 +311,8 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     for passage in iter_jats_passages(body):
         if source_anchor and source_anchor != passage.source_anchor:
             continue
+        if xml_path and xml_path != passage.xml_path:
+            continue
         found, match = _match(passage, needles) if needles else ([], None)
         if needles and not found:
             continue
@@ -317,7 +325,7 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     return {"status": "pending_review" if matches else "no_matching_passages",
             "science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
             "source_bytes": len(raw), "scope": "body_prose",
-            "selection": "source_anchor" if source_anchor else "text",
+            "selection": "xml_path" if xml_path else "source_anchor" if source_anchor else "text",
             "source_sha256": checksum, "reading_status": status,
             "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
 
@@ -337,14 +345,18 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
     mode.add_argument("--source-anchor", default="", help="literature-parse-remote 输出的正文段落 anchor")
-    parser.add_argument("--source-sha256", default="", help="按远程编号定位时必填，来自同一报告的 source_sha256")
+    mode.add_argument("--xml-path", action="append", help="正文段落的 xml_path，同名元素从 1 开始计数")
+    parser.add_argument("--source-sha256", default="", help="按编号或路径定位时必填，来自同一报告的 source_sha256")
     parser.add_argument("--reading", type=Path, help="可选。核对同一篇文章的 reading.txt 行号")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
     parser.add_argument("--limit", type=int, default=20, help="返回条数上限，默认 20")
     args = parser.parse_args(argv)
+    if args.xml_path and (len(args.xml_path) != 1 or not args.xml_path[0]):
+        parser.error("请仅提供一个非空的 --xml-path")
     try:
         data = locate(_read(args.article), args.doi, args.find, offset=args.offset, limit=args.limit,
                       source_anchor=args.source_anchor, source_sha256=args.source_sha256,
+                      xml_path=args.xml_path[0] if args.xml_path else "",
                       reading=_read(args.reading) if args.reading else None)
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)

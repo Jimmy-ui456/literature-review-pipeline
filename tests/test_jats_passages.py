@@ -158,6 +158,41 @@ class LocationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             locate(raw, DOI, ["Result"], source_anchor=remote["anchor"], source_sha256=sha)
 
+    def test_xml_path_and_remote_number_can_select_different_real_paragraphs(self):
+        raw = article('<sec><title>Results</title><p id="a">Same.</p><p id="b">Same.</p></sec>')
+        sha = hashlib.sha256(raw).hexdigest()
+        path = "body/sec[1]/p[2]"
+        remote = locate(raw, DOI, [], source_anchor=path, source_sha256=sha)
+        local = locate(raw, DOI, [], xml_path=path, source_sha256=sha)
+        self.assertEqual(remote["locations"][0]["id"], "a")
+        self.assertEqual(local["selection"], "xml_path")
+        self.assertEqual(local["locations"][0]["id"], ET.fromstring(raw).find(path).get("id"))
+        self.assertEqual(local["science_approval"], "none")
+        # A valid remote number is not a fallback for an absent XML path.
+        other = local["locations"][0]["source_anchor"]
+        self.assertEqual(locate(raw, DOI, [], xml_path=other, source_sha256=sha)["matches"], 0)
+        for args in (dict(source_sha256=""), dict(source_sha256="0" * 64),
+                     dict(source_anchor=path), dict(terms=["Same"]), dict(xml_path="body//p[2]")):
+            options = dict(terms=[], xml_path=path, source_sha256=sha) | args
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                locate(raw, DOI, **options)
+
+    def test_cli_xml_path_replays_prose_parts_without_exposing_nested_text(self):
+        raw = article('<title>Results</title><p>First.<table-wrap><caption>Hidden.</caption></table-wrap>Last.</p>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            args = [str(path), "--doi", DOI, "--xml-path", "body/p[1]", "--source-sha256",
+                    hashlib.sha256(raw).hexdigest(), "--offset", "1", "--limit", "1"]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["matches"], 2)
+            self.assertEqual([(p["part"], p["preview"]) for p in result["locations"]], [(2, "Last.")])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args + ["--xml-path", "body/p[2]"])
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_missing_text_in_a_marker_does_not_borrow_a_different_paragraphs_line(self):
         raw = article('<p id="one">First <unknown>raw<fn> hidden</fn></unknown> test.</p>'
                       '<p id="two">First raw hidden test.</p>')
