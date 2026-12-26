@@ -185,6 +185,7 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
         return None
     if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
         return None
+    original = set()
     for r in parse(quote):
         if r.start < start < r.end or r.start < end < r.end:
             return None
@@ -193,6 +194,12 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
             # "did not increase by" into "increase by".
             if _modifiers(quote, r.start, r.end) != _modifiers(fragment, r.start - start, r.end - start):
                 return None
+            original.add((r.start - start, r.end - start, r.key))
+    # Removing the prefix of "1,250 ms" or the power in "3 s⁻¹" may create
+    # a reading where the full quote had none. The same value elsewhere in
+    # the quote cannot support the selected text.
+    if any((r.start, r.end, r.key) not in original for r in parse(fragment)):
+        return None
     return fragment, start
 
 
