@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
+from types import MappingProxyType
 from typing import Any
 
 from .source_notices import checked_link
@@ -87,16 +88,19 @@ class Record:
     def from_dict(cls, item: dict[str, Any]) -> "Record":
         """Load old and new JSON rows while rejecting malformed field types."""
 
-        allowed = {item_field.name for item_field in fields(cls)}
+        allowed = _RECORD_TYPES if cls is Record else {f.name for f in fields(cls)}
         values = {key: value for key, value in item.items() if key in allowed}
         if not isinstance(values.get("title"), str) or not values["title"].strip():
             raise ValueError("record.title must be a nonempty string")
-        sample = cls(title="sample")
+        # Subclasses can supply their own fields and default factories.
+        sample = None if cls is Record else cls(title="sample")
         for key, value in values.items():
-            default = getattr(sample, key)
-            if type(value) is not type(default):
-                raise ValueError(f"record.{key} must be {type(default).__name__}")
-            if isinstance(default, list):
+            expected = _RECORD_TYPES[key] if sample is None else type(getattr(sample, key))
+            if type(value) is not expected:
+                raise ValueError(f"record.{key} must be {expected.__name__}")
+            if isinstance(value, list):
+                if expected is list and not value:
+                    continue
                 element_type = int if key == "results_pages" else (
                     dict if key in {"identity_checks", "evidence", "source_notices"} else str
                 )
@@ -156,6 +160,15 @@ class Record:
         self.evidence = []
         self.review_status = "pending"
         self.review_notes = ""
+
+
+def _record_types():
+    """Share field types only. Each record still owns its default lists and review state."""
+    sample = Record(title="sample")
+    return MappingProxyType({f.name: type(getattr(sample, f.name)) for f in fields(Record)})
+
+
+_RECORD_TYPES = _record_types()
 
 
 @dataclass(frozen=True)
