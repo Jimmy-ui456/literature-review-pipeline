@@ -42,6 +42,23 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_not_exceeding_a_threshold_cannot_be_reported_as_exceeding_or_exact(self):
+        for upper, above in (("did not exceed ", "exceeded "), ("doesn't exceed ", "exceeds "),
+                             ("never exceeded ", "exceeded "), ("failed to exceed ", "exceeded "),
+                             ("not exceeding ", "exceeding "), ("没超过", "超过"), ("没有超过", "超过了"),
+                             ("未能超过", "超过"), ("没有高于", "高于")):
+            with self.subTest(upper=upper, above=above):
+                limit, more = upper + "82.1%", above + "82.1%"
+                for a, b in ((limit, more), (limit, "82.1%"), (more, "82.1%")):
+                    self.assertTrue(check(a, b)["issues"])
+                    self.assertTrue(check(b, a)["issues"])
+                self.assertFalse(check("at most 82.1%", limit)["issues"])
+                self.assertFalse(check(more, "more than 82.1%")["issues"])
+        for lower in ("没有低于", "没能低于", "没有小于", "没少于"):
+            with self.subTest(lower=lower):
+                self.assertTrue(check("低于82.1%", lower + "82.1%")["issues"])
+                self.assertFalse(check("至少82.1%", lower + "82.1%")["issues"])
+
     def test_negated_comparisons_cannot_be_read_as_the_opposite_bound(self):
         for upper, lower, more, less in (
             ("不大于", "不小于", "大于", "小于"),
@@ -409,6 +426,27 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertNotEqual(rows[0]["claim_id"], "forged")
                 self.assertEqual([r["review_status"] for r in rows], ["blocked_quantity"] * 2)
                 self.assertEqual(rec.review_notes, "Fixture reviewer: Synthetic software test")
+
+    def test_not_reaching_the_reported_score_holds_all_claims_until_corrected(self):
+        zh = "模型 A 在测试集 D 上的准确率达到 82.1%。"
+        en = TEXT.replace("was", "reached")
+        cases = [(zh, zh.replace("达到", term)) for term in ("没达到", "没有达到", "未能达到", "没能达到")]
+        cases.extend((en, en.replace("reached", term)) for term in ("failed to reach", "never reached"))
+        for text, quote in cases:
+            with self.subTest(quote=quote):
+                self.assertTrue(check(quote, text)["issues"])
+                rec, payload, claim = reviewed(quote=quote, text=text)
+                payload["decisions"][0]["claims"].append(
+                    dict(kind="qualitative", text="The model was evaluated.", evidence_ids=claim["evidence_ids"]))
+                checks = []
+                self.assertFalse(apply_review_decisions([rec], TOPIC, payload=payload, checks=checks))
+                self.assertEqual([row["review_status"] for row in checks], ["blocked_quantity"] * 2)
+                self.assertIn("subject_or_condition_mismatch", checks[0]["issues"])
+                self.assertEqual(claim["text"], text)
+                claim["text"] = quote
+                restored, = apply_review_decisions([rec], TOPIC, payload=payload)
+                self.assertEqual(len(restored["claims"]), 2)
+                self.assertEqual(rec.review_status, "approved")
 
     def test_reversed_bound_holds_the_record_until_a_verified_rerun(self):
         rec, payload, claim = reviewed(quote=TEXT.replace("was", "was not more than"),

@@ -70,14 +70,17 @@ _CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|d
 # Limit comparisons to the words immediately before the specified reading.
 # No inference about whether a metric such as loss should go up or down.
 _CONTRACTION = re.compile(r"\b(?:is|are|was|were|do|does|did|has|have|had|could|would)n['’]t\b", re.I)
+# Consume the full negation before considering a shorter positive suffix.
+_NEGATED_RESULT = r"(?:not|never|fail(?:ed|s)? to)"
+_NOT_ZH = r"(?:未[能曾]?|没(?:有)?能?)"
 _LIMIT = re.compile(
-    r"(?:(?P<negated>\b(?:not|never|not reach)|不为|不是|不等于|并非|未达到?)"
+    rf"(?:(?P<negated>\b(?:not|never|{_NEGATED_RESULT} reach(?:ed|ing)?)|不为|不是|不等于|并非|{_NOT_ZH}达到?)"
     r"|(?P<maximum>\b(?:at most|up to|(?:no|not) (?:more|higher|greater) than|not above|not over)"
-    r"|[至最]多为?|[不未](?:超过|高于|大于|多于))"
+    rf"|\b{_NEGATED_RESULT} exceed(?:s|ed|ing)?|[至最]多为?|(?:不|{_NOT_ZH})(?:超过|高于|大于|多于))"
     r"|(?P<minimum>\b(?:at least|(?:no|not) (?:less|lower|smaller) than|not below|not under)"
-    r"|[至最]少为?|[不未](?:低于|少于|小于))"
+    rf"|[至最]少为?|(?:不|{_NOT_ZH})(?:低于|少于|小于))"
     r"|(?P<less>\b(?:(?:less|lower|smaller) than|below|under|not at least)|少于|低于|小于)"
-    r"|(?P<more>\b(?:(?:more|higher|greater) than|above|over|not at most)|多于|大于|高于|超过)"
+    r"|(?P<more>\b(?:(?:more|higher|greater) than|above|over|not at most|exceed(?:s|ed|ing)?)|多于|大于|高于|超过了?)"
     r"|(?P<approximate>\b(?:approximately|about|roughly)|大?约为?))\s*$", re.I
 )
 _IMPROVEMENT = re.compile(r"\b(?:(not|never|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
