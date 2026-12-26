@@ -21,7 +21,8 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE,
-                               bibliography_dois, bibliography_heading, bracket_matches, rendered_numbers, word_text)
+                               bibliography_dois, bibliography_heading, bracket_matches, markdown_citation_mask,
+                               rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities, snapshot_contains_quote
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -235,9 +236,10 @@ def split_document(
     return body, refs, errors
 
 
-def _citations(text: str, errors: list[str] | None = None, paragraph: int = 0) -> set[str]:
+def _citations(text: str, errors: list[str] | None = None, paragraph: int = 0, *, markdown: bool = False) -> set[str]:
     ids: set[str] = set()
-    for match in bracket_matches(text):
+    mask = markdown_citation_mask(text) if markdown else b""
+    for match in bracket_matches(text, excluded=mask):
         try:
             ids.update(rendered_numbers(match[0]))
         except ValueError:
@@ -281,7 +283,8 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     paragraphs, document_hash = _document_input(document, fingerprint=True)
     body, refs, hard = split_document(paragraphs)
     del paragraphs
-    cited_numbers = [_citations(p, hard, i) for i, p in enumerate(body, 1)]
+    markdown = document.suffix.lower() == ".md"
+    cited_numbers = [_citations(p, hard, i, markdown=markdown) for i, p in enumerate(body, 1)]
     used = {n for numbers in cited_numbers for n in numbers}
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
