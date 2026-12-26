@@ -44,6 +44,18 @@ def bracket_matches(text: str):
             yield match
 
 
+_FIELD_TYPES = (("ZOTERO_", "zotero"), ("EN.CITE", "endnote"))
+_FIELD_MARKER = re.compile(r"(?<!\S)(?:ZOTERO_|EN\.CITE)", re.ASCII | re.I)
+
+
+def word_citation_types(codes: str) -> list[str]:
+    """Detect field markers after joining runs. Never rewrite a field payload."""
+    # Keep the existing conservative check for literal uppercase markers.
+    # Match mixed case at a token boundary so a link such as open.cite is inert.
+    markers = {match[0].upper() for match in _FIELD_MARKER.finditer(codes)}
+    return [kind for token, kind in _FIELD_TYPES if token in codes or token in markers]
+
+
 def trim_doi_punctuation(value: str) -> str:
     """Remove prose wrappers from a citation token. Preserve balanced DOI suffixes."""
     text = value.rstrip(".,;。；，")
