@@ -167,3 +167,26 @@ test('at 500 links the user can remove one and select a replacement', async () =
   replacement.onchange()
   assert.deepEqual((await e.download())[0].claims, choices.slice(1).map(c => c.id))
 })
+
+test('opening original quotations is independent of choosing evidence and downloading a plan', async () => {
+  const choices = sameTitleChoices(1)
+  const quotes = [
+    { id: 'card-a', quote: 'A < b & c > d' },
+    { id: 'card-b', quote: 'Original text from the second card.' },
+  ]
+  choices[0].quotes = quotes
+  const e = editor(['q1'], [], choices)
+  e.open('q1')
+  const [label, details] = e.get('candidates').children
+  assert.equal(label.children[0].checked, false)
+  assert.equal(details.children.length, 1)
+  details.open = true
+  details.ontoggle()
+  const cards = details.children.slice(1)
+  assert.deepEqual(cards.map(c => c.textContent), quotes.map(q => q.quote))
+  assert.deepEqual(cards.map(c => c.children[0].textContent), quotes.map(q => q.id))
+  assert.equal(label.children[0].checked, false)
+  const [point] = await e.download()
+  assert.deepEqual(point.claims, [])
+  assert.ok(!JSON.stringify(point).includes('card-b'))
+})

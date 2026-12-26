@@ -44,6 +44,9 @@ dialog{color:inherit;border:none;border-radius:16px;padding:24px;width:min(870px
 dialog::backdrop{background:#0a2420a6}fieldset{border:0;margin:0 0 10px;padding:0;min-width:0}
 .pair{display:grid;gap:0 18px;grid-template-columns:1fr 1fr}#candidates{margin:9px 0;max-height:29vh;overflow:auto;border-block:1px solid #d8e2dd}
 #candidates label{display:flex;gap:10px;padding:10px 0;border-bottom:1px solid #edf1ef}
+#candidates label.with-quotes{padding-bottom:0;border-bottom:0}
+#candidates details{padding:0 0 5px 32px;border-bottom:1px solid #d8e2dd}
+#candidates blockquote{margin:8px 0}#candidates blockquote small::before{content:"证据编号　"}
 #candidates small{font-weight:400}#min_papers{width:88px}
 #coverage svg{display:block;width:100%;height:auto}#coverage-view{scroll-margin-top:84px}
 .coverage-rows{display:none}.coverage-rows li{padding:6px 0;border-bottom:1px solid #e2ebe5}
