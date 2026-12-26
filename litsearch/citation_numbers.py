@@ -86,6 +86,19 @@ def bibliography_dois(token: str, known: Container[str]) -> set[str]:
     return {doi for doi in possibilities if doi and doi in known} or {prose}
 
 
+_REFERENCE_HEADING = re.compile(
+    r"(?:#+\s*)?(?:附录\s*[A-Z一二三0-9]+\s*[|｜:：、]?\s*)?"
+    r"(?:参考文献(?:与(?:来源|可核验原始来源))?|References|Bibliography)", re.I)
+
+
+def bibliography_heading(text: str) -> re.Match[str] | None:
+    """Find a heading on a visible line, preserving the original paragraph offsets."""
+    for line in re.finditer(r"[^\r\n]+", text):
+        if _REFERENCE_HEADING.fullmatch(line[0].replace("\u200b", "").strip()):
+            return line
+    return None
+
+
 def numeric_refs(text: str) -> list[str]:
     """Parse a single bracket. Reject malformed groups before using any IDs."""
     if not re.fullmatch(_GROUP, text):

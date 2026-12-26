@@ -20,7 +20,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE, bibliography_dois,
-                               bracket_matches, rendered_numbers, word_text)
+                               bibliography_heading, bracket_matches, rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -190,26 +190,31 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
     body, refs, errors = [], {}, []
     in_refs, current = False, ""
     for raw in paragraphs:
-        line = raw.replace("\u200b", "").strip()
-        if not line:
-            continue
-        if re.fullmatch(r"(?:#+\s*)?(?:附录\s*[A-Z一二三0-9]+\s*[|｜:：、]?\s*)?"
-                        r"(?:参考文献(?:与(?:来源|可核验原始来源))?|References|Bibliography)", line, re.I):
-            in_refs = True
+        paragraph = raw.replace("\u200b", "").strip()
+        if not paragraph:
             continue
         if not in_refs:
-            body.append(line)
-            continue
-        m = REFERENCE_LABEL.match(line)
-        if m:
-            current = str(int(m[1]))
-            if current == "0":
-                errors.append("invalid_reference_number:0")
-            if current in refs:
-                errors.append("duplicate_reference_number:" + current)
-            refs[current] = line[m.end():].lstrip()
-        elif current:
-            refs[current] += " " + line
+            heading = bibliography_heading(paragraph)
+            if not heading:
+                body.append(paragraph)
+                continue
+            if before := paragraph[:heading.start()].rstrip():
+                body.append(before)
+            in_refs = True
+            paragraph = paragraph[heading.end():]
+        for raw_line in paragraph.splitlines():
+            line = raw_line.strip()
+            if not line or bibliography_heading(line):
+                continue
+            if m := REFERENCE_LABEL.match(line):
+                current = str(int(m[1]))
+                if current == "0":
+                    errors.append("invalid_reference_number:0")
+                if current in refs:
+                    errors.append("duplicate_reference_number:" + current)
+                refs[current] = line[m.end():].lstrip()
+            elif current:
+                refs[current] += " " + line
     if not in_refs:
         errors.append("bibliography_heading_missing")
     return body, refs, errors

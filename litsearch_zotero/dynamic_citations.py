@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
-from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL,
+from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL, bibliography_heading,
                                         bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
                                         rendered_numbers, word_piece, word_text)
 from litsearch.core import norm_doi as canonical_doi
@@ -202,11 +202,12 @@ def scan(path: Path, references: dict | None = None) -> dict:
     used_dois = {}
     in_bibliography = False
     for index, paragraph in enumerate(root.xpath("/w:document/w:body//w:p", namespaces=NS)):
-        text = paragraph_text(paragraph)
-        if text.strip() in {"参考文献", "References", "Bibliography"}:
-            in_bibliography = True
         if in_bibliography:
             continue
+        text = paragraph_text(paragraph)
+        if heading := bibliography_heading(text):
+            in_bibliography = True
+            text = text[:heading.start()]
         for match in bracket_matches(text):
             dois = []
             if DOI_RE.search(match[0]):
@@ -459,6 +460,16 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
             if norm_doi(binding["itemData"].get("DOI", "")) != doi:
                 raise ValueError("Binding DOI mismatch")
     expected = [paragraph_text(p) for p in paragraphs]
+    body = root.find(f"{{{W}}}body")
+    headings = [p for p, text in zip(paragraphs, expected) if bibliography_heading(text)]
+    if headings:
+        if not replace_bibliography:
+            raise ValueError("Existing reference list: review it and explicitly pass --replace-bibliography")
+        heading = headings[0]
+        if (len(headings) != 1 or heading.getparent() is not body or
+                paragraph_text(heading).strip() not in {"参考文献", "References", "Bibliography"}):
+            raise ValueError("Use one separate top-level paragraph for the bibliography heading "
+                             "(References, Bibliography or 参考文献) before replacing it")
     for group in sorted(plan["groups"], key=lambda g: (g["paragraph"], g["start"]), reverse=True):
         par = paragraphs[group["paragraph"]]
         display = "[" + ",".join(str(order[d]) for d in group["dois"]) + "]"
@@ -482,13 +493,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         expected[i] = expected[i][:group["start"]] + display + expected[i][group["end"]:]
     if expected != [paragraph_text(p) for p in paragraphs]:
         raise ValueError("Unexpected text changes outside citation spans")
-    body = root.find(f"{{{W}}}body")
-    headings = [p for p in list(body) if p.tag == f"{{{W}}}p" and paragraph_text(p).strip()
-                in {"参考文献", "References", "Bibliography"}]
     if headings:
-        if not replace_bibliography:
-            raise ValueError("Existing reference list: review it and explicitly pass --replace-bibliography")
-        heading = headings[-1]
         following = list(body)[body.index(heading) + 1:]
         if any(x.tag not in {f"{{{W}}}p", f"{{{W}}}sectPr"} for x in following):
             raise ValueError("Reference-list tail contains non-paragraph content")
