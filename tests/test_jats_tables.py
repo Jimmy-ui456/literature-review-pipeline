@@ -38,6 +38,113 @@ class ArticleTableTests(unittest.TestCase):
     def parse(data=DOC, **opts):
         return parse_document(DocumentBytes(data, ".nxml"), Options(**opts))
 
+    def test_cell_footnotes_follow_explicit_ids_not_marker_text_or_equal_values(self):
+        rows = ('<thead><tr><th>Model</th><th>Score<xref ref-type="table-fn" rid="unit">a</xref></th>'
+                '</tr></thead><tbody><tr><td>A<sup><xref ref-type="table-fn" rid="split">a</xref></sup>'
+                '</td><td>91.2%</td></tr><tr><td>B</td><td>91.2%<xref ref-type="fn" rid="split"/>'
+                '<xref ref-type="bibr" rid="unit">3</xref></td></tr></tbody>')
+        foot = ('<fn id="split"><label>a</label><p>Validation split only.</p><p>Run 2.</p></fn>'
+                '<fn id="unit"><label>a</label><p>Percent.</p></fn>')
+        raw = article(wrap(rows).replace('<fn><p><sup>3</sup> See note.</p></fn>', foot))
+        out = io.BytesIO()
+        report = parse_document(DocumentBytes(raw, ".xml"), Options(), html_review=out)
+        table, = report["tables"]
+        cells = table["cells"]
+        self.assertEqual(cells[1]["footnote_refs"], [{"rid": "unit", "lines": [4, 5]}])
+        self.assertEqual(cells[2]["footnote_refs"], [{"rid": "split", "lines": [1, 3]}])
+        self.assertEqual(cells[5]["footnote_refs"], cells[2]["footnote_refs"])
+        self.assertNotIn("footnote_refs", cells[3])
+        self.assertNotIn("footnote_refs", cells[4])
+        self.assertEqual(cells[3]["raw_text"], "91.2%")
+        self.assertEqual(cells[2]["status"], "unresolved")
+        self.assertIn("check_jats_superscript", cells[2]["review_flags"])
+        group, = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>',
+                                     out.getvalue(), re.S)[1])["groups"]
+        self.assertEqual(group["footnotes"].splitlines(), ["a", "Validation split only.", "Run 2.", "a", "Percent."])
+        self.assertEqual(group["cells"][2]["footnote_refs"], cells[2]["footnote_refs"])
+        self.assertNotIn("footnote_refs", group["cells"][3])
+        self.assertEqual(out.getvalue().count(b"Validation split only."), 1)
+
+    def test_ambiguous_missing_and_cross_table_footnotes_never_resolve_by_position(self):
+        rows = ('<tr><td>One<xref ref-type="table-fn" rid="shared">1</xref>'
+                '<xref ref-type="table-fn" rid="away">1</xref>'
+                '<xref ref-type="table-fn" rid="missing">1</xref></td>'
+                '<td>Two<xref ref-type="bibr" rid="shared">1</xref></td></tr>')
+        a = wrap(rows).replace('<fn>', '<fn id="shared">')
+        b = wrap('<tr><td>Other</td></tr>', name="t2").replace('<fn>', '<fn id="away">')
+        tables = self.parse(article(a + b, extra='<p id="shared">Another use of this ID</p>'))["tables"]
+        one, two = tables[0]["cells"]
+        self.assertEqual(one["footnote_refs"], [{"rid": "shared"}, {"rid": "away"}, {"rid": "missing"}])
+        self.assertNotIn("footnote_refs", two)
+        self.assertIn("check_jats_reference", one["review_flags"])
+
+    def test_footnotes_do_not_link_unsupported_content_or_treat_long_rids_as_text(self):
+        rows = ('<tr><td>5<xref ref-type="table-fn" rid="f1">x</xref></td>'
+                '<td>6<xref ref-type="table-fn" rid="a b">a</xref></td>'
+                '<td>7<xref ref-type="table-fn" rid="' + 'Z' * 1024 + '">x</xref></td></tr>')
+        raw = article(wrap(rows).replace('<fn><p><sup>3</sup> See note.</p></fn>',
+                                         '<fn id="f1"><p><unknown>missing</unknown></p></fn>'))
+        table, = self.parse(raw)["tables"]
+        a, b, c = table["cells"]
+        self.assertEqual(a["footnote_refs"], [{"rid": "f1"}])
+        self.assertEqual(b["footnote_refs"], [{"rid": ""}])
+        self.assertEqual(c["footnote_refs"], [{"rid": ""}])
+        self.assertIn("未能展开", table["notes"][0]["raw_text"])
+
+    def test_footnote_line_ranges_count_whole_blocks_without_copying_or_executing_text(self):
+        rows = ('<tr><td><xref ref-type="table-fn" rid="f2">2</xref>'
+                '<xref ref-type="table-fn" rid="f2">2</xref></td>'
+                '<td><xref ref-type="fn" rid="f1">1</xref></td></tr>')
+        foot = ('<table-wrap-foot><p>Read with care.<break/>General note.</p></table-wrap-foot>'
+                '<table-wrap-foot><fn-group><fn id="f1"><label>1</label></fn><fn id="f2">'
+                '<label>2</label><p>Run 🔎<break/>x &lt;/script&gt;&lt;img&gt;</p></fn></fn-group></table-wrap-foot>')
+        raw = article('<table-wrap><table>' + rows + '</table>' + foot + '</table-wrap>')
+        out = io.BytesIO()
+        result = parse_document(DocumentBytes(raw, ".xml"), Options(), html_review=out)
+        table, = result["tables"]
+        first, second = table["cells"]
+        self.assertEqual(first["footnote_refs"], [{"rid": "f2", "lines": [4, 6]}])
+        self.assertEqual(second["footnote_refs"], [{"rid": "f1"}])
+        notes = "\n".join(item["raw_text"] for item in table["notes"])
+        self.assertEqual(notes.splitlines()[3:], ["2", "Run 🔎", "x </script><img>"])
+        self.assertNotIn(b"</script><img>", out.getvalue())
+        self.assertNotIn(b"@XML_NOTES@", out.getvalue())
+
+    def test_duplicate_ids_inside_other_tables_and_mixed_footers_stay_unresolved(self):
+        rows = ('<tr><td><xref ref-type="table-fn" rid="f1">1</xref></td>'
+                '<td><xref ref-type="table-fn" rid="f2">2</xref></td></tr>')
+        foot = ('<table-wrap-foot><fn id="f1"><p>First</p></fn></table-wrap-foot>'
+                '<table-wrap-foot>Other<fn id="f2"><p>Second</p></fn></table-wrap-foot>')
+        raw = article('<table-wrap><table>' + rows + '</table>' + foot + '</table-wrap>'
+                      + wrap('<tr><td>More</td></tr>').replace('<fn>', '<fn id="f1">'))
+        first, second = self.parse(raw)["tables"][0]["cells"]
+        self.assertEqual(first["footnote_refs"], [{"rid": "f1"}])
+        self.assertEqual(second["footnote_refs"], [{"rid": "f2"}])
+
+    def test_viewer_keeps_only_unambiguous_explicit_row_headings_for_neighboring_clues(self):
+        row_label = '<th scope="row">A<xref ref-type="table-fn" rid="split">1</xref></th>'
+        data = ('<tr><td>Group</td>' + row_label + '<td>91.2%</td></tr>'
+                '<tr>' + row_label + '<th scope="row">B</th><td>91.2%</td></tr>'
+                '<tr><td>Group</td>' + row_label.replace('<th ', '<th rowspan="2" ') + '<td>91.2%</td></tr>'
+                '<tr><td>Other</td><td>91.2%</td></tr>')
+        raw = article(wrap(data).replace('<fn>', '<fn id="split">'))
+        out = io.BytesIO()
+        parse_document(DocumentBytes(raw, ".xml"), Options(), html_review=out)
+        group, = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>',
+                                     out.getvalue(), re.S)[1])["groups"]
+        self.assertEqual(group["rowHeads"], {"1": 2, "2": 0, "3": 0, "4": 0})
+        self.assertFalse(any(c.get("footnote_refs") for c in group["cells"] if c["value"] == "91.2%"))
+
+    def test_plain_and_inline_cells_keep_identical_line_and_display_boundaries(self):
+        from xml.etree import ElementTree as ET
+        from litsearch.jats_tables import _content
+
+        for text in ("", "   \n  ", "\u00a0 A   B \n \n C\t  D", "9  〔上标 2〕", "A \u2028 0.25%"):
+            with self.subTest(text=text):
+                plain = ET.fromstring(f"<td>{text}</td>")
+                marked = ET.fromstring(f"<th><bold>{text}</bold></th>")
+                self.assertEqual(_content(plain), _content(marked))
+
     def test_reads_publisher_grid_without_flattening_superscripts_or_loading_dtd(self):
         with patch("socket.socket", side_effect=AssertionError("offline")):
             report = self.parse()
