@@ -32,6 +32,7 @@ dist/local-release/
   source/                         # 生成的隔离暂存区；不维护、不反向同步
   artifacts/
     literature-search-source.zip # 白名单源码，供下载/核对
+    dsh-literature-search-*.tgz  # DSH 独立插件包，可在插件页直接安装
     *.whl
     *.tar.gz
   release_manifest.json           # 成功标记、源码/产物字节数与 SHA-256
@@ -41,7 +42,18 @@ dist/local-release/
 
 CI 调用同一个 `scripts/build_release.py`，随后安装生成的 wheel，在源码目录之外运行测试和合成演示，避免测试误用工作树代替安装包。CI 不代表跨课题科学评测。
 
-`tmp/` 是本机临时研究资料目录，与 `.validation/`、`dist/` 一样明确排除；它不会进入源码包、安装包或 Git 提交。其他未知目录仍会触发发行门禁，不能静默忽略。
+准备发行副本时，会按目录跳过本地生成物。顶层的 `runs/`、`validation/`、`.litsearch-cache/`、`outputs/`、`outputs_v3/`、`pdf_library/` 与 `tmp/` 等排除项不会打包。报告的 `excluded` 区分文件和整个目录，不逐一列出被跳过的研究文件。`.gitignore` 只影响 Git，不会扩大打包白名单。遇到未知的候选文件、符号链接或重解析点仍会报错。不要把研究资料放进源码目录。
+
+## 发布 DSH 插件更新
+
+插件版本由根目录 `package.json` 的 `version` 独立管理。新版本使用递增的三段数字，比如从 `1.0.0` 升到 `1.0.1`。发布前请检查以下事项。
+
+1. 执行 `node --test tests/test_dsh_plugin.mjs` 和项目测试，用上面的完整构建命令生成新目录。Node 测试建议使用 Node 22 或更高版本。
+2. 将 `artifacts/dsh-literature-search-版本号.tgz` 在隔离 DSH 配置中安装并启用，核对插件页、三项技能和停用、卸载。需要单独审计时，可用 `python scripts/release_check.py --archive-only --archive 路径.tgz`。
+3. 审查并提交源文件，确保提交根目录含 `package.json`、`dsh/`、`locale/`、`skills/`、Python 包及运行入口。为这一提交创建与版本完全一致的标签，例如 `dsh-v1.0.1`。已发布的标签不要移动或复用。
+4. 在 GitHub 创建公开的正式 Release，选择该标签，写明改动并附上同次构建的插件包及对应 SHA-256。首次安装用户下载这个文件。已安装用户点更新时，插件会核对正式 Release 和该标签的清单，由 DSH 安装固定到完整提交的 Git 包。
+
+仅推送代码、只建标签、草稿与预发布都不会触发正式更新提醒。发布前还需确认 GitHub 上的提交与所发包一致，并验证 Git 安装能读取根目录的插件清单。发布脚本不会创建远程标签或发布版本。
 
 ## 上传 GitHub
 

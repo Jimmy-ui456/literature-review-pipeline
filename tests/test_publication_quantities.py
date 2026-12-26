@@ -8,6 +8,7 @@ from pathlib import Path
 from litsearch.evidence import (
     QuantitySignal,
     apply_review_decisions,
+    build_evidence_cards,
     classify_quantity_signal,
     review_template,
     write_review_bundle,
@@ -16,7 +17,6 @@ from litsearch.models import Record
 from litsearch.topics import load_topic
 
 
-SYNTHETIC_EVIDENCE_ID = "synthetic-quantity-fixture"
 COMPLETE_QUANTITATIVE_CONTEXT = {
     "product": "pantothenate", "host": "Escherichia coli", "strain": "not_reported",
     "intervention": "not_reported", "comparator": "not_reported", "cultivation": "not_reported",
@@ -31,19 +31,15 @@ def make_review(text: str, *, kind: str = "qualitative", context: dict | None = 
         title="Synthetic quantity gate fixture",
         doi="10.1234/synthetic-quantity-fixture",
         identity_status="verified",
+        verified_abstract="Synthetic test evidence only; not a scientific finding.",
     )
     record.relevance_status = "direct_candidate"
-    record.evidence = [{
-        "id": SYNTHETIC_EVIDENCE_ID,
-        "eligible": True,
-        "source_kind": "synthetic_fixture",
-        "quote": "Synthetic test evidence only; not a scientific finding.",
-    }]
+    build_evidence_cards(record, topic)
     payload = review_template([record], topic)
     claim = {
         "kind": kind,
         "text": text,
-        "evidence_ids": [SYNTHETIC_EVIDENCE_ID],
+        "evidence_ids": [record.evidence[0]["id"]],
     }
     if context is not None:
         claim["context"] = context
@@ -64,6 +60,33 @@ def apply_synthetic_review(topic, record, payload):
 
 
 class PublicationQuantityClassificationTests(unittest.TestCase):
+    def test_physical_measurements_cannot_enter_as_qualitative_statements(self):
+        for text in (
+            "光功率为3.2 mW。", "测得２　ｍＶ。", "The voltage was 5V.", "温度在20–30 °C。",
+            "温度为35 ± 1 ℃。", "谐振频率5 GHz。", "压强250 kPa。", "测得损耗3.5 dB。",
+            "脉冲时长12 ms。", "面积为0.5 cm²。", "The length was 2.5 km.",
+            "峰值为−4.2 dBm。", "测得3.1 μW。", "带宽为.5 MHz。", "时长为200 fs。",
+            "The power was 1.2 × 10^3 W.", "实测范围是 10 到 12 毫秒。", "波长为 500 纳米。",
+            "强度降低了 .25%。", "样品的体积为 2.0 mL。",
+        ):
+            with self.subTest(text=text):
+                self.assertIs(classify_quantity_signal(text), QuantitySignal.QUANTITATIVE)
+                topic, record, payload = make_review(text)
+                with self.assertRaisesRegex(ValueError, "必须标为quantitative"):
+                    apply_synthetic_review(topic, record, payload)
+                self.assertEqual(record.review_status, "pending")
+
+    def test_unknown_compounds_and_identifier_boundaries_stay_distinct(self):
+        for text in ("测得0.2 dB/km。", "测得12 μW/cm²。", "3 mW and 6 arbitrary units.",
+                     "The mass was 2 g.", "The signal was 10 mV and the rate was 9."):
+            with self.subTest(text=text):
+                self.assertIs(classify_quantity_signal(text), QuantitySignal.NEEDS_REVIEW)
+        for text in ("The A123mW device appeared in 2024.", "The 3 methods were compared.",
+                     "Two 12 msRNA entries were discussed.", "The V5V series was described.",
+                     "In 2024 we reviewed the field.", "We reviewed 5 studies on sensors."):
+            with self.subTest(text=text):
+                self.assertIs(classify_quantity_signal(text), QuantitySignal.NONE)
+
     def test_fullwidth_and_mixed_quantities_require_quantitative_review(self):
         for variants in (
             ("损失降至5%", "损失降至５％", "损失降至5％", "损失降至５%"),

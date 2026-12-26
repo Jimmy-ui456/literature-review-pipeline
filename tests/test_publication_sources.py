@@ -219,7 +219,7 @@ class PubMedPublicationMatrixTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         expected = {
             "title": "A comparison of yield < 5 and yield > 20 & notes &lt;",
-            "abstract": ("The first test gave p < 0.05; the second gave p > 0.20 & a 102 ratio. "
+            "abstract": ("The first test gave p < 0.05; the second gave p > 0.20 & a 10² ratio. "
                          "Follow-up used &gt; as a literal. Ordinary text."),
         }
         for field, value in expected.items():
@@ -312,11 +312,99 @@ class PubMedPublicationMatrixTests(unittest.TestCase):
         ])
 
 
+class InvalidPageTests(unittest.TestCase):
+    def test_invalid_search_ids_and_counts_never_trigger_efetch(self):
+        for response in (
+            {"idlist": "12", "count": "2"}, {"idlist": ["1", "1"], "count": "2"},
+            {"idlist": ["1,2"], "count": "1"}, {"idlist": ["2"], "count": False},
+            {"idlist": ["2"], "count": "0"}, {"idlist": [], "count": -1},
+            {"idlist": [], "count": "1"}, {"idlist": ["1", "2", "3"], "count": 3},
+            {"idlist": [True], "count": 1}, {"idlist": [], "count": 0, "error": "bad"},
+            {"idlist": ["１２"], "count": "1"}, {"idlist": []},
+            {"idlist": ["1"], "count": "1", "retstart": "10"},
+        ):
+            client = PubMedClient([], article_xml([("1", "one"), ("2", "two")]))
+            with self.subTest(response=response), patch.object(client, "get_json", return_value={"esearchresult": response}):
+                with self.assertRaisesRegex(ValueError, "PubMed search"):
+                    sources.fetch_pubmed(2, client=client, email="a@b.org", sleeper=lambda _: None)
+                self.assertFalse(client.posts)
+
+    def test_last_pubmed_page_checks_the_requested_offset(self):
+        client = PubMedClient(["3"], article_xml([("3", "three")]))
+        response = {"esearchresult": {"count": "3", "retstart": "2", "idlist": ["3"]}}
+        with patch.object(client, "get_json", return_value=response) as get_json:
+            result = sources.fetch_pubmed(2, client=client, start=2, email="a@b.org", sleeper=lambda _: None)
+        self.assertEqual([r.pmid for r in result], ["3"])
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(get_json.call_args.args[0]).query)["retstart"], ["2"])
+
+    def test_missing_count_with_valid_ids_is_never_reported_as_full_coverage(self):
+        client = PubMedClient(["1"], article_xml([("1", "one")]))
+        events = []
+        with patch.object(client, "get_json", return_value={"esearchresult": {"idlist": ["1"]}}):
+            result = sources.fetch_pubmed(2, client=client, email="a@b.org", events=events, sleeper=lambda _: None)
+        self.assertEqual([r.pmid for r in result], ["1"])
+        self.assertEqual(events[0].status, "truncated")
+        self.assertIn("available=unknown", events[0].message)
+
+    def test_europepmc_invalid_counts_or_errors_never_signal_success(self):
+        for payload in (
+                {"hitCount": True}, {"hitCount": False}, {"hitCount": 0.1}, {"hitCount": -1},
+                {"hitCount": 0, "error": "failed"}, {"hitCount": 0, "errorCode": "timeout"},
+                {"hitCount": 0, "errorMessage": "failed"}, {"hitCount": 0, "status": "error"},
+                {"hitCount": 1, "resultList": {"result": [{"id": [], "source": "MED", "title": "ok"}]}},
+                {"hitCount": 1, "resultList": {"result": [{"id": "1", "source": "MED", "title": "  "}]}},
+                {"hitCount": 1, "resultList": {"result": [{"id": True, "source": "MED", "title": "test"}]}},
+        ):
+            client = OpenAlexClient({"resultList": {"result": []}, **payload})
+            batches, events = [], []
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(ValueError, "Europe PMC"):
+                    sources.fetch_europepmc(2, client=client, topic=sources.load_topic(), events=events,
+                                             on_batch=batches.append, sleeper=lambda _: None)
+                self.assertFalse(batches)
+                self.assertFalse(any(event.status == "success" for event in events))
+
+    def test_conflicting_duplicate_pubmed_rows_are_not_silently_kept(self):
+        client = PubMedClient(["1"], article_xml([("1", "one"), ("1", "different")]))
+        saved = []
+        with self.assertRaises(ValueError):
+            sources.fetch_pubmed(1, client=client, email="a@b.org", on_batch=saved.extend, sleeper=lambda _: None)
+        self.assertTrue(saved)
+        self.assertTrue(all(r.processing_warnings for r in saved))
+
+
 class RealFetchCliIntegrationTests(unittest.TestCase):
     def args(self, root: Path):
         parser = build_parser(); args = parser.parse_args(["--out-dir", str(root / "output"), "--cache-dir", str(root / "cache"),
             "--pdf-dir", str(root / "pdfs"), "--skip-pdf-extraction", "--source", "pubmed", "--email", "a@b.org", "--pubmed-max", "2"])
         _validate_args(parser, args); return args
+
+    def test_partial_and_raw_replay_cannot_admit_unrequested_pubmed_rows(self):
+        client = PubMedClient(["1", "2"], article_xml([("1", "requested"), ("3", "unrequested")]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.args(root)
+            args.sources = ["pubmed", "europepmc"]
+            args.allow_partial_sources = True
+            with patch("litsearch.net.HttpClient.get_json", side_effect=client.get_json), \
+                 patch("litsearch.net.HttpClient.post_bytes", side_effect=client.post_bytes), \
+                 patch("litsearch.cli.fetch_europepmc", return_value=[]), \
+                 patch("socket.socket", side_effect=AssertionError("no network")):
+                run(args)
+            raw_path = root / "output/raw_records.json"
+            raw = json.loads(raw_path.read_text(encoding="utf-8"))
+            self.assertEqual([r["pmid"] for r in raw], ["1", "3"])
+            args.from_json = str(raw_path)
+            args.out_dir = str(root / "replay")
+            run(args)
+            for dirname in ("output", "replay"):
+                data = root / dirname
+                screened = json.loads((data / "all_screened_records.json").read_text(encoding="utf-8"))
+                self.assertEqual([r["pmid"] for r in screened], ["1"])
+                manifest = json.loads((data / "run_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["counts"]["source_quarantined"], 1)
+                self.assertEqual(manifest["status"], "completed_with_warnings")
+                self.assertEqual(manifest["counts"]["review_ready"], 0)
 
     def test_cli_uses_real_fetch_and_persists_exact_failure_audit(self):
         def get_json(_self, url, timeout=40):

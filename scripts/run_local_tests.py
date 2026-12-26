@@ -60,7 +60,7 @@ def main() -> int:
     problems = []
     if not pdf.is_file():
         problems.append(f"PDF fixture missing: {pdf}. Use --pdf or place the original PDF at {DEFAULT_PDF}.")
-    missing_modules = [name for name in ("pdfplumber", "reportlab", "pypdfium2", "PIL")
+    missing_modules = [name for name in ("pdfplumber", "reportlab", "pypdfium2", "PIL", "bibtexparser", "pylatexenc")
                        if importlib.util.find_spec(name) is None]
     if missing_modules:
         problems.append(f"Missing Python modules: {', '.join(missing_modules)}. Install the parsing and test extras.")

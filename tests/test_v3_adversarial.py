@@ -14,7 +14,7 @@ from litsearch.core import (classify_and_score, contains_term, extract_evidence,
                             merge_records, norm_doi, safe_pdf_name, title_key)
 from litsearch.evidence import apply_review_decisions, build_evidence_cards, review_template
 from litsearch.models import AuditEvent, Record
-from litsearch.net import NetworkError, _public_connection
+from litsearch.net import HttpClient, NetworkError, _public_connection
 from litsearch.outputs import _md_text, excel_safe
 from litsearch.pdfs import pdf_matches_record
 from litsearch.sources import fetch_europepmc
@@ -60,10 +60,269 @@ class RegistryClient:
 
 
 class IdentityTests(unittest.TestCase):
+    def test_a_registry_match_cannot_erase_a_conflict_in_the_source_batch(self):
+        for other in (Record(title=TITLE, volume="2", pmid="123"),
+                      Record(title="An unrelated study", pmid="123")):
+            for reverse in (False, True):
+                rows = [Record(title=TITLE, volume="1", pmid="123"), other]
+                records = merge_records(reversed(rows) if reverse else rows)
+                rec = next(row for row in records if row.title == TITLE)
+                self.assertTrue(rec.input_conflicts)
+                with tempfile.TemporaryDirectory() as d:
+                    source = Path(d) / "merged.json"
+                    source.write_text(json.dumps([rec.to_dict()]), encoding="utf-8")
+                    imported, = _load_records(source)
+                self.assertEqual(imported.input_conflicts, rec.input_conflicts)
+                self.verify(RegistryClient(), imported)
+                self.assertEqual(imported.identity_status, "metadata_conflict")
+                self.assertFalse(imported.verified_abstract)
+                self.assertEqual(imported.identity_checks[0]["source"], "input")
+                self.verify(RegistryClient(retract=True), imported)
+                self.assertEqual(imported.identity_status, "retracted")
+
+    def test_sparse_input_does_not_hide_contradictions_between_two_registries(self):
+        for change, field in (
+            ({"volume": "10"}, "volume"), ({"issue": "13"}, "issue"),
+            ({"page": "820-829"}, "pages"), ({"page": "820-838"}, "pages"),
+            ({"ISSN": ["2049-3630"]}, "ISSN"),
+            ({"ISSN": [], "container-title": ["Different Journal"]}, "journal"),
+            ({"page": "820–31"}, ""), ({"page": "820"}, ""),
+            ({"page": "&NA;"}, ""), ({"container-title": ["An alternate journal name"]}, ""),
+        ):
+            class Client(RegistryClient):
+                def get_json(self, url):
+                    response = super().get_json(url)
+                    if "api.crossref.org/works/" in url:
+                        response["message"].update({"volume": "1", "issue": "3", "page": "820-831",
+                                                    "ISSN": ["0378-5955"], "container-title": ["Journal"]}, **change)
+                    elif "resultList" in response:
+                        response["resultList"]["result"][0].update(
+                            pageInfo="820-831", journalInfo={"volume": "1", "issue": "3",
+                                "journal": {"title": "Journal", "issn": "0378-5955", "essn": "2095-5545"}})
+                    return response
+
+            for identifier in ({"doi": DOI}, {"pmid": "123"}):
+                with self.subTest(change=change, identifier=identifier):
+                    rec = self.verify(Client(), Record(title=TITLE, **identifier))
+                    self.assertEqual(rec.identity_status, "metadata_conflict" if field else "verified")
+                    if field:
+                        self.assertIn(field, rec.identity_checks[-1]["citation_conflicts"])
+                        self.assertEqual(rec.verified_abstract, "")
+                        build_evidence_cards(rec, load_topic())
+                        self.assertFalse(any(c["eligible"] for c in rec.evidence))
+
+    def test_supplied_electronic_locator_can_never_be_silently_replaced(self):
+        class Client(RegistryClient):
+            def get_json(self, url):
+                response = super().get_json(url)
+                if "api.crossref.org/works/" in url:
+                    response["message"]["article-number"] = "e525"
+                return response
+
+        for values, expected in (({"pages": "e526"}, "metadata_conflict"),
+                                 ({"article_number": "e526"}, "metadata_conflict"),
+                                 ({"pages": "E525"}, "verified"), ({"pages": "71-82"}, "verified")):
+            with self.subTest(values=values):
+                rec = self.verify(Client(), Record(title=TITLE, doi=DOI, **values))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual(rec.pages, values.get("pages", ""))
+
+    def test_doi_discovered_via_pmid_gets_checked_without_rewriting_the_review_key(self):
+        for switches, expected in (({}, "verified"), ({"retract": True}, "retracted"),
+                                   ({"correction": True}, "publication_update"),
+                                   ({"updates_fail": True}, "verified_updates_unknown")):
+            with self.subTest(expected=expected):
+                rec = Record(title=TITLE, pmid="123")
+                client = RegistryClient(**switches)
+                self.verify(client, rec)
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual((rec.doi, rec.pmid), ("", "123"))
+                self.assertEqual(rec.verified_abstract, ABSTRACT)
+                self.assertEqual([c["source"] for c in rec.identity_checks],
+                                 ["europepmc", "crossref", "crossref_updates"])
+                self.assertEqual(rec.identity_checks[-1]["checked_doi"], DOI)
+                self.assertEqual(client.calls, 3)
+                build_evidence_cards(rec, load_topic())
+                self.assertEqual(any(c["eligible"] for c in rec.evidence), expected == "verified")
+
+    def test_pmid_only_absent_and_malformed_doi_are_distinct(self):
+        for value, expected in ((None, "verified"), ("not-a-doi", "verified_updates_unknown"),
+                                (123, "verified_updates_unknown")):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                row = data["resultList"]["result"][0]
+                if value is None:
+                    row.pop("doi")
+                else:
+                    row["doi"] = value
+                return data
+
+            with self.subTest(value=value), patch.object(client, "get_json", lookup):
+                rec = self.verify(client, Record(title=TITLE, pmid="123"))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual(client.calls, 1)
+
+    def test_multiple_dois_for_one_pmid_require_resolution_before_more_requests(self):
+        client = RegistryClient()
+        get = client.get_json
+
+        def lookup(url):
+            data = get(url)
+            rows = data["resultList"]["result"]
+            rows.append({**rows[0], "doi": "10.1234/other"})
+            data["hitCount"] = 2
+            return data
+
+        with patch.object(client, "get_json", lookup):
+            rec = self.verify(client, Record(title=TITLE, pmid="123"))
+        self.assertEqual(rec.identity_status, "metadata_conflict")
+        self.assertEqual(client.calls, 1)
+
+    def test_malformed_or_incomplete_europe_pmc_matches_do_not_establish_identity(self):
+        for fields in ({"hitCount": False}, {"hitCount": "1"}, {"hitCount": 2},
+                       {"hitCount": 0}, {"hitCount": 101}, {"error": "service failure"}):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                return {**get(url), **fields}
+
+            with self.subTest(fields=fields), patch.object(client, "get_json", lookup):
+                rec = self.verify(client, Record(title=TITLE, pmid="123"))
+                self.assertEqual(rec.identity_status, "unverified")
+                self.assertFalse(rec.verified_abstract)
+                self.assertEqual(client.calls, 1)
+
+    def test_europe_pmc_correction_and_retraction_signals_block_release_even_without_doi(self):
+        for fields, expected in (
+            # NLM distinguishes the notice itself from the article being retracted.
+            ({"pubTypeList": {"pubType": ["Retraction Notice"]}}, "publication_update"),
+            ({"pubTypeList": {"pubType": ["Retracted Publication"]}}, "retracted"),
+            ({"pubTypeList": {"pubType": ["Published Erratum"]}}, "publication_update"),
+            ({"pubTypeList": {"pubType": ["Expression of Concern"]}}, "publication_update"),
+            ({"commentCorrectionList": {"commentCorrection": [{"type": "Erratum in"}]}}, "publication_update"),
+            ({"commentCorrectionList": {"commentCorrection": ["invalid"]}}, "verified_updates_unknown"),
+            ({"commentCorrectionList": {"commentCorrection": [{"type": ""}]}}, "verified_updates_unknown"),
+            ({"commentCorrectionList": {"commentCorrection": [{"type": "Preprint in"}]}}, "verified"),
+        ):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                row = data["resultList"]["result"][0]
+                row.pop("doi")
+                row.update(fields)
+                return data
+
+            with self.subTest(fields=fields), patch.object(client, "get_json", lookup):
+                rec = self.verify(client, Record(title=TITLE, pmid="123"))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertTrue(rec.identity_checks)
+
+    def test_epmc_link_direction_blocks_old_versions_without_retracting_the_notice(self):
+        from litsearch.topics import keyword_topic
+        topic = keyword_topic(["optical detector"])
+        for kind, expected in (
+            ("Retraction in", "retracted"), ("Retraction of", "publication_update"),
+            ("Retracted and republished in", "retracted"),
+            ("Retracted and republished from", "publication_update"),
+            ("Republished in", "publication_update"), ("Republished from", "publication_update"),
+            ("Update in", "publication_update"), ("Update of", "publication_update"),
+            ("Correction in", "publication_update"), ("Expression of concern for", "publication_update"),
+            ("Comment in", "verified"), ("Preprint of", "verified"),
+            ("New unknown relationship", "verified_updates_unknown"),
+        ):
+            item = {"id": "123", "source": "MED", "title": "Optical detector catalog",
+                    "abstractText": "The optical detector was fitted with a new lens.",
+                    "commentCorrectionList": {"commentCorrection": [
+                        {"type": kind, "source": "MED", "id": "876"},
+                        {"type": "Comment in", "source": "MED", "id": "800"}]}}
+            client = RegistryClient()
+            answer = {"hitCount": 1, "resultList": {"result": [item]}}
+            with self.subTest(kind=kind), patch.object(client, "get_json", return_value=answer):
+                rec = self.verify(client, Record(title=item["title"], pmid="123"))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual(rec.pmid, "123")
+                self.assertEqual(rec.identity_checks[0]["retracted_flag"], expected == "retracted")
+                if expected in ("retracted", "publication_update"):
+                    link, = rec.identity_checks[0]["publication_links"]
+                    self.assertEqual((link["type"], link["pmid"]), (kind, "876"))
+                else:
+                    self.assertNotIn("publication_links", rec.identity_checks[0])
+                classify_and_score(rec, topic)
+                build_evidence_cards(rec, topic)
+                if expected != "verified":
+                    self.assertFalse(any(c["eligible"] for c in rec.evidence))
+                    decision = review_template([rec], topic)
+                    decision["decisions"][0].update(decision="include", reviewer="Test", reason="Fixture")
+                    self.assertEqual(apply_review_decisions([rec], topic, payload=decision), [])
+                    self.assertEqual(rec.review_status, "blocked_identity")
+
+    def test_epmc_notice_pair_never_masks_a_separate_retraction_or_uses_non_med_pmids(self):
+        for reverse in (False, True):
+            links = [{"type": "Retraction of", "source": "MED", "id": "725"},
+                     {"type": "Retraction in", "source": "PPR", "id": "735"},
+                     {"type": "Erratum in", "source": "MED", "id": "not a number"}]
+            item = {"id": "123", "source": "MED", "title": "Optical detector catalog",
+                    "pubTypeList": {"pubType": ["Retraction Notice"]},
+                    "commentCorrectionList": {"commentCorrection": links[::-1] if reverse else links}}
+            client = RegistryClient()
+            answer = {"hitCount": 1, "resultList": {"result": [item]}}
+            with self.subTest(reverse=reverse), patch.object(client, "get_json", return_value=answer):
+                rec = self.verify(client, Record(title=item["title"], pmid="123"))
+                self.assertEqual(rec.identity_status, "retracted")
+                related = rec.identity_checks[0]["publication_links"]
+                self.assertCountEqual([link["pmid"] for link in related if link.get("pmid")], ["725"])
+
+    def test_crossref_error_envelope_cannot_be_a_successful_zero_update_check(self):
+        for envelope in ({"status": "error"}, {"status": False}, {"message-type": "work"},
+                         {"error": "service failure"}):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                response = get(url)
+                return {**response, **envelope} if "works?" in url else response
+
+            with self.subTest(envelope=envelope), patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "verified_updates_unknown")
+                self.assertEqual(next(c["status"] for c in rec.identity_checks if c["source"] == "crossref_updates"),
+                                 "unavailable")
+
     def test_typeset_subscript_does_not_create_false_title_conflict(self):
         a = Record(title="Microbial production of vitamin B5", doi=DOI)
         b = Record(title="Microbial production of vitamin B (5)", doi=DOI)
         self.assertEqual(_metadata_conflicts(a, b), [])
+
+    def test_crossref_wrapped_subscript_and_entities_are_rendered_before_review(self):
+        from litsearch.evidence import _reference_fields
+        client = RegistryClient()
+        lookup = client.get_json
+        title = "A MoS2 optical sensor"
+
+        def reply(url):
+            result = lookup(url)
+            if "api.crossref.org/works/" in url:
+                result["message"].update({"container-title": ["Sensors &amp; Measurements"],
+                                          "publisher": "R&amp;D Press",
+                                          "title": ["A MoS\n    <sub>2</sub>\n    optical sensor"]})
+            elif "europepmc" in url:
+                result["resultList"]["result"][0]["title"] = title
+            return result
+
+        with patch.object(client, "get_json", reply):
+            row = self.verify(client, Record(title, doi=DOI, journal="Sensors & Measurements"))
+            self.assertEqual(row.identity_status, "verified")
+            reference = _reference_fields(row)
+            self.assertEqual(reference["journal"], "Sensors & Measurements")
+            self.assertEqual(reference["publisher"], "R&D Press")
+            for wrong in ("A MoS3 optical sensor", "A MoS 2 optical sensor"):
+                self.assertEqual(self.verify(client, Record(wrong, doi=DOI)).identity_status, "metadata_conflict")
 
     def test_online_print_year_difference_requires_explicit_dates(self):
         a = Record(title=TITLE, doi=DOI, year="2024")
@@ -74,6 +333,56 @@ class IdentityTests(unittest.TestCase):
 
     def test_deposit_and_index_dates_are_not_publication_dates(self):
         self.assertEqual(_publication_years({"created": {"date-parts": [[2024]]}, "firstIndexDate": "2024-01-01"}), set())
+
+    def test_publication_dates_validate_precision_and_their_source(self):
+        self.assertEqual(_publication_years({"published": {"date-parts": [[2020]]},
+                                            "issued": {"date-parts": [[2020, 2, 29]]},
+                                            "published-print": {"date-parts": [[2021, 3]]},
+                                            "published-online": {"date-parts": [[2019, 12, 2]]},
+                                            "pubYear": "1998"}, "crossref"), {"2019", "2020", "2021"})
+        self.assertEqual(_publication_years({"pubYear": "2025", "firstPublicationDate": "2024-02-29",
+                                            "issued": {"date-parts": [[1990]]},
+                                            "journalInfo": {"yearOfPublication": 2025}}, "europepmc"),
+                         {"2024", "2025"})
+        for bad in ([], [None], [True], [1999, 0], [1999, 2, 29], [1999, 2, 3, 1], ["1999"], [10**20]):
+            self.assertEqual(_publication_years({"issued": {"date-parts": [bad]}}), set())
+        self.assertTrue(_metadata_conflicts(Record(title=TITLE, year="2022"), Record(title=TITLE), {"2023"}))
+
+    def test_invalid_primary_crossref_date_cannot_use_an_unchecked_year(self):
+        for field, expected in (({"date-parts": [[2025, 2, 28]]}, "verified"),
+                                ({"date-parts": [[None]]}, "verified"),
+                                ({"date-parts": [[2025, 2, 29]]}, "verified_updates_unknown"),
+                                (False, "verified_updates_unknown")):
+            class Dates(RegistryClient):
+                def get_json(self, url):
+                    data = super().get_json(url)
+                    if "api.crossref.org/works/" in url:
+                        data["message"]["published"] = field
+                    return data
+            with self.subTest(field=field):
+                self.assertEqual(self.verify(Dates()).identity_status, expected)
+
+    def test_malformed_or_foreign_dates_cannot_resolve_year_differences(self):
+        for epmc, cr in (
+            ({"firstPublicationDate": "2024-not-a-date"}, {"published-print": {"date-parts": [[2024, 13]]}}),
+            ({"electronicPublicationDate": "2024-02-30"}, {"published-online": {"date-parts": [[2024, True]]}}),
+            ({"issued": {"date-parts": [[2024]]}}, {"firstPublicationDate": "2024-01-01"}),
+            ({"journalInfo": {"printPublicationDate": "2024-03-01"}},
+             {"published-print": {"date-parts": [[2024, 3], [2025]]}}),
+        ):
+            class BadDates(RegistryClient):
+                def get_json(self, url):
+                    data = super().get_json(url)
+                    if "resultList" in data:
+                        data["resultList"]["result"][0].update(epmc)
+                    elif "api.crossref.org/works/" in url:
+                        data["message"].update(cr)
+                    return data
+            with self.subTest(epmc=epmc, cr=cr):
+                rec = self.verify(BadDates(), Record(title=TITLE, doi=DOI, year="2024"))
+                self.assertEqual(rec.identity_status, "metadata_conflict")
+                build_evidence_cards(rec, load_topic())
+                self.assertFalse(any(c["eligible"] for c in rec.evidence))
 
     def verify(self, client: RegistryClient, record: Record | None = None) -> Record:
         rec = record or Record(title=TITLE, doi=DOI, year="2025", authors=["A Smith"])
@@ -105,8 +414,164 @@ class IdentityTests(unittest.TestCase):
     def test_correction_requires_manual_resolution(self):
         self.assertEqual(self.verify(RegistryClient(correction=True)).identity_status, "publication_update")
 
+    def test_notice_delimiters_cannot_disappear_in_normalized_registry_title(self):
+        for marked, plain in (("Fiber report [Withdrawn]", "Fiber report withdrawn"),
+                              ("撤稿声明：光纤报告", "撤稿声明 光纤报告")):
+            with self.subTest(title=marked):
+                rec = self.verify(RegistryClient(title=marked), Record(title=plain, doi=DOI))
+                self.assertEqual(rec.identity_status, "metadata_conflict")
+                self.assertFalse(rec.verified_abstract)
+                self.assertIn("通知标记", str(rec.identity_checks))
+
+    def test_direct_update_survives_empty_reverse_lookup_and_incomplete_title(self):
+        for title in ([TITLE], None):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if "api.crossref.org/works/" in url:
+                    data["message"].update({"title": title, "updated-by": [{"DOI": "10.1234/notice", "type": "correction"}]})
+                return data
+
+            with patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "publication_update")
+                direct = next(c for c in rec.identity_checks if c["source"] == "crossref")
+                self.assertEqual(direct["notice_dois"], ["10.1234/notice"])
+                self.assertEqual(direct["notice_types"], ["correction"])
+
     def test_update_service_failure_does_not_silently_clear_retraction_risk(self):
         self.assertEqual(self.verify(RegistryClient(updates_fail=True)).identity_status, "verified_updates_unknown")
+
+    def test_invalid_direct_notice_fields_cannot_be_cleared_by_a_valid_empty_reverse_check(self):
+        for fields, expected in (
+            ({"updated-by": {}}, "verified_updates_unknown"),
+            ({"updated-by": [None]}, "verified_updates_unknown"),
+            ({"updated-by": [{"type": ""}]}, "verified_updates_unknown"),
+            ({"update-to": False}, "verified_updates_unknown"),
+            ({"update-to": [{"type": "retraction"}]}, "publication_update"),
+            ({"updated-by": [{"type": "retraction"}]}, "retracted"),
+            ({"DOI": "10.0000/another"}, "metadata_conflict"),
+            ({"updated-by": [], "update-to": []}, "verified"),
+        ):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if "api.crossref.org/works/" in url:
+                    data["message"].update(fields)
+                return data
+
+            with self.subTest(fields=fields), patch.object(client, "get_json", lookup):
+                self.assertEqual(self.verify(client).identity_status, expected)
+
+    def test_a_broken_author_field_never_hides_a_retraction_in_a_later_row(self):
+        for first in (True, False):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if "resultList" in data:
+                    row, = data["resultList"]["result"]
+                    bad = {**row, "authorList": "invalid"}
+                    notice = {**row, "pubTypeList": {"pubType": ["Retracted Publication"]}}
+                    data["hitCount"] = 2
+                    data["resultList"]["result"] = [bad, notice] if first else [row, {**notice, **{"authorList": "invalid"}}]
+                return data
+
+            with self.subTest(first=first), patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "retracted")
+                self.assertTrue(any(c.get("retracted_flag") for c in rec.identity_checks))
+
+    def test_conflicting_med_ids_for_one_doi_do_not_select_an_abstract_by_response_order(self):
+        for reverse in (False, True):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if "resultList" in data:
+                    row, = data["resultList"]["result"]
+                    rows = [row, {**row, "id": "456", "abstractText": "A different abstract."}]
+                    data["hitCount"] = 2
+                    data["resultList"]["result"] = rows[::-1] if reverse else rows
+                return data
+
+            with self.subTest(reverse=reverse), patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "metadata_conflict")
+                self.assertFalse(rec.verified_abstract)
+                self.assertTrue(any(c.get("pmids") == ["123", "456"] for c in rec.identity_checks))
+
+    def test_another_registry_match_cannot_clear_an_incomplete_notice_source(self):
+        for failure in ("epmc_count", "epmc_nonrecord", "epmc_bad_id", "epmc_missing_source",
+                        "epmc_timeout", "epmc_no_exact_match", "crossref_error", "crossref_truncated"):
+            client = RegistryClient()
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if "api.crossref.org/works/" in url:
+                    if failure == "crossref_error":
+                        data["status"] = "error"
+                        data["message"]["updated-by"] = [{"type": "retraction", "DOI": "10.1234/notice"}]
+                    if failure == "crossref_truncated":
+                        raise NetworkError("partial", category="incomplete_response")
+                if "resultList" in data:
+                    row, = data["resultList"]["result"]
+                    if failure in {"epmc_count", "epmc_nonrecord"}:
+                        row["pubTypeList"] = {"pubType": ["Retracted Publication"]}
+                        data["hitCount"] = 2
+                        if failure == "epmc_nonrecord":
+                            data["resultList"]["result"].append(None)
+                    if failure == "epmc_bad_id":
+                        row["id"] = "not a PMID"
+                    if failure == "epmc_missing_source":
+                        row.pop("source")
+                    if failure == "epmc_timeout":
+                        raise NetworkError("timeout", category="timeout")
+                    if failure == "epmc_no_exact_match":
+                        row["doi"] = "10.1234/unrelated"
+                return data
+
+            with self.subTest(failure=failure), patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "verified_updates_unknown")
+                self.assertTrue(any(c["source"] == "crossref_updates" and c["status"] == "checked"
+                                    for c in rec.identity_checks))
+                self.assertTrue(any(c["status"] == "unavailable" for c in rec.identity_checks))
+                build_evidence_cards(rec, load_topic())
+                self.assertFalse(any(card["eligible"] for card in rec.evidence))
+
+    def test_conflicting_registry_abstracts_never_use_response_order(self):
+        for extra, status in (({}, "verified"), ({"abstractText": ""}, "verified"),
+                              ({"abstractText": "Different text."}, "metadata_conflict"),
+                              ({"id": "PPR56", "source": "PPR", "abstractText": "Preprint text."},
+                               "metadata_conflict")):
+            for reverse in (False, True):
+                client = RegistryClient()
+                get = client.get_json
+
+                def lookup(url):
+                    data = get(url)
+                    if "resultList" in data:
+                        item, = data["resultList"]["result"]
+                        rows = [item, {**item, **extra}]
+                        data.update(hitCount=2, resultList={"result": rows[::-1] if reverse else rows})
+                    return data
+
+                with self.subTest(extra=extra, reverse=reverse), patch.object(client, "get_json", lookup):
+                    rec = self.verify(client)
+                    self.assertEqual(rec.identity_status, status)
+                    self.assertEqual(rec.verified_abstract, ABSTRACT if status == "verified" else "")
+                    if status == "metadata_conflict":
+                        conflict, = [c for c in rec.identity_checks if c["status"] == "conflict"]
+                        self.assertEqual(len(conflict["abstract_sha256"]), 2)
+                        self.assertNotIn(extra["abstractText"], str(conflict))
 
     def test_malformed_reverse_updates_cannot_reach_review_ready(self):
         class Client(RegistryClient):
@@ -121,6 +586,9 @@ class IdentityTests(unittest.TestCase):
 
         retraction = {"update-to": [{"DOI": DOI, "type": "retraction"}]}
         invalid_messages = [
+            {"total-results": 0, "items": [], "errorMessage": "temporary failure"},
+            {"total-results": 0, "items": [], "updated-by": [{"DOI": DOI, "type": "correction"}]},
+            {"total-results": 0, "items": [], **retraction},
             {"total-results": "unknown", "items": []},
             {"total-results": "0", "items": []},
             {"total-results": True, "items": []},
@@ -130,6 +598,11 @@ class IdentityTests(unittest.TestCase):
             {"total-results": 1, "items": ["not a notice"]},
             {"total-results": 1, "items": [{"update-to": "invalid"}]},
             {"total-results": 1, "items": [{"update-to": ["invalid"]}]},
+            {"total-results": 1, "items": [{}]},
+            {"total-results": 1, "items": [{"update-to": []}]},
+            {"total-results": 1, "items": [{"update-to": [{}]}]},
+            {"total-results": 1, "items": [{"update-to": [{"DOI": DOI, "type": None}]}]},
+            {"total-results": 1, "items": [{"update-to": [{"DOI": "10.1234/different", "type": "correction"}]}]},
         ]
         topic = load_topic()
         for message in invalid_messages:
@@ -153,6 +626,145 @@ class IdentityTests(unittest.TestCase):
                 self.assertEqual(apply_review_decisions([rec], topic, path), [])
                 self.assertEqual(rec.review_status, "blocked_identity")
 
+    def test_notices_keep_correct_doi_and_type_pairs_for_the_requested_work_only(self):
+        client = RegistryClient()
+        get = client.get_json
+        orphan = {"type": "expression_of_concern"}
+        z = {"DOI": "10.1234/z", "type": "correction"}
+        a = {"DOI": "10.1234/a", "type": "retraction"}
+
+        def lookup(url):
+            data = get(url)
+            if "works?" in url:
+                data["message"] = {"total-results": 2, "items": [
+                    {"DOI": "10.1234/z", "update-to": [
+                        {"DOI": DOI, "type": "correction"}, {"DOI": DOI, "type": "correction"},
+                        {"DOI": "10.1234/unrelated", "type": "retraction"}]},
+                    {"DOI": "10.1234/a", "update-to": [{"DOI": DOI, "type": "retraction"}]},
+                ]}
+            elif "works/" in url:
+                data["message"]["updated-by"] = [z, z, orphan, a]
+            return data
+
+        with patch.object(client, "get_json", lookup):
+            rec = self.verify(client)
+        self.assertEqual(rec.identity_status, "retracted")
+        direct, reverse = rec.identity_checks[:2]
+        expected = [{"doi": a["DOI"], "type": a["type"]}, {"doi": z["DOI"], "type": z["type"]}]
+        self.assertCountEqual(direct["notice_pairs"], expected + [{"doi": "", "type": orphan["type"]}])
+        self.assertCountEqual(reverse["notice_pairs"], expected)
+        self.assertEqual(reverse["notice_count"], 2)
+
+    def test_registry_errors_cannot_turn_plausible_counts_into_verification(self):
+        for endpoint, source in (("works?", "crossref_updates"), ("works/", "crossref"), ("europepmc", "europepmc")):
+            for error in ({"errorCode": "timeout"}, {"errorMessage": "service busy"},
+                          {"errors": ["incomplete"]}, {"status": "error"}):
+                client = RegistryClient()
+                get = client.get_json
+
+                def lookup(url):
+                    if endpoint not in url:
+                        return get(url)
+                    data = {"hitCount": 0, "resultList": {"result": []}} if endpoint == "europepmc" else get(url)
+                    return {**data, **error}
+
+                with self.subTest(source=source, error=error), patch.object(client, "get_json", lookup):
+                    rec = self.verify(client)
+                    self.assertEqual(rec.identity_status, "verified_updates_unknown")
+                    check, = [item for item in rec.identity_checks if item["source"] == source]
+                    self.assertEqual(check["status"], "unavailable")
+                    self.assertNotIn("service busy", check["reason"])
+
+    def test_inner_registry_errors_and_misplaced_notices_are_not_clean_results(self):
+        errors = [{"errorCode": "timeout"}, {"errorMessage": "service busy"},
+                  {"error": "retry"}, {"errors": ["incomplete"]}, {"status": "failure"}]
+        notice = [{"DOI": DOI, "type": "retraction"}]
+        for endpoint, source in (("works?", "crossref_updates"), ("works/", "crossref"),
+                                 ("europepmc", "europepmc")):
+            fields = (({"updated-by": notice}, {"update-to": notice}, {"items": notice})
+                      if endpoint != "europepmc" else ({"result": notice}, {"commentCorrectionList": notice}))
+            cases = [("inner", x) for x in errors] + [("outer", x) for x in fields]
+            if endpoint == "europepmc":
+                cases += [("inner", {"commentCorrectionList": notice}), ("item", errors[1])]
+            for layer, delta in cases:
+                client = RegistryClient()
+                get = client.get_json
+
+                def lookup(url):
+                    data = get(url)
+                    if endpoint not in url:
+                        return data
+                    if endpoint == "europepmc" and layer != "item":
+                        data = {"hitCount": 0, "resultList": {"result": []}}
+                    part = data["resultList" if endpoint == "europepmc" else "message"]
+                    if layer == "outer":
+                        part = data
+                    elif layer == "item":
+                        part = part["result"][0]
+                    part.update(delta)
+                    return data
+
+                with self.subTest(source=source, layer=layer, field=next(iter(delta))), \
+                        patch.object(client, "get_json", lookup):
+                    rec = self.verify(client)
+                    self.assertEqual(rec.identity_status, "verified_updates_unknown")
+                    check, = [c for c in rec.identity_checks if c["source"] == source]
+                    self.assertEqual((check["status"], check["failure_category"]), ("unavailable", "invalid_response"))
+                    self.assertNotIn("service busy", str(rec.identity_checks))
+
+    def test_a_failed_inner_notice_list_blocks_approval_without_hiding_a_known_retraction(self):
+        for container, key in (("commentCorrectionList", "commentCorrection"), ("pubTypeList", "pubType")):
+            for retract in (False, True):
+                client = RegistryClient()
+                get = client.get_json
+
+                def lookup(url):
+                    data = get(url)
+                    if "europepmc" in url:
+                        item = data["resultList"]["result"][0]
+                        signal = {"type": "Retraction in"} if key == "commentCorrection" else "Retracted Publication"
+                        item[container] = {key: [signal] if retract else [], "errorMessage": "private error"}
+                    return data
+
+                with self.subTest(container=container, retract=retract), patch.object(client, "get_json", lookup):
+                    rec = self.verify(client)
+                    self.assertEqual(rec.identity_status, "retracted" if retract else "verified_updates_unknown")
+                    self.assertFalse(rec.identity_checks[-1]["notice_fields_complete"])
+                    self.assertNotIn("private error", str(rec.identity_checks))
+
+    def test_partial_responses_preserve_a_linked_retraction_without_reporting_success(self):
+        for endpoint, source in (("works?", "crossref_updates"), ("works/", "crossref"),
+                                 ("europepmc", "europepmc")):
+            client = RegistryClient(retract=endpoint == "works?")
+            get = client.get_json
+
+            def lookup(url):
+                data = get(url)
+                if endpoint not in url:
+                    return data
+                result = data["resultList" if endpoint == "europepmc" else "message"]
+                result["error"] = "incomplete payload"
+                if endpoint == "works/":
+                    result["updated-by"] = [{"DOI": "10.1234/notice", "type": "retraction"}]
+                elif endpoint == "works?":
+                    result["items"][0]["DOI"] = "10.1234/notice"
+                else:
+                    result["result"][0]["commentCorrectionList"] = {
+                        "commentCorrection": [{"type": "Retraction in", "id": "356", "source": "MED"}]}
+                return data
+
+            with self.subTest(endpoint=endpoint), patch.object(client, "get_json", lookup):
+                rec = self.verify(client)
+                self.assertEqual(rec.identity_status, "retracted")
+                check, = [c for c in rec.identity_checks if c["source"] == source]
+                self.assertEqual(check["status"], "unavailable")
+                if endpoint == "europepmc":
+                    self.assertEqual(check["publication_links"][0]["pmid"], "356")
+                    self.assertFalse(rec.verified_abstract)
+                else:
+                    self.assertEqual(check["notice_dois"], ["10.1234/notice"])
+                self.assertNotIn("incomplete payload", str(rec.identity_checks))
+
     def test_valid_reverse_updates_preserve_existing_decisions(self):
         for options, expected in (({}, "verified"), ({"retract": True}, "retracted"),
                                   ({"correction": True}, "publication_update")):
@@ -160,6 +772,60 @@ class IdentityTests(unittest.TestCase):
                 rec = self.verify(RegistryClient(**options))
                 self.assertEqual(rec.identity_status, expected)
                 self.assertEqual(next(c for c in rec.identity_checks if c["source"] == "crossref_updates")["status"], "checked")
+
+    def test_reverse_update_targets_distinguish_literal_percent_from_url_encoding(self):
+        target = "10.1234/part%23b"
+        for attached, expected in (("https://doi.org/10.1234/part%2523B", "retracted"),
+                                   ("https://doi.org/10.1234/part%23B", "verified_updates_unknown"),
+                                   ("10.1234/part#b", "verified_updates_unknown")):
+            client = RegistryClient()
+            seen = []
+
+            def lookup(url):
+                seen.append(url)
+                if "works?" in url:
+                    return {"message": {"total-results": 1, "items": [
+                        {"DOI": "10.1234/notice", "update-to": [{"DOI": attached, "type": "retraction"}]}]}}
+                if "works/" in url:
+                    return {"message": {"DOI": target, "title": ["Synthetic optical instruments"]}}
+                return {"hitCount": 0, "resultList": {"result": []}}
+
+            with self.subTest(attached=attached), patch.object(client, "get_json", lookup):
+                rec = self.verify(client, Record(title="Synthetic optical instruments", doi=target))
+                self.assertEqual(rec.identity_status, expected)
+                self.assertEqual(len(seen), 3)
+                self.assertTrue(all("part%2523b" in url for url in seen))
+                self.assertEqual(rec.identity_checks[1]["checked_doi"], target)
+
+    def test_crossref_zero_notices_over_incomplete_transport_are_not_verification(self):
+        from tests.test_net import FakeResponse
+
+        for mode in ("206", "truncated", "complete"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                registry = RegistryClient()
+
+                class Opener:
+                    def open(self, request, timeout):
+                        url = request.full_url
+                        body = json.dumps(registry.get_json(url)).encode()
+                        response = FakeResponse(body, url=url, content_length=len(body))
+                        if "api.crossref.org/works?" in url:
+                            if mode == "206":
+                                response.status = 206
+                            elif mode == "truncated":
+                                response.headers["Content-Length"] = str(len(body) + 1)
+                        return response
+
+                client = HttpClient(email="", retries=0, opener=Opener(), sleeper=lambda s: None)
+                store = MetadataStore(Path(directory), client)
+                row = Record(title=TITLE, doi=DOI, year="2025", authors=["A Smith"])
+                verify_record(row, store)
+                complete = mode == "complete"
+                self.assertEqual(row.identity_status, "verified" if complete else "verified_updates_unknown")
+                self.assertEqual(any("api.crossref.org/works?" in json.loads(p.read_bytes())["url"]
+                                     for p in Path(directory).rglob("*.json")), complete)
+                build_evidence_cards(row, load_topic())
+                self.assertEqual(any(c["eligible"] for c in row.evidence), complete)
 
     def test_year_mismatch_is_not_silently_overwritten(self):
         self.assertEqual(self.verify(RegistryClient(), Record(title=TITLE, doi=DOI, year="1995")).identity_status, "metadata_conflict")
@@ -273,6 +939,17 @@ class TopicAndDedupTests(unittest.TestCase):
 
 
 class ReviewGateTests(unittest.TestCase):
+    def test_existing_verified_label_cannot_override_a_later_input_conflict(self):
+        from litsearch.models import IDENTIFIER_CONFLICT, MERGED_CITATION_CONFLICT
+
+        for restriction in (IDENTIFIER_CONFLICT, MERGED_CITATION_CONFLICT):
+            self.rec.processing_warnings = [restriction]
+            self.assertFalse(apply_review_decisions([self.rec], self.topic, payload=self.payload))
+            self.assertEqual(self.rec.review_status, "blocked_identity")
+            build_evidence_cards(self.rec, self.topic)
+            self.assertTrue(self.rec.evidence)
+            self.assertFalse(any(card["eligible"] for card in self.rec.evidence))
+
     def setUp(self):
         self.topic = load_topic()
         self.rec = Record(title=TITLE, doi=DOI, identity_status="verified", verified_abstract=ABSTRACT)

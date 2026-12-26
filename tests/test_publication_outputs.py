@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from litsearch.evidence import apply_review_decisions, review_template, write_review_bundle
+from litsearch.evidence import apply_review_decisions, build_evidence_cards, review_template, write_review_bundle
 from litsearch.models import Record
 from litsearch.topics import load_topic
 
@@ -18,26 +18,10 @@ CONTEXT_FIELDS = (
 )
 
 
-def _synthetic_card(index: int) -> dict:
-    return {
-        "id": f"SYNTHETIC_EVIDENCE_{index}",
-        "eligible": True,
-        "source_kind": f"synthetic_source_kind_{index}",
-        "page_hint": index + 3,
-        "pages": [index + 3, index + 5],
-        "section": f"SYNTHETIC_SECTION_{index}",
-        "start": index * 100 + 1,
-        "end": index * 100 + 60,
-        "quote": f"SYNTHETIC_SOURCE_QUOTE_{index}; this is a fixture, not a scientific finding.",
-        "warning": f"SYNTHETIC_WARNING_{index}: fixture warning only.",
-        "pdf_sha256": f"synthetic-pdf-hash-{index}",
-        "material_grade": f"SYNTHETIC_EVIDENCE_{index}_MATERIAL_GRADE",
-        "comparability": f"SYNTHETIC_EVIDENCE_{index}_COMPARABILITY",
-    }
-
-
 def _markdown_literal(value: str) -> str:
-    return value.replace("_", r"\_")
+    for char in "_()[]":
+        value = value.replace(char, "\\" + char)
+    return value
 
 
 def _markdown_claim_block(markdown: str, index: int) -> str:
@@ -52,16 +36,26 @@ def _approved_fixture():
         title="=SYNTHETIC_TITLE",
         doi="10.1234/synthetic-publication-output",
         identity_status="verified",
+        verified_abstract="SYNTHETIC_SOURCE_QUOTE_1 is a test fixture for the abstract.",
+        pdf_identity_status="matched",
+        pdf_sha256="d" * 64,
+        results_pages=[4, 6],
+        results_excerpt="SYNTHETIC_SOURCE_QUOTE_2 extends across two [[PAGE 6]] fixture pages.",
     )
     included.relevance_status = "direct_candidate"
-    included.evidence = [_synthetic_card(1), _synthetic_card(2)]
+    build_evidence_cards(included, topic)
+    first, second = (card["id"] for card in included.evidence)
+    for index, card in enumerate(included.evidence, 1):
+        card["material_grade"] = f"SYNTHETIC_EVIDENCE_{index}_MATERIAL_GRADE"
+        card["comparability"] = f"SYNTHETIC_EVIDENCE_{index}_COMPARABILITY"
     pending = Record(
         title="SYNTHETIC_PENDING_ONLY_TITLE",
         doi="10.1234/synthetic-pending-only",
         identity_status="verified",
+        verified_abstract="SYNTHETIC_SOURCE_QUOTE_3 is a pending abstract fixture.",
     )
     pending.relevance_status = "direct_candidate"
-    pending.evidence = [_synthetic_card(3)]
+    build_evidence_cards(pending, topic)
 
     payload = review_template([included, pending], topic)
     context = {field: f"SYNTHETIC_CONTEXT_{field.upper()}" for field in CONTEXT_FIELDS}
@@ -84,14 +78,14 @@ def _approved_fixture():
                 "kind": "quantitative",
                 "text": "Synthetic titer was 12 g/L.",
                 "context": context,
-                "evidence_ids": ["SYNTHETIC_EVIDENCE_1", "SYNTHETIC_EVIDENCE_2"],
+                "evidence_ids": [first, second],
                 "material_grade": "SYNTHETIC_CLAIM_1_MATERIAL_GRADE",
                 "comparability": "SYNTHETIC_CLAIM_1_COMPARABILITY",
             },
             {
                 "kind": "qualitative",
                 "text": "=SYNTHETIC_FORMULA_CLAIM\nline|segment <tag>",
-                "evidence_ids": ["SYNTHETIC_EVIDENCE_2"],
+                "evidence_ids": [second],
                 "material_grade": "SYNTHETIC_CLAIM_2_MATERIAL_GRADE",
                 "comparability": "SYNTHETIC_CLAIM_2_COMPARABILITY",
             },
@@ -99,7 +93,7 @@ def _approved_fixture():
                 "kind": "qualitative",
                 "text": "SYNTHETIC_NULL_CONTEXT_CLAIM",
                 "context": None,
-                "evidence_ids": ["SYNTHETIC_EVIDENCE_2"],
+                "evidence_ids": [second],
                 "material_grade": "SYNTHETIC_CLAIM_3_MATERIAL_GRADE",
                 "comparability": "SYNTHETIC_CLAIM_3_COMPARABILITY",
             },
@@ -107,7 +101,7 @@ def _approved_fixture():
                 "kind": "qualitative",
                 "text": "SYNTHETIC_EMPTY_CONTEXT_CLAIM",
                 "context": {},
-                "evidence_ids": ["SYNTHETIC_EVIDENCE_1"],
+                "evidence_ids": [first],
                 "material_grade": "SYNTHETIC_CLAIM_4_MATERIAL_GRADE",
                 "comparability": "SYNTHETIC_CLAIM_4_COMPARABILITY",
             },
@@ -118,7 +112,7 @@ def _approved_fixture():
                     "comparability": "SYNTHETIC_PARTIAL_COMPARABILITY_SENTINEL",
                     "extra_field": "SYNTHETIC_PARTIAL_EXTRA_SENTINEL",
                 },
-                "evidence_ids": ["SYNTHETIC_EVIDENCE_1"],
+                "evidence_ids": [first],
                 "material_grade": "SYNTHETIC_CLAIM_5_MATERIAL_GRADE",
                 "comparability": "SYNTHETIC_CLAIM_5_COMPARABILITY",
             },
@@ -184,15 +178,14 @@ class PublicationOutputFidelityTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(rows[0]["evidence_json"]), quantitative["evidence"])
         self.assertEqual(json.loads(rows[0]["source_kinds_json"]), [
-            "synthetic_source_kind_1", "synthetic_source_kind_2",
+            "verified_abstract", "pdf_results",
         ])
-        self.assertEqual(json.loads(rows[0]["evidence_ids_json"]), [
-            "SYNTHETIC_EVIDENCE_1", "SYNTHETIC_EVIDENCE_2",
-        ])
+        self.assertEqual(json.loads(rows[0]["evidence_ids_json"]), [c["id"] for c in records[0].evidence])
+        self.assertEqual(quantitative["evidence"][1]["pages"], [4, 6])
         for card in quantitative["evidence"]:
             for value in (
                 card["id"], card["source_kind"], card["section"], card["quote"], card["warning"],
-                str(card["page_hint"]), str(card["start"]), str(card["end"]),
+                "page_hint=" + json.dumps(card["page_hint"]), f"start={card['start']}", f"end={card['end']}",
             ):
                 self.assertIn(_markdown_literal(value), markdown)
 
@@ -240,7 +233,7 @@ class PublicationOutputFidelityTests(unittest.TestCase):
                     self.assertIn(f"- evidence.{field}: {_markdown_literal(value)}", claim_block)
                     self.assertNotIn(f"- claim.{field}: {_markdown_literal(value)}", claim_block)
             for other_index in (1, 2):
-                if f"SYNTHETIC_EVIDENCE_{other_index}" not in expected_ids:
+                if records[0].evidence[other_index - 1]["id"] not in expected_ids:
                     for field in ("material_grade", "comparability"):
                         value = f"SYNTHETIC_EVIDENCE_{other_index}_{field.upper()}"
                         self.assertNotIn(f"- evidence.{field}: {_markdown_literal(value)}", claim_block)

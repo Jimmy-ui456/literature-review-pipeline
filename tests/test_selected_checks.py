@@ -1,0 +1,495 @@
+"""End-to-end consent boundaries for checking a few results of a public search."""
+from __future__ import annotations
+
+import csv
+import json
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from litsearch import public_search as search, search_assistant as window, selected_checks as checks
+from litsearch.net import NetworkError
+from scripts.run_synthetic_demo import network_blocked
+from tests.test_discovery import FakeClient, article, crossref_page, page
+
+
+def read(path: Path):
+    return json.loads(path.read_bytes())
+
+
+def sample(n: int, doi=True):
+    return article(str(1000 + n), f"Photonic fiber sample {n} in waveguides",
+                   **({"doi": f"10.1234/fiber-{n}"} if doi else {}))
+
+
+def registry(url, *, timeout):
+    assert timeout == 20
+    parts = urlsplit(url)
+    if parts.hostname == "www.ebi.ac.uk":
+        query = parse_qs(parts.query)["query"][0]
+        n = int(query.split("-")[-1][:-1]) if query.startswith("DOI:") else int(query.split(":")[1].split()[0]) - 1000
+        return page(rows=[sample(n)])
+    if parts.hostname != "api.crossref.org":
+        raise AssertionError(url)
+    if parts.query:
+        return crossref_page()
+    row = sample(int(parts.path.split("-")[-1]))
+    return {"message": {"DOI": row["doi"], "title": [row["title"]]}}
+
+
+class SelectedCheckTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.enterContext(network_blocked())
+        self.enterContext(patch.object(search, "MIN_INTERVAL", 0))
+        self.original = self.search([sample(n, n != 7) for n in range(1, 8)])
+        self.book = checks.catalog(self.original.directory)
+
+    def search(self, rows):
+        client = FakeClient(lambda _: page(rows=rows))
+        with patch.object(search, "HttpClient", return_value=client):
+            return search.run(search.prepare("photonic fiber", crossref=False), self.root, online=True)
+
+    def choose(self, n):
+        return self.book.select([next(c.number for c in self.book.choices if c.pmid == str(1000 + n))])
+
+    def detail(self, result):
+        content = result.report.read_text(encoding="utf-8")
+        self.assertIn('href="selected_review.html"', content)
+        path = result.report.parent / "selected_review.html"
+        manifest = read(path.parent / "run_manifest.json")
+        self.assertEqual(manifest["selected_checks"]["detail"], path.name)
+        page = path.read_text(encoding="utf-8")
+        self.assertIn('href="review_overview.html"', page)
+        self.assertIn("default-src 'none'", page)
+        self.assertNotIn("<script", page.lower())
+        self.assertNotIn(str(self.root), page)
+        self.assertNotRegex(page, r"""(?i)\b(?:href|src)\s*=\s*["'](?:https?:|file:|//)""")
+        return page
+
+    def test_self_contained_detail_shows_only_selection_and_no_abstract_or_private_diagnostics(self):
+        selected = self.book.select([self.choose(n).choices[0].number for n in (1, 2)])
+
+        def handler(url, **kwargs):
+            result = registry(url, **kwargs)
+            if "www.ebi.ac.uk" in url:
+                result["resultList"]["result"][0]["abstractText"] = "PRIVATE_ABSTRACT in waveguides"
+            if "fiber-2" in url and "/works/" in url:
+                raise NetworkError("PRIVATE_ERROR " + str(self.root), status=503)
+            return result
+
+        result, _, rows = self.verify(selected, handler)
+        document = self.detail(result)
+        self.assertEqual(document.count("<article "), 2)
+        for row in rows:
+            self.assertIn(row["题名"], document)
+            self.assertIn(row["核验结果"], document)
+        for excluded in ("fiber-3", "sample 3", "PRIVATE_ABSTRACT", "PRIVATE_ERROR"):
+            self.assertNotIn(excluded, document)
+        self.assertIn("HTTP 503", document)
+        self.assertIn("仍需人工复核", document)
+        self.assertNotIn("waveguides", result.report.read_text(encoding="utf8"))
+        replay = search.run(search.from_folder(self.original.directory), self.root)
+        self.assertFalse((replay.report.parent / "selected_review.html").exists())
+
+    def verify(self, selection, handler=registry, **options):
+        client = MagicMock()
+        client.get_json.side_effect = handler
+        with patch.object(search, "HttpClient", return_value=client) as make:
+            result = checks.run(selection, self.root, online=True, **options)
+        make.assert_called_once_with(email="", retries=0, allow_redirects=False)
+        client.request.assert_not_called()
+        urls = [a.args[0] for a in client.get_json.call_args_list]
+        self.assertEqual(len(urls), len(set(urls)))
+        self.assertTrue(set(urls) <= selection.outgoing().keys())
+        self.assertEqual(result.network, len(urls))
+        screen = result.report.parent
+        manifest = read(screen / "run_manifest.json")
+        self.assertEqual(manifest["metadata_cache"]["network"], len(urls))
+        self.assertEqual(manifest["selected_checks"]["requests"], len(urls))
+        self.assertEqual(manifest["counts"]["review_ready"], 0)
+        self.assertEqual(read(screen / "review_ready.json"), [])
+        self.assertIn("selected_checks.csv", result.report.read_text(encoding="utf8"))
+        with (screen / "selected_checks.csv").open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), len(selection.choices))
+        return result, urls, rows
+
+    def test_search_is_preserved_and_only_chosen_ids_are_submitted(self):
+        before = {p: p.read_bytes() for p in self.original.directory.rglob("*") if p.is_file()}
+        selected = self.choose(2)
+        preview = selected.preview()
+        for s in ("10.1234/fiber-2", "1002", "www.ebi.ac.uk", "api.crossref.org", "4 次"):
+            self.assertIn(s, preview)
+        for s in ("10.1234/fiber-1", "1001", "waveguides", str(self.root)):
+            self.assertNotIn(s, preview)
+        result, urls, rows = self.verify(selected)
+        self.assertEqual((result.checked, result.total, len(urls)), (1, 1, 3))
+        self.assertTrue(all("fiber-2" in u and "waveguides" not in u for u in urls))
+        self.assertEqual(rows[0]["身份核验"], "verified")
+        self.assertEqual(rows[0]["核查DOI"], "10.1234/fiber-2")
+        records = read(result.report.parent / "all_screened_records.json")
+        self.assertEqual(len(records), 7)
+        self.assertEqual([r["pmid"] for r in records if r["identity_checks"]], ["1002"])
+        self.assertEqual({r["identity_status"] for r in records if r["pmid"] != "1002"}, {"unverified"})
+        self.assertEqual({r["review_status"] for r in records}, {"pending"})
+        self.assertEqual(before, {p: p.read_bytes() for p in self.original.directory.rglob("*") if p.is_file()})
+        # A normal replay of the new directory still has no implicit network or trust.
+        replay = search.run(search.from_folder(result.directory), self.root)
+        self.assertNotIn("selected_checks.csv", replay.report.read_text(encoding="utf8"))
+        self.assertTrue(all(r["identity_status"] == "unverified"
+                            for r in read(replay.report.parent / "all_screened_records.json")))
+
+    def test_no_second_provider_for_doi_discovered_via_pmid(self):
+        selected = self.choose(7)
+        self.assertNotIn("api.crossref.org", selected.preview())
+        result, urls, rows = self.verify(selected)
+        self.assertEqual(len(urls), 1)
+        self.assertIn("EXT_ID%3A1007", urls[0])
+        self.assertEqual((result.checked, rows[0]["身份核验"]), (0, "verified_updates_unknown"))
+        self.assertEqual(rows[0]["新发现未转发的DOI"], "10.1234/fiber-7")
+        self.assertFalse(rows[0]["核查DOI"])
+        self.assertIn("未发送", rows[0]["核验待查项"])
+
+    def test_missing_abstract_needs_selection_and_full_checks_before_becoming_a_candidate(self):
+        early = {**sample(2), "title": "A passive optical device"}
+        old = self.search([sample(1), early, {**sample(3), "title": "Missing another abstract"},
+                           {**sample(4), "title": "Has text", "abstractText": "Unrelated method"},
+                           {**sample(5), "title": "Supplementary material for a study"}])
+        before = {p: p.read_bytes() for p in old.directory.rglob("*") if p.is_file()}
+        book = checks.catalog(old.directory)
+        self.assertEqual({c.pmid for c in book.choices}, {"1001", "1002", "1003"})
+        chosen = book.select([next(c.number for c in book.choices if c.pmid == "1002")])
+        self.assertTrue(chosen.choices[0].abstract_gap)
+        with patch.object(search, "HttpClient", side_effect=AssertionError):
+            changed = replace(chosen.choices[0], abstract_gap=False)
+            with self.assertRaisesRegex(ValueError, "变化"):
+                checks.run(replace(chosen, choices=(changed,)), self.root, online=True)
+        self.assertIn("补查摘要", chosen.preview())
+        self.assertNotIn("passive", chosen.preview())
+        self.assertNotIn("photonic", chosen.preview())
+
+        def lookup(url, *, timeout):
+            if "ebi.ac.uk" in url:
+                return page(rows=[{**early, "abstractText": "A photonic fiber. PRIVATE_EXTRA."}])
+            if "?" not in url:
+                return {"message": {"DOI": early["doi"], "title": [early["title"]]}}
+            return crossref_page()
+
+        result, urls, rows = self.verify(chosen, lookup)
+        self.assertEqual(len(urls), 3)
+        self.assertEqual(rows[0]["保留为候选"], "是")
+        self.assertIn("补回", rows[0]["摘要补查"])
+        self.assertIn("补回", self.detail(result))
+        self.assertNotIn("PRIVATE_EXTRA", self.detail(result))
+        self.assertNotIn("PRIVATE_EXTRA", result.report.read_text(encoding="utf-8"))
+        self.assertEqual(before, {p: p.read_bytes() for p in old.directory.rglob("*") if p.is_file()})
+        folder = result.report.parent
+        kept = read(folder / "literature_records.json")
+        self.assertEqual({r["pmid"] for r in kept}, {"1001", "1002"})
+        returned = next(r for r in kept if r["pmid"] == "1002")
+        self.assertEqual(returned["abstract"], "")
+        self.assertIn("photonic fiber", returned["verified_abstract"])
+        self.assertEqual(returned["review_status"], "pending")
+        all_rows = read(folder / "all_screened_records.json")
+        self.assertEqual([r["pmid"] for r in all_rows if r["identity_checks"]], ["1002"])
+        self.assertEqual(read(folder / "run_manifest.json")["selected_checks"]["recovered"], 1)
+        self.assertEqual(read(folder / "run_manifest.json")["selected_checks"]["initial_retained"], 1)
+        self.assertIn("重放初筛保留 1 条", result.report.read_text(encoding="utf-8"))
+        self.assertEqual(read(folder / "run_manifest.json")["keyword_gaps"]["title_only"]["records"], 1)
+        replayed = search.run(search.from_folder(result.directory), self.root)
+        self.assertEqual([r["pmid"] for r in read(replayed.report.parent / "literature_records.json")], ["1001"])
+
+    def test_existing_updates_on_unselected_articles_are_not_lost_or_queried(self):
+        link = {"type": "Erratum in", "source": "MED", "id": "5678"}
+        noted = {**sample(2), "commentCorrectionList": {"commentCorrection": [link]}}
+        gap = {**noted, "title": "Other study with a notice", "id": "1003", "doi": "10.1234/other"}
+        old = self.search([sample(1), noted, gap])
+        book = checks.catalog(old.directory)
+        self.assertEqual({c.pmid for c in book.choices}, {"1001", "1002"})
+        result, urls, _ = self.verify(book.select([next(c.number for c in book.choices if c.pmid == "1001")]))
+        self.assertTrue(all("fiber-1" in u for u in urls))
+        initial = read(old.report.parent / "literature_records.json")
+        article = next(r for r in initial if r["pmid"] == "1002")
+        now = read(result.report.parent / "literature_records.json")
+        after = next(r for r in now if r["pmid"] == "1002")
+        self.assertEqual(article["identity_status"], "publication_update")
+        self.assertEqual(after["identity_status"], article["identity_status"])
+        self.assertEqual(after["source_notices"], article["source_notices"])
+        self.assertFalse(after["identity_checks"])
+        self.assertFalse(any(c["eligible"] for c in after["evidence"]))
+
+    def test_gap_lookup_blocks_invalid_updates_notice_conflict_unknown_and_nonmatching_text(self):
+        local = {**sample(2), "title": "Optical device"}
+        original = self.search([local])
+        book = checks.catalog(original.directory)
+        selected = book.select([book.choices[0].number])
+        for mode in ("unrelated", "missing", "count", "retracted", "different", "offline", "preprint"):
+            def handler(url, *, timeout):
+                if mode == "offline":
+                    raise NetworkError("test offline")
+                if "ebi.ac.uk" in url:
+                    abstract = {"unrelated": "Healthy match", "missing": ""}.get(mode, "photonic fiber")
+                    remote = {**local, "abstractText": abstract}
+                    if mode == "different":
+                        remote["title"] = "Mismatched paper"
+                    if mode == "preprint":
+                        remote["pubTypeList"] = {"pubType": ["Preprint"]}
+                    return page(rows=[remote])
+                if "?" not in url:
+                    return {"message": {"DOI": local["doi"], "title": [local["title"]]}}
+                if mode == "count":
+                    return crossref_page(count="unknown")
+                if mode == "retracted":
+                    return crossref_page(rows=[{"DOI": "10.1234/note", "update-to": [
+                        {"DOI": local["doi"], "type": "retraction"}]}])
+                return crossref_page()
+
+            with self.subTest(mode=mode):
+                result, _, rows = self.verify(selected, handler)
+                self.assertEqual(rows[0]["保留为候选"], "否")
+                self.assertTrue(rows[0]["摘要补查"])
+                self.assertEqual(read(result.report.parent / "literature_records.json"), [])
+                if mode == "count":
+                    self.assertEqual(rows[0]["身份核验"], "verified_updates_unknown")
+                    self.assertEqual(rows[0]["建议操作"], "补查撤稿和更正")
+                    self.assertIn("补查撤稿和更正", (result.report.parent / "review_queue.csv").read_text(encoding="utf-8"))
+                if mode == "retracted":
+                    self.assertEqual(rows[0]["身份核验"], "retracted")
+
+    def test_gap_and_regular_picks_in_one_request_keep_original_order_and_flags(self):
+        local = {**sample(2), "title": "Other device without an abstract"}
+        old = self.search([local, sample(3), sample(1)])
+        book = checks.catalog(old.directory)
+        choices = [c for c in book.choices if c.pmid in ("1002", "1003")]
+        selection = book.select([c.number for c in reversed(choices)])
+
+        def handler(url, *, timeout):
+            if "fiber-2" not in url:
+                return registry(url, timeout=timeout)
+            if "ebi.ac.uk" in url:
+                return page(rows=[{**local, "abstractText": "Use a photonic fiber."}])
+            if "?" in url:
+                return crossref_page()
+            return {"message": {"DOI": local["doi"], "title": [local["title"]]}}
+
+        result, urls, rows = self.verify(selection, handler)
+        self.assertEqual(len(urls), 6)
+        self.assertEqual([r["PMID"] for r in rows], [c.pmid for c in choices])
+        self.assertEqual([bool(r["摘要补查"]) for r in rows], [c.abstract_gap for c in choices])
+        manifest = read(result.report.parent / "run_manifest.json")
+        self.assertEqual(manifest["selected_checks"]["initial_retained"], 2)
+        self.assertEqual(manifest["selected_checks"]["recovered"], 1)
+        self.assertEqual(manifest["counts"]["identity_verified"], 2)
+        self.assertEqual(manifest["counts"]["retained"], 3)
+
+    def test_differing_byline_shows_the_affected_position_and_preserves_source_counts(self):
+        row = dict(sample(2), authorList={"author": [
+            {"fullName": "Li Y", "firstName": "Yi", "lastName": "Li"},
+            {"fullName": "Smith A", "firstName": "Ana", "lastName": "Smith"}]})
+        selected = checks.catalog(self.search([row]).directory).select([1])
+
+        def handler(url, **kwargs):
+            if "www.ebi.ac.uk" in url:
+                return page(rows=[row])
+            data = registry(url, **kwargs)
+            if "/works/" in url:
+                data["message"]["author"] = [{"family": "Li", "given": "Yi"}]
+            return data
+
+        result, _, rows = self.verify(selected, handler)
+        self.assertEqual(rows[0]["身份核验"], "metadata_conflict")
+        self.assertIn("作者不一致", rows[0]["核验待查项"])
+        report = result.report.read_text(encoding="utf8")
+        self.assertIn("第 2 位", report)
+        detail = self.detail(result)
+        self.assertIn("第 2 位", detail)
+        self.assertIn("第 2 位", rows[0]["下一步"])
+        self.assertIn("Smith A", detail)
+        self.assertIn("未列出这一位", detail)
+        self.assertIn("Crossref 署名 1 条", report)
+        self.assertIn("Europe PMC 署名 2 条", report)
+        with (result.report.parent / "selected_comparison.csv").open(encoding="utf-8-sig", newline="") as handle:
+            by_source = {r["来源"]: r["来源值"] for r in csv.DictReader(handle) if r["核对字段"] == "作者"}
+        self.assertEqual(by_source, {"Crossref": "Yi Li", "Europe PMC": "Li Y | Smith A"})
+
+    def test_show_original_year_and_both_release_dates_without_erasing_a_conflict(self):
+        row = dict(sample(2), pubYear="2025", electronicPublicationDate="2024-11-07",
+                   journalInfo={"printPublicationDate": "2025-03-01", "yearOfPublication": 2025})
+        source = self.search([row])
+        selected = checks.catalog(source.directory).select([1])
+        def handler(url, **kwargs):
+            if "www.ebi.ac.uk" in url:
+                return page(rows=[row])
+            data = registry(url, **kwargs)
+            if "/works/" in url:
+                data["message"].update({"published": {"date-parts": [[2024, 11, 7]]},
+                                        "published-online": {"date-parts": [[2024, 11, 7]]},
+                                        "published-print": {"date-parts": [[2025, 2, 31]]}})
+            return data
+        result, _, rows = self.verify(selected, handler)
+        self.assertEqual(rows[0]["身份核验"], "metadata_conflict")
+        self.assertIn("年份不一致", rows[0]["核验待查项"])
+        self.assertIn("在线发表", rows[0]["下一步"])
+        report = result.report.read_text(encoding="utf8")
+        self.assertIn("初筛年份 2025", report)
+        self.assertIn("Crossref 在线 2024-11-07", report)
+        self.assertIn("Europe PMC 在线 2024-11-07，纸刊 2025-03-01", report)
+        self.assertNotIn("2025-02-31", report)
+        detail = self.detail(result)
+        for text in ("在线发表", "2024-11-07", "纸刊出版", "2025-03-01", "年份不一致"):
+            self.assertIn(text, detail)
+        self.assertNotIn("2025-02-31", detail)
+        with (result.report.parent / "selected_comparison.csv").open(encoding="utf-8-sig", newline="") as handle:
+            by_source = {r["来源"]: r for r in csv.DictReader(handle)}
+        self.assertEqual(by_source["Crossref"]["初筛值"], "2025")
+        self.assertEqual(by_source["Crossref"]["来源值"], "2024")
+        self.assertEqual(by_source["Crossref"]["来源纸刊日期"], "")
+        self.assertEqual(by_source["Europe PMC"]["来源纸刊日期"], "2025-03-01")
+
+    def test_comparison_escapes_markup_and_formulas_and_reports_title_and_journal(self):
+        row = dict(sample(3), journalInfo={"journal": {"title": "Index label"}})
+        selected = checks.catalog(self.search([row]).directory).select([1])
+        def handler(url, **kwargs):
+            data = registry(url, **kwargs)
+            if "/works/" in url:
+                data["message"].update({"title": ["=1+1"], "container-title": ["Other <script>title</script>"]})
+            return data
+        result, _, rows = self.verify(selected, handler)
+        self.assertIn("题名、刊名不一致", rows[0]["核验待查项"])
+        self.assertIn("刊名", rows[0]["下一步"])
+        self.assertIn("题名", rows[0]["下一步"])
+        report = result.report.read_text(encoding="utf8")
+        self.assertNotIn("<script>", report)
+        self.assertIn("selected_comparison.csv", report)
+        self.assertIn("初筛刊名 Index label", report)
+        detail = self.detail(result)
+        self.assertIn("&lt;script&gt;title&lt;/script&gt;", detail)
+        self.assertIn("=1+1", detail)
+        with (result.report.parent / "selected_comparison.csv").open(encoding="utf-8-sig", newline="") as handle:
+            details = list(csv.DictReader(handle))
+        self.assertEqual({d["核对字段"] for d in details}, {"题名", "刊名"})
+        self.assertTrue(any(d["来源值"] == "'=1+1" for d in details))
+
+    def test_zero_notices_retraction_correction_invalid_response_and_mismatch_are_distinct(self):
+        for mode, expected in (("zero", "verified"), ("retraction", "retracted"),
+                               ("correction", "publication_update"), ("broken", "verified_updates_unknown"),
+                               ("mismatch", "metadata_conflict")):
+            def handler(url, **kwargs):
+                if "/works?" in url:
+                    if mode == "broken":
+                        return crossref_page(count="unknown")
+                    if mode in ("correction", "retraction"):
+                        return crossref_page([{"DOI": "10.1234/notice", "update-to": [
+                            {"DOI": "10.1234/fiber-1", "type": mode}]}])
+                if mode == "mismatch" and "/works/" in url:
+                    return {"message": {"DOI": "10.1234/other", "title": ["Different work"]}}
+                return registry(url, **kwargs)
+            with self.subTest(mode=mode):
+                result, _, rows = self.verify(self.choose(1), handler)
+                self.assertEqual(rows[0]["身份核验"], expected)
+                self.assertEqual(result.checked, int(expected == "verified"))
+                detail = self.detail(result)
+                if mode in ("correction", "retraction"):
+                    self.assertIn("10.1234/notice", rows[0]["更新通知DOI"])
+                    self.assertIn("10.1234/notice", detail)
+                if mode == "broken":
+                    self.assertIn("返回内容异常", rows[0]["核验待查项"])
+                    self.assertIn("反向查询未完成", detail)
+                    self.assertNotIn("反向查询返回 0 条", detail)
+                if mode == "zero":
+                    self.assertIn("反向查询返回 0 条", detail)
+
+    def test_selection_limits_explicit_consent_and_unchanged_input(self):
+        for numbers in ((), (1, 1), (False,), (True,), (1.0,), (-1,), (9999,), range(1, 7)):
+            with self.subTest(numbers=numbers), self.assertRaises(ValueError):
+                self.book.select(numbers)
+        selection = self.choose(1)
+        with patch.object(search, "HttpClient", side_effect=AssertionError):
+            for online in (None, "true", 1, False):
+                with self.assertRaises(ValueError):
+                    checks.run(selection, self.root, online=online)
+            with self.assertRaises(ValueError):
+                checks.run(selection, self.original.directory, online=True)
+            with self.assertRaises(ValueError):
+                changed = replace(selection.choices[0], doi="10.1234/other")
+                checks.run(replace(selection, choices=(changed,)), self.root, online=True)
+            file = self.original.directory / "capture" / "discovery.json"
+            raw = file.read_bytes()
+            file.write_bytes(raw + b"\n")
+            with self.assertRaises(ValueError):
+                checks.run(selection, self.root, online=True)
+            file.write_bytes(raw)
+            (file.parent / "response_0001.json").write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                checks.run(selection, self.root, online=True)
+        self.assertEqual(list(self.root.iterdir()), [self.original.directory])
+
+    def test_candidate_change_on_replay_stops_before_network(self):
+        real = checks._choices
+        def changed(merged, candidates, notices):
+            if calls.call_count > 1:
+                for rec in merged:
+                    rec.title = "Changed after confirmation"
+            return real(merged, candidates, notices)
+        with patch.object(checks, "_choices", side_effect=changed) as calls, \
+                patch.object(search, "HttpClient") as make:
+            with self.assertRaisesRegex(ValueError, "变化"):
+                checks.run(self.choose(3), self.root, online=True)
+        make.return_value.get_json.assert_not_called()
+
+    def test_cancel_and_provider_pause_do_not_generate_phantom_requests(self):
+        selected = self.book.select([1, 2, 3])
+        stop = Event()
+        stop.set()
+        result, urls, _ = self.verify(selected, cancelled=stop)
+        self.assertEqual((result.network, urls), (0, []))
+        stop.clear()
+        def stopping(url, **kwargs):
+            stop.set()
+            return registry(url, **kwargs)
+        result, urls, rows = self.verify(selected, stopping, cancelled=stop)
+        self.assertEqual(len(urls), 1)
+        self.assertEqual(result.checked, 0)
+        self.assertTrue(all("已停止" in row["核验待查项"] for row in rows))
+        def paused(url, **kwargs):
+            if "api.crossref.org" in url:
+                raise NetworkError("busy", status=429)
+            return registry(url, **kwargs)
+        result, urls, rows = self.verify(selected, paused)
+        self.assertEqual(sum("api.crossref.org" in u for u in urls), 1)
+        self.assertEqual(sum("www.ebi.ac.uk" in u for u in urls), 3)
+        self.assertIn("暂停", result.message)
+        self.assertTrue(all(row["身份核验"] == "verified_updates_unknown" for row in rows))
+
+    def test_decline_never_submits_the_verification(self):
+        form = MagicMock()
+        form.job = None
+        form.parent.get.return_value = str(self.root)
+        with patch.object(window, "_confirm", return_value=False):
+            window.SearchWindow._submit(form, self.choose(1), True)
+        form.worker.submit.assert_not_called()
+
+    def test_unconfirmed_endpoint_is_never_sent(self):
+        query = self.choose(1)
+        with patch.object(search, "HttpClient") as make:
+            client = search.ConfirmedClient(query.outgoing(), Event(), lambda _: None)
+            for url in ("https://api.crossref.org/works/10.1234%2Fother", "https://example.org/"):
+                with self.assertRaises(NetworkError):
+                    client.get_json(url)
+            make.return_value.get_json.assert_not_called()
+            first = next(iter(query.outgoing()))
+            client.get_json(first)
+            with self.assertRaises(NetworkError):
+                client.get_json(first)
+            self.assertEqual((client.attempts, make.return_value.get_json.call_count), (1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -56,6 +56,20 @@ PUBMED_XML = b"""<?xml version="1.0"?>
 
 
 class SourceConfigurationTests(unittest.TestCase):
+    def test_nested_service_errors_do_not_mean_no_results(self):
+        from litsearch.sources import _openalex_batch, _pubmed_search_page
+        from unittest.mock import Mock
+        for error in ({"errorCode": "503"}, {"status": "error"}, {"errors": ["busy"]}):
+            with self.subTest(error=error):
+                client = Mock()
+                client.get_json.return_value = {"hitCount": 0, "resultList": {"result": [], **error}}
+                with self.assertRaisesRegex(ValueError, "Europe PMC"):
+                    fetch_europepmc(1, client=client, topic=load_topic(), events=[])
+                with self.assertRaisesRegex(ValueError, "OpenAlex"):
+                    _openalex_batch({"results": [], "meta": {"count": 0, **error}}, 1)
+                with self.assertRaisesRegex(ValueError, "PubMed"):
+                    _pubmed_search_page({"esearchresult": {"count": "0", "idlist": [], **error}}, 1, 0)
+
     def test_europepmc_checks_all_unique_ids_on_the_budget_boundary(self) -> None:
         class Client(FakeSourceClient):
             def __init__(self, total: int) -> None:

@@ -40,7 +40,7 @@ class FakeClient:
         return Response(self.responses[url], "application/pdf", url + "?redirect=1", 200)
 
 
-def fake_extract(path, max_pages=80):
+def fake_extract(path, max_pages=80, *, for_identity=False, expected_record=None):
     content = path if isinstance(path, bytes) else Path(path).read_bytes()
     if b"CORRUPT" in content:
         return ""
@@ -103,7 +103,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
                 (library / safe_pdf_name(rec)).write_bytes(fake_pdf(b"CORRUPT"))
                 with patch("litsearch.pdfs.extract_text_from_pdf", side_effect=fake_extract) as extract:
                     events = enrich_from_pdfs([rec], offline_pdf_dir=library)
-                extract.assert_called_once_with(body, max_pages=80)
+                extract.assert_called_once_with(body, max_pages=80, for_identity=True, expected_record=rec)
                 self.assertEqual(Path(rec.pdf_file), old)
                 self.assertEqual(rec.pdf_sha256, hashlib.sha256(body).hexdigest())
                 self.assertEqual([(event.status, Path(event.url)) for event in events], [("success", old)])
@@ -147,7 +147,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
                               encoding="utf-8")
             with patch("litsearch.pdfs.extract_text_from_pdf", side_effect=fake_extract) as extract:
                 events = enrich_from_pdfs([rec], offline_pdf_dir=library)
-            extract.assert_called_once_with(candidate.read_bytes(), max_pages=80)
+            extract.assert_called_once_with(candidate.read_bytes(), max_pages=80, for_identity=True, expected_record=rec)
             self.assertEqual(Path(rec.pdf_file), candidate)
             self.assertEqual([(event.status, Path(event.url)) for event in events],
                              [("rejected", outside), ("success", candidate)])
@@ -398,6 +398,19 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
             if card["quote"] in old_ids:
                 self.assertEqual(card["id"], old_ids[card["quote"]])
 
+    def test_printed_page_delimiter_cannot_assert_a_physical_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "body.pdf"
+            path.write_bytes(fake_pdf(b"BODY"))
+            for marker in ("[[PAGE 12]]", "［［PAGE　８］］", "[[PAGE " + "1" * 4500 + "]]"):
+                rec = Record(title=TITLE, doi=DOI, pdf_file=str(path), identity_status="verified")
+                page = SimpleNamespace(extract_text=lambda: RIGHT_TEXT + "\n" + marker)
+                with patch("pypdf.PdfReader", return_value=SimpleNamespace(pages=[page])):
+                    events = enrich_from_pdfs([rec])
+                self.assertEqual((rec.results_excerpt, rec.results_pages, rec.pdf_sha256), ("", [], ""))
+                self.assertNotEqual(rec.pdf_identity_status, "matched")
+                self.assertIn("页码标记冲突", events[0].message)
+
     def test_results_pages_preserve_existing_section_selection(self):
         front_matter, results = RIGHT_TEXT.split("\nResults\n", 1)
         second_result = "The production rate increased during fermentation."
@@ -490,6 +503,18 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
         rec = Record(title=TITLE, doi=doi)
         self.assertTrue(pdf_matches_record(rec, f"{TITLE}\n(https://doi.org/{doi})."))
         self.assertFalse(pdf_matches_record(rec, f"{TITLE}\n(https://doi.org/{doi}-v2)."))
+
+    def test_doi_display_text_and_link_path_use_different_escape_rules(self):
+        for doi, other in (("10.1234/a%23b", "10.1234/a#b"), ("10.1234/Δ", "10.1234/δ"),
+                           ("10.1234/a%ff", "10.1234/a%fe"), ("10.1234/a&copy;b", "10.1234/a©b")):
+            rec = Record(title=TITLE, doi=doi)
+            self.assertTrue(pdf_matches_record(rec, f"{TITLE}\n{doi}"))
+            self.assertFalse(pdf_matches_record(rec, f"{TITLE}\n{other}"))
+        rec = Record(title=TITLE, doi="10.1234/a%23b")
+        self.assertTrue(pdf_matches_record(rec, f"{TITLE}\nhttps://doi.org/10.1234/a%2523b."))
+        self.assertFalse(pdf_matches_record(rec, f"{TITLE}\nhttps://doi.org/10.1234/a%23b"))
+        self.assertFalse(pdf_matches_record(Record(title=TITLE, doi="10.1234/a-b"),
+                                            f"{TITLE}\nhttps://doi.org/10.1234/a–b"))
 
     def test_encoded_url_path_punctuation_is_part_of_the_doi(self):
         doi = "10.1234/material-study"

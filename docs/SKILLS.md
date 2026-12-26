@@ -8,6 +8,8 @@
 | literature-research | 使用 $literature-research 检索目标文献并用种子论文补漏 | litsearch / litsearch.discovery |
 | paper-data-extraction | 使用 $paper-data-extraction 提取论文表格并保留单位和条件 | litsearch.document_parse |
 
+在 DeepSeek Harness 中使用时，见[原生插件安装、更新和本地同步](DEEPSEEK_HARNESS.md)。下方安装器用于 Codex。
+
 ## 安装
 
 在本仓库克隆根目录，先选择用于执行的 Python 3.10+ 独立环境：

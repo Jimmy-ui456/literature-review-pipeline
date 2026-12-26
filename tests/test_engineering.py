@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from litsearch.engineering import (CONTEXT, audit_report, canonical_url, digest, load_protocol,
                                   main, quantity_hints, search_crossref, text_digest)
@@ -102,6 +103,34 @@ class EngineeringAuditTests(unittest.TestCase):
         self.assertEqual(a["quantity_checks"][0]["status"], "mechanical_checks_complete")
         self.assertFalse(a["scientific_approval"])
 
+    def test_audit_hashes_describe_the_text_inputs_that_were_checked(self):
+        claims = self.ledger()
+        expected = audit_report(self.doc, self.catalog, self.protocol, claims)
+
+        def save_new_versions(line):
+            for path in (self.doc, self.catalog, claims):
+                path.write_bytes(b"updated")
+            return quantity_hints(line)
+
+        with patch("litsearch.engineering.quantity_hints", save_new_versions):
+            self.assertEqual(audit_report(self.doc, self.catalog, self.protocol, claims), expected)
+
+    def test_ledger_for_new_version_cannot_validate_already_read_draft(self):
+        old = self.doc.read_bytes()
+        new = old + b"another paragraph"
+        self.doc.write_bytes(new)
+        claims = self.ledger()
+        self.doc.write_bytes(old)
+        original = Path.open
+
+        def open_input(path, *args, **kwargs):
+            if path == claims:
+                self.doc.write_bytes(new)
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_input), self.assertRaisesRegex(ValueError, "stale"):
+            audit_report(self.doc, self.catalog, self.protocol, claims)
+
     def test_changed_document_invalidates_claim_ledger(self):
         p = self.ledger()
         self.doc.write_text(self.doc.read_text(encoding="utf-8") + "new paragraph", encoding="utf-8")
@@ -121,6 +150,23 @@ class EngineeringAuditTests(unittest.TestCase):
         p.write_text(json.dumps(d), encoding="utf-8")
         a = audit_report(self.doc, self.catalog, self.protocol, p)
         self.assertIn("context_value_or_unit_not_in_quote", a["quantity_checks"][0]["issues"])
+
+    def test_snapshot_digest_and_quote_use_the_same_bytes(self):
+        ledger = self.ledger()
+        snapshot = self.root / "source.txt"
+        read = Path.read_bytes
+
+        def replace_after_read(path):
+            data = read(path)
+            if path == snapshot:
+                snapshot.write_bytes(b"New version")
+            return data
+
+        with patch.object(Path, "read_bytes", replace_after_read):
+            report = audit_report(self.doc, self.catalog, self.protocol, ledger)
+        self.assertEqual(report["quantity_checks"][0]["issues"], [])
+        renewed = audit_report(self.doc, self.catalog, self.protocol, ledger)
+        self.assertIn("source_snapshot_missing_or_changed", renewed["quantity_checks"][0]["issues"])
 
     def test_bibliographic_access_cannot_support_experimental_numbers(self):
         self.source["access_level"] = "bibliographic"
@@ -151,6 +197,23 @@ class EngineeringAuditTests(unittest.TestCase):
                             "[2] Nanomaterials https://example.org/source", encoding="utf-8")
         a = audit_report(self.doc, self.catalog, self.protocol)
         self.assertEqual(a["duplicate_groups"], [["1", "2"]])
+
+    def test_legacy_doi_not_truncated_at_angle_brackets_in_reference(self):
+        from urllib.parse import quote
+        name = "10.1234/0000-0000(199911)2:3<123::AID-TEST>3.0.CO;2-Z"
+        self.source["doi"] = name
+        self.write_catalog()
+        self.doc.write_text("Data [1][2][3]\n参考文献\n"
+                            f"[1] Nanomaterials DOI {name}\n"
+                            f"[2] Nanomaterials https://doi.org/{quote(name, safe='/')}.\n"
+                            f"[3] Nanomaterials DOI {name[:-1]}B\n", encoding="utf-8")
+        a = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertEqual([r["source_ids"] for r in a["references"]], [["s1"], ["s1"], []])
+        self.assertEqual(a["duplicate_groups"], [["1", "2"]])
+        self.source["doi"] = name.split("<")[0]
+        self.write_catalog()
+        again = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertTrue(all(not ref["source_ids"] for ref in again["references"]))
 
     def test_soft_wrapped_hyperlinks_can_match_catalog(self):
         self.doc.write_text("Data [1]\n参考文献\n[1] Nanomaterials https:/\u200b/example.org/source", encoding="utf-8")
@@ -192,6 +255,24 @@ class EngineeringSearchTests(unittest.TestCase):
             result = search_crossref(p, PagesClient(pages), Path(td), budget, 2)
             raws = sorted(x.name for x in Path(td).glob("raw_*.json"))
             return result, raws
+
+    def test_unknown_crossref_year_is_blank(self):
+        page = crossref_page([1, 2], 2)
+        for item, year in zip(page["message"]["items"], (None, 2020)):
+            item["issued"] = {"date-parts": [[year]]}
+        with tempfile.TemporaryDirectory() as td:
+            search_crossref({"facets": load_protocol("wet_etch")["facets"][:1]}, PagesClient([page]), Path(td), 2, 2)
+            rows = json.loads((Path(td) / "raw_records.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["year"] for row in rows], ["", "2020"])
+
+    def test_repeat_crossref_result_keeps_update_from_the_later_copy(self):
+        page = crossref_page([1, 1], 2)
+        page["message"]["items"][1]["updated-by"] = [{"type": "correction", "DOI": "10.1234/NOTICE"}]
+        with tempfile.TemporaryDirectory() as td:
+            search_crossref({"facets": load_protocol("wet_etch")["facets"][:1]}, PagesClient([page]), Path(td), 2, 2)
+            row, = json.loads((Path(td) / "raw_records.json").read_text(encoding="utf-8"))
+            self.assertEqual(row["source_notices"], [{"source": "crossref", "relation": "updated-by",
+                                                       "type": "correction", "doi": "10.1234/notice"}])
 
     def test_budget_truncation_is_explicit(self):
         r, _ = self.search([crossref_page([1, 2], 100), crossref_page([3], 100)])
@@ -240,6 +321,8 @@ class EngineeringSearchTests(unittest.TestCase):
             self.assertEqual(first["order"], ["desc"])
             self.assertEqual(second["offset"], ["2"])
             self.assertNotIn("cursor", first)
+            saved = json.loads((Path(td) / "raw_records.json").read_bytes())
+            self.assertEqual(saved, [Record.from_dict(row).to_dict() for row in saved])
 
 
 if __name__ == "__main__":

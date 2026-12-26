@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
+import io
 import json
 import os
 import re
 import uuid
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import fields
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable, Iterator, TextIO
 
 from .core import subsection_summary_cn
-from .models import AuditEvent, Record
+from .jsonio import MAX_INPUT_JSON_BYTES, loads, read_bounded
+from .models import SOURCE_QUARANTINE, AuditEvent, Record
+from .source_notices import distinct_links
 
 
 TABLE_HEADERS = [
@@ -28,6 +35,9 @@ TABLE_HEADERS = [
     "筛选理由",
     "可靠性与参考价值",
 ]
+_KEYWORD_LABELS = {"方法策略与对应成果": "证据核对提示", "产品": "检索主题",
+                   "产量核对状态（非自动结论）": "数值核对状态"}
+KEYWORD_TABLE_HEADERS = [_KEYWORD_LABELS.get(label, label) for label in TABLE_HEADERS]
 
 
 def excel_safe(value: Any) -> Any:
@@ -42,18 +52,185 @@ def excel_safe(value: Any) -> Any:
     return value
 
 
-def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+@contextmanager
+def _atomic_text_writer(path: Path, *, encoding: str = "utf-8", newline: str | None = None) -> Iterator[TextIO]:
     temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.part")
-    temporary.write_text(text, encoding=encoding)
-    os.replace(temporary, path)
+    handle = temporary.open("x", encoding=encoding, newline=newline)
+    try:
+        with handle:
+            yield handle
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    with _atomic_text_writer(path, encoding=encoding) as handle:
+        handle.write(text)
+
+
+_RECORD_FIELDS = tuple(field.name for field in fields(Record))
+
+
+def _row_batches(rows: Iterable[dict]) -> Iterator[list[dict]]:
+    """Bound both ordinary rows and nested cards per pretty-printed block."""
+    batch, weight = [], 0
+    for row in rows:
+        size = len(row.get("evidence", ())) + len(row.get("cards", ()))
+        if batch and (len(batch) >= 128 or weight + size > 256):
+            yield batch
+            batch, weight = [], 0
+        batch.append(row)
+        weight += size
+    if batch:
+        yield batch
+
+
+def _write_json_array(path: Path, rows: Iterable[dict], *, newline: bool = False) -> None:
+    """Keep original whitespace and atomic replacement without one giant JSON string."""
+    with _atomic_text_writer(path) as handle:
+        handle.write("[")
+        started = False
+        for batch in _row_batches(rows):
+            handle.write(",\n" if started else "\n")
+            block = json.dumps(batch, ensure_ascii=False, indent=2, allow_nan=False)
+            handle.write(block[2:-2])  # Omit only the outer "[\n" and "\n]".
+            started = True
+        handle.write("\n]" if started else "]")
+        if newline:
+            handle.write("\n")
 
 
 def write_records_json(path: Path, records: list[Record]) -> None:
+    """Stream bounded blocks in the original pretty-printed JSON format."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(
-        path,
-        json.dumps([record.to_dict() for record in records], ensure_ascii=False, indent=2) + "\n",
-    )
+    rows = ({name: getattr(record, name) for name in _RECORD_FIELDS} for record in records)
+    _write_json_array(path, rows, newline=True)
+
+
+def checked_screen_rows(folder: Path, manifest: dict, *, retained: bool = False) -> list[dict]:
+    """Read a saved output for local comparison only. Never restore approval or verification from it."""
+    path = folder / ("literature_records.json" if retained else "all_screened_records.json")
+    hashes = manifest.get("record_files_sha256")
+    if not isinstance(hashes, dict) or path.name not in hashes:
+        raise ValueError("需要包含筛选记录 SHA-256 校验值的运行清单")
+    mismatch = "筛选记录超出大小限制或与运行清单不一致"
+    raw = read_bounded(path, MAX_INPUT_JSON_BYTES, mismatch)
+    if hashlib.sha256(raw).hexdigest() != hashes[path.name]:
+        raise ValueError(mismatch)
+    data = loads(raw)
+    del raw
+    count = manifest["counts"].get("retained" if retained else "deduplicated")
+    if (not isinstance(data, list) or type(count) is not int or len(data) != count
+            or any(not isinstance(item, dict) or "evidence" not in item for item in data)):
+        raise ValueError("筛选记录格式或条数与清单不一致")
+    return data
+
+
+class CheckpointError(OSError):
+    """Local persistence failures are fatal even if a search source is optional."""
+
+
+_EOL = os.linesep.encode("ascii")
+_ARRAY_START = b"[" + _EOL
+_ARRAY_END = _EOL + b"]" + _EOL
+
+
+def _checkpoint_body(path: Path, destination: BinaryIO | None = None) -> bytes:
+    """Check the framing of a nonempty local batch. Hash exactly the bytes copied."""
+    invalid = f"检索批次不完整或已变更：{path.name}"
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        remaining = os.fstat(source.fileno()).st_size - len(_ARRAY_START) - len(_ARRAY_END)
+        if remaining <= 0 or source.read(len(_ARRAY_START)) != _ARRAY_START:
+            raise CheckpointError(invalid)
+        while remaining:
+            chunk = source.read(min(remaining, 256 * 1024))
+            if not chunk:
+                raise CheckpointError(invalid)
+            digest.update(chunk)
+            if destination is not None:
+                destination.write(chunk)
+            remaining -= len(chunk)
+        if source.read(len(_ARRAY_END) + 1) != _ARRAY_END:
+            raise CheckpointError(invalid)
+    return digest.digest()
+
+
+def _source_restrictions(rows: tuple[Record, ...]) -> dict[int, tuple[bool, list[dict]]]:
+    """Only additive holds can arrive after a page has been checkpointed."""
+    return {index: (SOURCE_QUARANTINE in row.processing_warnings, [dict(link) for link in row.source_notices])
+            for index, row in enumerate(rows) if row.source_notices or SOURCE_QUARANTINE in row.processing_warnings}
+
+
+def _copy_with_restrictions(part: Path, expected: bytes, destination: BinaryIO, restrictions: dict) -> None:
+    """Apply late warnings to the exact verified snapshot, never to a reread file."""
+    body = io.BytesIO()
+    body.write(b"[")
+    if _checkpoint_body(part, body) != expected:
+        raise CheckpointError(f"检索批次已变更：{part.name}")
+    body.write(b"]")
+    rows = json.loads(body.getvalue())
+    for index, (quarantine, links) in restrictions.items():
+        original = rows[index]
+        if quarantine and SOURCE_QUARANTINE not in original["processing_warnings"]:
+            original["processing_warnings"].append(SOURCE_QUARANTINE)
+        if links:
+            original["source_notices"] = distinct_links(original["source_notices"] + links)
+    block = json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)[2:-2]
+    destination.write(block.replace("\n", os.linesep).encode("utf-8"))
+
+
+class RawRecordCheckpoints:
+    """Commit each received page separately, then join the verified snapshots."""
+
+    def __init__(self, out_dir: Path, records: list[Record]):
+        self.path = out_dir / "raw_records.json"
+        self.records = records
+        self.batches: list[tuple[Path, bytes, tuple[Record, ...], dict]] = []
+
+    def append(self, batch: list[Record]) -> None:
+        if not batch:
+            return
+        part = self.path.with_name(f"raw_records.batch-{len(self.batches) + 1:06d}.json")
+        try:
+            write_records_json(part, batch)
+            digest = _checkpoint_body(part)
+        except (OSError, TypeError, ValueError) as exc:
+            raise CheckpointError(f"无法保存检索批次 {part.name}: {exc}") from exc
+        rows = tuple(batch)
+        self.batches.append((part, digest, rows, _source_restrictions(rows)))
+        self.records.extend(batch)
+
+    def finish(self) -> None:
+        # A killed process leaves independent, readable JSON arrays. Keep them
+        # until the final atomic replace succeeds, including on a failed search.
+        if not self.batches:
+            write_records_json(self.path, self.records)
+            return
+        # Write the verified bytes to a new file even for a single batch.
+        # The batch may change between a separate validation and a rename.
+        with _atomic_text_writer(self.path) as handle:
+            binary = handle.buffer  # Preserve existing UTF-8 and platform newlines.
+            binary.write(_ARRAY_START)
+            for i, (part, expected, rows, initial) in enumerate(self.batches):
+                if i:
+                    binary.write(b"," + _EOL)
+                current = _source_restrictions(rows)
+                if current != initial:
+                    _copy_with_restrictions(part, expected, binary, current)
+                elif _checkpoint_body(part, binary) != expected:
+                    raise CheckpointError(f"检索批次已变更：{part.name}")
+            binary.write(_ARRAY_END)
+        for part, *_ in self.batches:
+            part.unlink()
+
+
+def _write_events(path: Path, events: Iterable[AuditEvent]) -> None:
+    with _atomic_text_writer(path) as handle:
+        for event in events:
+            handle.write(json.dumps(event.to_dict(), ensure_ascii=False) + "\n")
 
 
 def write_run_audit(
@@ -62,30 +239,22 @@ def write_run_audit(
     manifest: dict[str, Any],
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    manifest["event_summary"] = {
-        "success": sum(event.status == "success" for event in events),
-        "failed": sum(event.status == "failed" for event in events),
-        "rejected": sum(event.status == "rejected" for event in events),
-        "skipped": sum(event.status == "skipped" for event in events),
-    }
+    statuses = Counter(success=0, failed=0, rejected=0, skipped=0, truncated=0)
+    statuses.update(event.status for event in events)
+    manifest["event_summary"] = dict(statuses)
     _atomic_write_text(
         out_dir / "run_manifest.json",
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
     )
-    _atomic_write_text(
-        out_dir / "events.jsonl",
-        "".join(json.dumps(event.to_dict(), ensure_ascii=False) + "\n" for event in events),
-    )
+    _write_events(out_dir / "events.jsonl", events)
 
 
 def _write_csv(path: Path, rows: Iterable[dict[str, Any]], fieldnames: list[str]) -> None:
-    temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.part")
-    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+    with _atomic_text_writer(path, encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for row in rows:
             writer.writerow({key: excel_safe(value) for key, value in row.items()})
-    os.replace(temporary, path)
 
 
 def year_volume_issue(record: Record) -> str:
@@ -97,59 +266,59 @@ def year_volume_issue(record: Record) -> str:
     return " ".join(part for part in (record.year, citation) if part)
 
 
-def _table_rows(records: list[Record]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def _table_rows(records: list[Record], fieldnames: list[str] = TABLE_HEADERS) -> Iterator[dict[str, Any]]:
     for index, record in enumerate(records, 1):
-        rows.append(
-            {
-                "序号": index,
-                "文献层级": record.library_tier,
-                "标题": record.title,
-                "期刊": record.journal,
-                "年份及期卷号": year_volume_issue(record),
-                "通讯作者": record.corresponding_author,
-                "方法策略与对应成果": record.method_result_cn,
-                "产品": record.product,
-                "产量核对状态（非自动结论）": record.final_yield,
-                "证据页码": ",".join(map(str, record.results_pages)),
-                "DOI": record.doi,
-                "筛选理由": "；".join(record.screening_reasons),
-                "可靠性与参考价值": (
-                    record.reliability_cn
-                    + (f" 警告：{'；'.join(record.processing_warnings)}" if record.processing_warnings else "")
-                    + f" 来源：{'; '.join(record.source_ids[:6])}"
-                ),
-            }
-        )
-    return rows
+        yield dict(zip(fieldnames, (
+            index, record.library_tier, record.title, record.journal, year_volume_issue(record),
+            record.corresponding_author, record.method_result_cn, record.product, record.final_yield,
+            ",".join(map(str, record.results_pages)), record.doi, "；".join(record.screening_reasons),
+            (
+                record.reliability_cn
+                + (f" 警告：{'；'.join(record.processing_warnings)}" if record.processing_warnings else "")
+                + f" 来源：{'; '.join(record.source_ids[:6])}"
+            ),
+        ), strict=True))
 
 
-def _write_workbook(rows: list[dict[str, Any]], output: Path) -> None:
+def _write_workbook(rows: Iterable[dict[str, Any]], output: Path, fieldnames: list[str] = TABLE_HEADERS) -> None:
     from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "文献总结"
-    sheet.append(TABLE_HEADERS)
-    for row in rows:
-        sheet.append([excel_safe(row.get(header, "")) for header in TABLE_HEADERS])
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet("文献总结")
+    sheet.freeze_panes = "A2"
     widths = [8, 19, 48, 26, 18, 34, 72, 20, 32, 14, 30, 52, 58]
     for index, width in enumerate(widths, 1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-    for cell in sheet[1]:
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="1F4E78")
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for row in sheet.iter_rows(min_row=2):
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-    sheet.freeze_panes = "A2"
-    sheet.auto_filter.ref = sheet.dimensions
+    heading_font = Font(bold=True, color="FFFFFF")
+    heading_fill = PatternFill("solid", fgColor="1F4E78")
+    centered = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    body = Alignment(vertical="top", wrap_text=True)
+    headers = [WriteOnlyCell(sheet, value=label) for label in fieldnames]
+    for cell in headers:
+        cell.font, cell.fill, cell.alignment = heading_font, heading_fill, centered
+    sheet.append(headers)
+    last = 1
+    for last, row in enumerate(rows, 2):
+        cells = []
+        for header in fieldnames:
+            value = excel_safe(row.get(header, ""))
+            cell = WriteOnlyCell(sheet, value=value)
+            if isinstance(value, str):
+                cell.data_type = "s"  # Preserve literal titles such as "#N/A".
+            cell.alignment = body
+            cells.append(cell)
+        sheet.append(cells)
+    sheet.auto_filter.ref = f"A1:{get_column_letter(len(fieldnames))}{last}"
     temporary = output.with_name(output.stem + f".{uuid.uuid4().hex}.part" + output.suffix)
-    workbook.save(temporary)
-    os.replace(temporary, output)
+    try:
+        workbook.save(temporary)
+        os.replace(temporary, output)
+    finally:
+        workbook.close()
+        temporary.unlink(missing_ok=True)
 
 
 def result_subsections(text: str, max_sections: int = 12) -> list[tuple[str, str]]:
@@ -231,18 +400,17 @@ def _digest(records: list[Record]) -> str:
 
 def write_screening_log(records: list[Record], retained: list[Record], out_dir: Path) -> None:
     retained_ids = {id(record) for record in retained}
-    rows = []
-    for record in records:
-        rows.append(
-            {
-                "标题": record.title,
-                "DOI": record.doi,
-                "分数": record.relevance_score,
-                "文献层级": record.library_tier,
-                "是否纳入": "是" if id(record) in retained_ids else "否",
-                "筛选理由": "；".join(record.screening_reasons),
-            }
-        )
+    rows = (
+        {
+            "标题": record.title,
+            "DOI": record.doi,
+            "分数": record.relevance_score,
+            "文献层级": record.library_tier,
+            "是否纳入": "是" if id(record) in retained_ids else "否",
+            "筛选理由": "；".join(record.screening_reasons),
+        }
+        for record in records
+    )
     _write_csv(
         out_dir / "screening_decisions.csv",
         rows,
@@ -257,17 +425,14 @@ def write_outputs(
     all_screened_records: list[Record] | None = None,
     manifest: dict[str, Any] | None = None,
     events: list[AuditEvent] | None = None,
+    keyword_only: bool = False,
 ) -> list[AuditEvent]:
     out_dir.mkdir(parents=True, exist_ok=True)
     output_events = list(events or [])
     write_records_json(out_dir / "literature_records.json", records)
-    rows = _table_rows(records)
-    _write_csv(
-        out_dir / "literature_candidates.csv",
-        rows,
-        TABLE_HEADERS,
-    )
-    coverage_rows = [
+    fieldnames = KEYWORD_TABLE_HEADERS if keyword_only else TABLE_HEADERS
+    _write_csv(out_dir / "literature_candidates.csv", _table_rows(records, fieldnames), fieldnames)
+    coverage_rows = (
         {
             "序号": index,
             "标题": record.title,
@@ -279,14 +444,14 @@ def write_outputs(
             "备注": record.reliability_cn,
         }
         for index, record in enumerate(records, 1)
-    ]
+    )
     _write_csv(
         out_dir / "download_coverage.csv",
         coverage_rows,
         ["序号", "标题", "DOI", "PDF状态", "PDF路径", "Results解析状态", "证据页码", "备注"],
     )
     try:
-        _write_workbook(rows, out_dir / "literature_candidates.xlsx")
+        _write_workbook(_table_rows(records, fieldnames), out_dir / "literature_candidates.xlsx", fieldnames)
     except (ImportError, OSError, ValueError) as exc:
         output_events.append(
             AuditEvent(
@@ -303,8 +468,5 @@ def write_outputs(
     if manifest is not None:
         write_run_audit(out_dir, output_events, manifest)
     else:
-        _atomic_write_text(
-            out_dir / "events.jsonl",
-            "".join(json.dumps(event.to_dict(), ensure_ascii=False) + "\n" for event in output_events),
-        )
+        _write_events(out_dir / "events.jsonl", output_events)
     return output_events

@@ -133,6 +133,24 @@ class Backend:
 
 
 class ServiceProbeTests(unittest.TestCase):
+    def test_probe_rejects_service_errors_even_with_a_complete_empty_page(self):
+        from litsearch.service_probe import crossref_search, epmc_contract
+        from unittest.mock import Mock
+
+        for extra in ({"errorCode": "busy"}, {"status": "error"}, {"errorMessage": "unavailable"}):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ContractError):
+                    epmc_contract({"hitCount": 0, "resultList": {"result": []}, **extra})
+                client = Mock()
+                client.json.return_value = {"status": "ok", "message": {"total-results": 0, "items": []}, **extra}
+                with self.assertRaises(ContractError):
+                    crossref_search(client, "synthetic", 1, 1)
+                with self.assertRaises(ContractError):
+                    epmc_contract({"hitCount": 0, "resultList": {"result": [], **extra}})
+                client.json.return_value = {"status": "ok", "message": {"total-results": 0, "items": [], **extra}}
+                with self.assertRaises(ContractError):
+                    crossref_search(client, "synthetic", 1, 1)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -264,6 +282,21 @@ class ServiceProbeTests(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete_or_failed")
         report = run_probe(self.args("no-oa", "--download-pdf"), client=Backend(), sleeper=lambda _: None)
         self.assertEqual(next(s for s in report["stages"] if s["stage"] == "oa_pdf")["reason"], "no_explicit_oa_pdf_candidate")
+
+    def test_pdf_stage_records_only_fixed_codes_for_metadata_and_visible_notices(self):
+        from litsearch.pdf_identity import PDF_ISSUES, PdfIdentityHold
+
+        for name, code, options in (
+            ("cover-note", "notice", {"return_value": "Correction:\n" + TITLE + "\n" + DOI}),
+            ("cover-layer", "overlay", {"side_effect": PdfIdentityHold(PDF_ISSUES["overlay"])}),
+            ("unknown", "unknown", {"side_effect": PdfIdentityHold("SENSITIVE_PATH")}),
+        ):
+            with self.subTest(name=name), patch("litsearch.service_probe.extract_text_from_pdf", **options):
+                report = run_probe(self.args(name, "--download-pdf"), client=Backend(3, "oa"), sleeper=lambda _: None)
+                stage = next(s for s in report["stages"] if s["stage"] == "oa_pdf")
+                self.assertEqual(stage["status"], "fail")
+                self.assertEqual(stage["attempts"][0]["issue"], code)
+                self.assertNotIn("SENSITIVE_PATH", str(report))
 
     def test_pdf_fallback_recovers_and_budget_reports_truncation(self):
         with patch("litsearch.service_probe.extract_text_from_pdf", return_value=TITLE + "\n" + DOI):

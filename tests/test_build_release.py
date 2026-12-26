@@ -57,6 +57,53 @@ class BuildReleaseTests(unittest.TestCase):
             self.assertEqual((root / "dist/one/artifacts/literature-search-source.zip").read_bytes(),
                              (root / "dist/two/artifacts/literature-search-source.zip").read_bytes())
 
+    def test_release_skips_known_local_data_without_indexing_private_filenames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = self.candidate(temp)
+            folders = ("runs", "validation", ".litsearch-cache", "outputs_v3", "pdf_library",
+                       ".venv", ".git", ".validation", ".dsh", "tmp", "outputs")
+            for folder in folders:
+                directory = root / folder
+                directory.mkdir()
+                (directory / "personal-title.json").write_text("private", encoding="utf-8")
+            output = root / "dist/one"
+            report = release.build_release(root, output, source_only=True)
+            self.assertNotIn("personal-title", json.dumps(report))
+            self.assertGreaterEqual(report["excluded_generated_directories"], len(folders))
+            self.assertFalse(any((output / "source" / folder).exists() for folder in folders))
+            with zipfile.ZipFile(output / report["artifacts"][0]["path"]) as package:
+                self.assertFalse(any("personal-title" in path for path in package.namelist()))
+
+    def test_local_run_exception_is_narrow(self):
+        for name in ("runs", "runs-copy/private.json", "outputs_private/private.json",
+                     "litsearch/runs/private.json", "litsearch/.dsh/runtime.json", ".env"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                root = self.candidate(temp)
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("private", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "source release gate failed"):
+                    release.build_release(root, Path("dist/one"), source_only=True)
+                self.assertFalse((root / "dist/one/release_manifest.json").exists())
+
+    def test_redirected_source_directory_is_neither_traversed_nor_packaged(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = self.candidate(temp)
+            redirected = root / "litsearch" / "redirected"
+            redirected.mkdir()
+            (redirected / "example.py").write_text("private", encoding="utf-8")
+            lstat = Path.lstat
+
+            def attributes(path):
+                if path == redirected:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR,
+                                           st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
+                return lstat(path)
+
+            with patch.object(Path, "lstat", attributes), self.assertRaisesRegex(ValueError, "source release gate failed"):
+                release.build_release(root, Path("dist/one"), source_only=True)
+            self.assertFalse((root / "dist/one/source/litsearch/redirected/example.py").exists())
+
     def test_existing_output_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as temp:
             root = self.candidate(temp)
