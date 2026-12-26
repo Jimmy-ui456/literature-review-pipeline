@@ -926,7 +926,7 @@ def retrieve(record: Record, client: HttpClient, out: Path, *, timeout: int = 15
 
 def _show_catalog(catalog, prefer_open: bool = False, previous=(), missing_pdf: bool = False,
                   include_pdf: bool = False, spread_platforms: bool = False, skip_pdf_from=(),
-                  suggest_count: int | None = None) -> None:
+                  suggest_count: int | None = None, *, unfinished: bool = False) -> None:
     from . import access_history
     from .access_batch import MAX_SELECTED
 
@@ -938,16 +938,23 @@ def _show_catalog(catalog, prefer_open: bool = False, previous=(), missing_pdf: 
     include_pdf = include_pdf or missing_pdf
     prefer_open = prefer_open or spread_platforms
     limit = MAX_SELECTED if suggest_count is None else suggest_count
+    if unfinished:
+        history = history.check_pending()
+    visible = history.unfinished if unfinished else None
     batch = catalog.suggest(limit, prefer_open=prefer_open, history=history, missing_pdf=missing_pdf,
-                            include_pdf=include_pdf, spread_platforms=spread_platforms)
+                            include_pdf=include_pdf, spread_platforms=spread_platforms, visible=visible)
     print(f"本地查看，未联网。可选 {len(catalog.choices)} 篇，略过 {catalog.excluded} 篇。")
-    if missing_pdf:
+    if visible is not None:
+        print(history.note(), f"只列出所选清单中未开始或中断的 {len(visible)} 篇。请先确认原任务已经结束。")
+    elif missing_pdf:
         print(history.note(), "只列出已有正文、未勾选 PDF 或下载中断的论文。重新联网时仍会核对正文和许可。")
     elif previous:
         print(history.note(), "建议跳过已取得和已尝试的序号。仍可手选。")
     if skip_pdf_from:
         print(f"跨批去重命中 {len(history.other_pdf)} 篇已有出版版 PDF。仅从建议中跳过，仍可手选。")
     for choice in catalog.choices:
+        if visible is not None and choice.number not in visible:
+            continue
         if missing_pdf and choice.number not in history.missing_pdf:
             continue
         title = "".join(ch if ch.isprintable() else " " for ch in choice.title)
@@ -996,8 +1003,11 @@ def main(argv=None) -> int:
                         help="搭配 --list，跳过其他阅读清单中已有出版版 PDF 的论文。可重复指定。")
     parser.add_argument("--suggest-count", type=int, metavar="N",
                         help=f"搭配 --list，建议 1 至 {access_batch.MAX_SELECTED} 篇，默认取满。")
-    parser.add_argument("--missing-pdf", action="store_true",
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--missing-pdf", action="store_true",
                         help="搭配 --list 和 --previous，只列出已有正文且可补选 PDF 的文章。")
+    subset.add_argument("--unfinished", action="store_true",
+                        help="搭配 --list 和 --previous，只列出旧清单里未开始或中断的论文。")
     parser.add_argument("--previous", action="append", type=Path, default=[],
                         help="搭配 --list 或 --shelf 核对同一初筛的旧阅读清单。可重复指定。")
     parser.add_argument("--out-dir", type=Path, help="联网时必填，须为新目录。--shelf 可省略，默认建在旧清单旁。")
@@ -1014,6 +1024,8 @@ def main(argv=None) -> int:
             parser.error("--skip-pdf-from 和 --suggest-count 只用于 --list，不会自动联网。")
         if args.spread_platforms and not args.list:
             parser.error("--spread-platforms 只用于 --list，不会自动联网。")
+        if args.unfinished and not (args.list and args.previous):
+            parser.error("--unfinished 需要同时指定 --list 和 --previous，仅供本地选篇。")
         if args.shelf:
             from . import access_shelf
 
@@ -1033,7 +1045,8 @@ def main(argv=None) -> int:
                     or args.out_dir or args.via != "auto"):
                 parser.error("查看本地候选只需 --run 和 --list。")
             _show_catalog(access_batch.catalog(args.run), args.prefer_open, args.previous, args.missing_pdf,
-                          args.with_pdf, args.spread_platforms, args.skip_pdf_from, args.suggest_count)
+                          args.with_pdf, args.spread_platforms, args.skip_pdf_from, args.suggest_count,
+                          unfinished=args.unfinished)
             return 0
         if args.previous:
             parser.error("--previous 只用于 --list 或 --shelf，不会自动联网。")
