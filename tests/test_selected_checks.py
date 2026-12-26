@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -555,6 +556,31 @@ class SelectedCheckTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.run(selection, self.root, online=True)
         self.assertEqual(list(self.root.iterdir()), [self.original.directory])
+
+    def test_changed_unselected_response_stops_before_verification(self):
+        selected = self.choose(1)
+        folder = self.original.directory / "capture"
+        index = folder / "responses.json"
+        entries = read(index)
+        path = folder / entries[0]["file"]
+        original = path.read_bytes()
+        changed = original.replace(b"sample 2", b"sample X")
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(changed), entries[0]["bytes"])
+        client = MagicMock()
+        client.get_json.side_effect = registry
+
+        def change_after_confirmation(_):
+            if path.read_bytes() == original:
+                path.write_bytes(changed)
+                entries[0]["sha256"] = hashlib.sha256(changed).hexdigest()
+                index.write_text(json.dumps(entries), encoding="utf8")
+
+        with patch.object(search, "HttpClient", return_value=client):
+            with self.assertRaises(ValueError):
+                checks.run(selected, self.root, online=True, progress=change_after_confirmation)
+        self.assertEqual(path.read_bytes(), changed)
+        client.get_json.assert_not_called()
 
     def test_candidate_change_on_replay_stops_before_network(self):
         real = checks._choices

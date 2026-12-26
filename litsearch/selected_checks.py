@@ -148,7 +148,7 @@ def catalog(folder: Path) -> Catalog:
     if capture is None or _redirected(capture / "discovery.json"):
         raise ValueError(_CHANGED)
     try:
-        discovery._response_index(capture, search.plan())
+        discovery._response_index(capture, search.plan(), expected_index_hash=search.index_hash)
         topic, raw, provenance = load_discovery_run(capture)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("原始检索文件缺失或已改变，请重新选择完整的结果文件夹。") from exc
@@ -332,7 +332,7 @@ def run(selection: Selection, parent: Path, *, online: bool = False, cancelled: 
     directory = _destination(str(target), "verify")
     progress("正在本机重放原始检索结果并核对选择…")
     discovery.execute(selection.search.plan(), directory / "capture", replay_dir=original,
-                      online=False, preserve_failures=True)
+                      online=False, preserve_failures=True, expected_index_hash=selection.search.index_hash)
     client = public_search.ConfirmedClient(selection.outgoing(), stop, progress)
     counts = public_search._screen(directory, SelectedChecks(selection, client),
                                    local_terms=selection.search.local_terms)

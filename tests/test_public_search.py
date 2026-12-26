@@ -857,6 +857,41 @@ class PublicSearchTests(unittest.TestCase):
                 search.run(original, self.parent, online=True)
         self.assertEqual(list(self.parent.iterdir()), [failed.directory])
 
+    def test_replay_and_retry_use_the_index_checked_before_dispatch(self):
+        def partial(url):
+            return NetworkError("test") if "crossref" in url else hits(url)
+
+        execute = discovery.execute
+        for online in (False, True):
+            with self.subTest(online=online):
+                first, _ = self.run_with(self.query, partial)
+                saved = search.from_folder(first.directory)
+                index = saved.capture / "responses.json"
+                client = FakeClient(hits)
+
+                def replace_capture(*args, **kwargs):
+                    rows = read(index)
+                    entry = next(row for row in rows if row["status"] == "received")
+                    path = index.parent / entry["file"]
+                    original = path.read_bytes()
+                    changed = original.replace(b"fiber paper", b"fiber other")
+                    self.assertNotEqual(original, changed)
+                    self.assertEqual(len(changed), entry["bytes"])
+                    path.write_bytes(changed)
+                    entry["sha256"] = hashlib.sha256(changed).hexdigest()
+                    index.write_text(json.dumps(rows), encoding="utf8")
+                    return execute(*args, **kwargs)
+
+                with network_blocked(), patch.object(search, "HttpClient", return_value=client), \
+                        patch.object(search, "MIN_INTERVAL", 0), \
+                        patch.object(discovery, "execute", side_effect=replace_capture) as dispatch, \
+                        patch.object(search, "_screen", wraps=search._screen) as screen:
+                    with self.assertRaises(ValueError):
+                        search.run(saved, self.parent, online=online)
+                    dispatch.assert_called_once()
+                    screen.assert_not_called()
+                    self.assertEqual(client.urls, [])
+
     def test_never_write_a_replay_inside_its_original_and_reject_nonstandard_plans(self):
         first, _ = self.run_with(self.query)
         source = first.directory / "capture"
