@@ -47,6 +47,24 @@ class OutlineTests(unittest.TestCase):
         self.assertFalse(plans[0]["dois"])
         self.assertEqual(items[1].deferred_dois, ["10.1234/results"])
 
+    def test_shared_doi_preserves_one_lookup_and_marks_questions_outside_its_search_terms(self):
+        value = outline()
+        left, right = value["points"]
+        doi = "10.1234/shared"
+        left.update(terms=[f"split {i}" for i in range(6)], dois=[doi])
+        right.update(terms=["confidence interval"], dois=[doi])
+        value["points"].append({"id": "empty", "section": "方法", "question": "如何验证？", "dois": [doi]})
+        spec = normalize_outline(value)
+        items = assign(spec, Catalog())
+        plans = recovery_plans(items, spec["sources"])
+        self.assertEqual([p["plan"]["seeds"] for p in plans], [[{"doi": doi}], []])
+        self.assertEqual(plans[0]["dois"][doi], ["design", "results", "empty"])
+        self.assertEqual(plans[0]["doi_review"], {doi: {"other_batch": ["results"], "no_terms": ["empty"]}})
+        self.assertEqual(plans[1]["doi_review"], {})
+        self.assertTrue(all(not item.deferred_dois for item in items))
+        for p in plans:
+            discovery.validate_plan(p["plan"])
+
     def test_shared_targets_once_with_all_owners_preserved_and_excess_listed(self):
         value = outline()
         design, results = value["points"]
@@ -56,6 +74,7 @@ class OutlineTests(unittest.TestCase):
         items = assign(spec, Catalog())
         plans = recovery_plans(items, spec["sources"])
         self.assertEqual(plans[0]["dois"]["10.1234/paper15"], ["design", "results"])
+        self.assertEqual(plans[0]["doi_review"], {})
         self.assertEqual(len(plans[0]["plan"]["seeds"]), 100)
         self.assertEqual(items[1].deferred_dois, ["10.1234/overflow"])
         discovery.validate_plan(plans[0]["plan"])

@@ -242,8 +242,18 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
         html.append('<p>已合并相同检索词。当前只生成离线计划，尚未联网。新结果仍需单独筛选和人工审核。</p>')
         for i, plan in enumerate(plans, 1):
             html.append(f'<a href="{plan["file"]}">第 {i} 批计划</a> · {h("、".join(outline["sources"]))}<ul>')
-            for term, ids in [*plan["terms"].items(), *plan["dois"].items()]:
+            for term, ids in plan["terms"].items():
                 html.append(f'<li>{h(term)}　→　{h("、".join(ids))}</li>')
+            for doi, ids in plan["dois"].items():
+                html.append(f'<li>指定 DOI　{h(doi)}　→　{h("、".join(ids))}')
+                review = plan["doi_review"].get(doi)
+                if review and review["other_batch"]:
+                    html.append(f'<small class="wip">{h("、".join(review["other_batch"]))} 的检索词在其他批次。'
+                                '请在筛选总表回查这篇文献与相应问题的关系。</small>')
+                if review and review["no_terms"]:
+                    html.append(f'<small class="wip">{h("、".join(review["no_terms"]))} 未填写检索词。'
+                                '本次共用 DOI 查找，请另行核对问题范围。</small>')
+                html.append('</li>')
             html.append('</ul>')
         html.append('<p class="hint">指定 DOI 会用到 Europe PMC 和 Crossref。执行前请核对计划和预算。</p>')
     else:

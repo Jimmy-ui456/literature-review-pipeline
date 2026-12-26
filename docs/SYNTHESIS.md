@@ -69,6 +69,8 @@ python -m litsearch.synthesis --run runs/screen --previous runs/review-01 --outl
 
 先核对 `reading_leads.csv`、`claims.csv` 和 `evidence_map.csv`，区分还没看原文、已有结论未关联、证据不符和真正缺文献。`search/001/plan.json` 等文件按缺口合并相同检索词，`synthesis_manifest.json` 保留词和 DOI 对应的问题。计划不会自行联网。
 
+多个问题共用同一个指定 DOI 时，计划只安排一次查找。若某个问题的词在其他批次，或该问题没有填词，报告会在 DOI 下标出问题编号。可从清单的 `search[].doi_review` 回查，再到筛选总表确认文献是否保留及适用范围。
+
 需要实际检索时，先检查词、来源、种子和请求预算。下列第一条命令会联网，指定 DOI 的查找还会使用 Europe PMC 和 Crossref。第二条命令将完整发现目录作为候选导入。若要求更换来源或预算，请重做计划。已存计划不能与改变检索范围的参数混用。
 
 ```text
