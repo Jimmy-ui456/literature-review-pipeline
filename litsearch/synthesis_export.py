@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from .article_ids import valid_pmid
+from .citation_numbers import bibliography_heading
 from .core import norm_doi
 from .outputs import _md_text
 from .reference_export import _TEX, _Reference
@@ -13,9 +14,7 @@ from .synthesis_draft import Block, has_citation
 
 _WORD_DOI = re.compile(r"10\.\d{4,9}/[^\s;,，；\[\]<>]+", re.I)
 _SAFE_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
-_BIBLIOGRAPHY = re.compile(
-    r"(?:#+\s*)?(?:附录\s*[A-Z一二三0-9]+\s*[|｜:：、]?\s*)?"
-    r"(?:参考文献(?:与(?:来源|可核验原始来源))?|References|Bibliography)", re.I)
+_HEADING_BRACKETS = str.maketrans("[]［］", "〔〕〔〕")
 
 
 def _clean(value: str) -> str:
@@ -24,6 +23,11 @@ def _clean(value: str) -> str:
 
 def _tex(value: str) -> str:
     return _clean(value).translate(_TEX)
+
+
+def _tex_heading(value: str) -> str:
+    # Preserve the break opportunity even when the heading font lacks U+200B.
+    return _tex(value).replace("\u200b", r"\allowbreak{}")
 
 
 def _tex_doi(doi: str) -> str:
@@ -46,9 +50,10 @@ def _tex_doi(doi: str) -> str:
 def _heading(value: str) -> str:
     """Do not let a heading supply a citation or terminate the existing citation scanners."""
     value = _clean(value)
-    if has_citation(value):
-        value = value.replace("[", "〔").replace("]", "〕")
-    if _BIBLIOGRAPHY.fullmatch(value.replace("\u200b", "")):
+    # Word conversion sees the original text. Claim matching drops zero-width spaces.
+    if has_citation(value) or ("\u200b" in value and has_citation(value.replace("\u200b", ""))):
+        value = value.translate(_HEADING_BRACKETS)
+    if bibliography_heading(value):
         value = "正文 · " + value
     return value
 
@@ -135,7 +140,7 @@ def write_manuscript(folder: Path, title: str, blocks: list[Block]) -> dict:
            r"  }{}",
            r"\fi",
            r"\setlength{\emergencystretch}{3em}", r"\pagestyle{plain}", r"\begin{document}",
-           r"\section*{" + _tex(title) + "}", note, ""]
+           r"\section*{" + _tex_heading(title) + "}", note, ""]
     references: dict[str, _Reference] = {}
     seen = Counter()
     last = None
@@ -146,7 +151,7 @@ def write_manuscript(folder: Path, title: str, blocks: list[Block]) -> dict:
             section = _heading(name)
             md.extend(["## " + _md_text(section), ""])
             body.append(("Heading 1", section))
-            tex.extend([r"\subsection*{" + _tex(section) + "}", ""])
+            tex.extend([r"\subsection*{" + _tex_heading(section) + "}", ""])
         if not block.exportable:
             pending = "〔待补证据或核对表述 · " + block.item.uid + "〕"
             md.extend([_md_text(pending), ""])
