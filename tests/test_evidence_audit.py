@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -125,6 +126,77 @@ class EvidenceAuditTests(unittest.TestCase):
             self.assertEqual(before, {path.name: path.read_bytes() for path in root.iterdir()})
             review.write_text("# Review\n\n**REWORK.**\n\nMentions PASS later.\n", encoding="utf-8")
             self.assertIn("Opening verdict", verify_round(root)["issues"][0])
+
+    def test_recorded_review_hash_checks_exact_bytes_and_legacy_role(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            review = root / "independent-review.md"
+            original = b"\xef\xbb\xbf# Review\r\n\r\nPASS. Draft A.\r\n"
+            digest = hashlib.sha256(original).hexdigest()
+            run = {"stage": "validated", "independent_review": review.name, "sha256": make_version(root)}
+            review.write_bytes(original)
+            write_json(root / "run.json", run)
+            self.assertEqual(verify_round(root)["review_checks"], {review.name: "verdict_only"})
+            for name in (review.name, "./" + review.name, "source_review"):
+                with self.subTest(name=name):
+                    write_json(root / "run.json", {**run, "additional": {name: digest.upper()}})
+                    review.write_bytes(original)
+                    result = verify_round(root)
+                    self.assertEqual(result["review_checks"], {review.name: "sha256_and_verdict"})
+                    review.write_bytes(original.replace(b"Draft A", b"Draft B"))
+                    self.assertIn("SHA256 mismatch", verify_round(root)["issues"][0])
+            review.write_bytes(original)
+            for extra in ([], {review.name: None}, {review.name + " ": digest},
+                          {review.name: digest, "./" + review.name: digest},
+                          {review.name: digest, "source_review": "0" * 64}):
+                write_json(root / "run.json", {**run, "additional": extra})
+                self.assertEqual(verify_round(root)["status"], "fail")
+
+    def test_original_and_corrected_verdict_use_their_own_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixed = root / "correction"
+            old, current = make_version(root), make_version(fixed)
+            name = "independent-review.md"
+            initial, final = root / name, fixed / name
+            initial.write_bytes(b"REWORK. Initial review")
+            final.write_bytes(b"PASS. Revised review")
+            run = {
+                "stage": "validated", "independent_review": "correction/" + name, "sha256": old,
+                "correction": {"status": "passed", "sha256": current},
+                "additional": {name: hashlib.sha256(initial.read_bytes()).hexdigest(),
+                               "source_review": hashlib.sha256(final.read_bytes()).hexdigest()},
+            }
+            write_json(root / "run.json", run)
+            self.assertEqual(verify_round(root)["review_checks"], {
+                name: "sha256_and_verdict", "correction/" + name: "sha256_and_verdict",
+            })
+            run["additional"]["correction/" + name] = run["additional"].pop("source_review")
+            write_json(root / "run.json", run)
+            self.assertEqual(verify_round(root)["status"], "verified")
+            for path in (initial, final):
+                original = path.read_bytes()
+                path.write_bytes(original.replace(b"review", b"report"))
+                self.assertIn("SHA256 mismatch", verify_round(root)["issues"][0])
+                path.write_bytes(original)
+
+    def test_round_rejects_duplicate_json_fields_and_noninteger_link_counts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            review = root / "review.md"
+            review.write_text("PASS", encoding="utf-8")
+            run = root / "run.json"
+            write_json(run, {"stage": "validated", "independent_review": review.name, "sha256": make_version(root)})
+            gate_file = root / "baseline-gate.json"
+            for path, duplicate in ((run, '"stage":"rejected"'), (gate_file, '"linked_evidence":0')):
+                saved = path.read_bytes()
+                path.write_bytes(b"{" + duplicate.encode() + b"," + saved[1:])
+                self.assertEqual(verify_round(root)["status"], "fail")
+                path.write_bytes(saved)
+            saved = json.loads(gate_file.read_bytes())
+            for value in (True, 1.0):
+                write_json(gate_file, {**saved, "linked_evidence": value})
+                self.assertIn("Gate receipt mismatch", verify_round(root)["issues"][0])
 
     def test_gate_rejects_false_visual_checks_and_nonfinite_numbers(self):
         with tempfile.TemporaryDirectory() as temporary:
