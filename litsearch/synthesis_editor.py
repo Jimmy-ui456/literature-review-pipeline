@@ -52,6 +52,9 @@ _SCRIPT = r"""
 const $ = id => document.getElementById(id);
 const {outline, choices, roles, locked, suggested} = JSON.parse($('data').textContent);
 const lookup = new Map(choices.map(c=>[c.id,c])), points=outline.points;
+// Previous drafts are bound by ID. Never reissue an original or newly allocated ID.
+const originalIds=new Set(points.map(p=>p.id));
+let nextNumber=points.length+1;
 let current=points[0], dirty=false;
 $('title').value=outline.title;
 for(const [k,label] of Object.entries(roles)) $('role').add(new Option(label,k));
@@ -99,6 +102,8 @@ function show(point){
   const i=points.indexOf(point), frozen=locked.includes(point.id);
   $('up').disabled=i===0; $('down').disabled=i===points.length-1;
   $('fields').disabled=frozen; $('remove').disabled=frozen||points.length===1;
+  $('add').disabled=points.length>=500;
+  $('add').textContent=$('add').disabled?'已达 500 个问题':'新增';
   for (const key of ['section','question','min_papers','role']) $(key).value=point[key];
   for (const key of ['terms','dois']) $(key).value=point[key].join('\n');
   for (const key of ['pdf','quantitative']) $(key).checked=point[key];
@@ -115,13 +120,17 @@ $('fields').oninput=event=>{
 $('filter').oninput=redrawChoices;
 $('point').onchange=()=>show(points.find(p=>p.id===$('point').value));
 $('add').onclick=()=>{
-  let n=points.length+1; while(points.some(p=>p.id==='q'+n)) n++;
-  const p={id:'q'+n,section:current.section,question:'',terms:[],dois:[],claims:[],role:'any',
+  if(points.length>=500) return;
+  while(originalIds.has('q'+nextNumber)) nextNumber++;
+  const p={id:'q'+(nextNumber++),section:current.section,question:'',terms:[],dois:[],claims:[],role:'any',
     min_papers:1,quantitative:false,pdf:false};
   points.splice(points.indexOf(current)+1,0,p); show(p); changed(); $('question').focus();
 };
 $('remove').onclick=()=>{
   if(!locked.includes(current.id)&&points.length>1&&confirm('从下一版大纲中移除本问题？原报告会保留。')){
+    document.querySelectorAll('[data-edit]').forEach(b=>{
+      if(b.dataset.edit===current.id){b.disabled=true; b.textContent='已从下一版移除'}
+    });
     points.splice(points.indexOf(current),1); show(points[0]); changed();
   }
 };
