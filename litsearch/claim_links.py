@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_dois, bracket_matches,
-                               markdown_citation_mask, rendered_numbers, word_citation_types)
+                               markdown_citation_mask, markdown_content, rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
@@ -26,7 +26,6 @@ _BIB_TOKEN = re.compile(rf"{BIBLIOGRAPHY_TOKEN.pattern}|(?P<pmid>{_PMID_LABEL})(
 _BOUNDARY = re.compile(r"[。！？]|[.!?](?=\s|\[|$)")
 _SPACE = re.compile(r"\s*")
 _TERMINAL = re.compile(r"[。.]$")
-_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _HINTS = {
     **ISSUE_TEXT,
     "missing_citation": "未找到本句的方括号引文",
@@ -51,19 +50,8 @@ def _wording(text: str) -> str:
 
 
 def _markdown_lines(lines: list[str]) -> tuple[list[str], bool]:
-    """Exclude fenced examples before looking for a bibliography heading."""
-    kept = []
-    fence = ""
-    for line in lines:
-        marker = _FENCE.fullmatch(line)
-        if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
-                fence = ""
-        elif marker:
-            fence = marker[1]
-        else:
-            kept.append(html.unescape(re.sub(r"\\([_\W])", r"\1", line)))
-    return kept, bool(fence)
+    kept, unclosed = markdown_content(lines)
+    return [html.unescape(re.sub(r"\\([_\W])", r"\1", line)) for line in kept], unclosed
 
 
 def _sentences(paragraph: str, excluded: bytes = b"", numeric_links: dict[int, int] | None = None):
