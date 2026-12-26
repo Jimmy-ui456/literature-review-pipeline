@@ -216,6 +216,56 @@ class EvidenceAuditTests(unittest.TestCase):
                     write_json(evidence, {"evidence": [{**CARD, "value": value}]})
                     self.assertIn("E01: missing value", gate(evidence, draft)["issues"])
 
+    def test_repeated_evidence_fields_cannot_replace_earlier_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "baseline.md"
+            hashes = make_version(root)
+            saved = evidence.read_text(encoding="utf-8")
+            for raw in ('{"evidence": [], ' + saved[1:],
+                        saved.replace('"value": 0', '"value": 1, "val\\u0075e": 0'),
+                        saved.replace('"check":', '"check": "failed", "check":'),
+                        saved.replace('"id":', '"private_key": 1, "private_key": 2, "id":')):
+                self.assertNotEqual(saved, raw)
+                evidence.write_text(raw, encoding="utf-8-sig")
+                with self.assertRaisesRegex(ValueError, "duplicate JSON key") as failure:
+                    gate(evidence, draft)
+                self.assertNotIn("private_key", str(failure.exception))
+            hashes["evidence"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+            (root / "review.md").write_bytes(b"PASS")
+            write_json(root / "run.json", {"stage": "validated", "independent_review": "review.md", "sha256": hashes})
+            self.assertIn("duplicate JSON key", verify_round(root)["issues"][0])
+
+    def test_known_tags_keep_their_checks_despite_case_or_padding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            draft.write_text("Claim [E01]", encoding="utf-8")
+            for field in ("metric", "value", "unit", "conditions", "baseline"):
+                write_json(evidence, {"evidence": [{**CARD, "kind": "  QuAntitative\t", field: None}]})
+                self.assertIn(f"E01: missing {field}", gate(evidence, draft)["issues"])
+            for method in ("OCR", " image_Table ", "FIGURE_READOUT\n"):
+                for checked in (False, "Not   checked", " Not\tChecked ", "PENDING", True, "Reviewed cell 3"):
+                    write_json(evidence, {"evidence": [{**CARD, "method": method, "visual_check": checked}]})
+                    wanted = "structural_pass" if checked in (True, "Reviewed cell 3") else "fail"
+                    self.assertEqual(gate(evidence, draft)["status"], wanted)
+
+    def test_repeated_source_does_not_skip_another_cards_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            draft.write_text("[E01, E02, E03, E04, E05]", encoding="utf-8")
+            write_json(evidence, {"evidence": [
+                CARD, {**CARD, "id": "E02", "unit": "", "method": "OCR", "visual_check": False},
+                {**CARD, "id": "E03", "doi": ""}, {**CARD, "id": "E04", "doi": ""},
+                {**CARD, "id": "E05", "url": "http://example.org/source"},
+            ]})
+            self.assertEqual(gate(evidence, draft)["issues"], [
+                "E02: missing unit", "E02: extraction requires a recorded visual check",
+                "E03: missing DOI or HTTPS source", "E04: missing DOI or HTTPS source",
+                "E05: missing DOI or HTTPS source",
+            ])
+
     def test_reader_copy_matches_only_explicit_bytes_not_the_revised_draft(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "archive"
@@ -337,6 +387,16 @@ class EvidenceAuditTests(unittest.TestCase):
             duplicate = root / "gate-baseline.json"
             write_json(duplicate, {})
             self.assertIn("conflict", verify_round(root)["issues"][0])
+            # Model a broken link even on systems without symlink privileges.
+            resolve = Path.resolve
+            for missing in (duplicate.name, "baseline-gate.json"):
+                def broken(path, *args, **kwargs):
+                    if path.name == missing:
+                        raise FileNotFoundError("Unavailable receipt target")
+                    return resolve(path, *args, **kwargs)
+
+                with patch.object(Path, "resolve", broken):
+                    self.assertIn("Unavailable receipt target", verify_round(root)["issues"][0])
             duplicate.unlink()
             gate_path = root / "baseline-gate.json"
             saved = gate_path.read_bytes()

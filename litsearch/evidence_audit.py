@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .core import norm_doi
-from .jsonio import JSONReader
+from .jsonio import JSONReader, _unique_object
 
 _ID = re.compile(r"E\d+")
 # Match ordinary [E01] directly. Leave non-citations such as [E01 result](file) alone.
@@ -25,8 +25,19 @@ _GROUP_ITEM = re.compile(r"\s*(E\d+)\s*([,，、;；\]])")
 _PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
 
 
-def _evidence_index(evidence_bytes: bytes) -> dict[str, dict]:
-    records = json.loads(evidence_bytes.decode("utf-8-sig"))["evidence"]
+def _evidence_index(path: Path, *, expected: str | None = None,
+                    root: Path | None = None) -> tuple[dict[str, dict], str]:
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError(f"SHA256 mismatch: {path.relative_to(root) if root else path.name}")
+    text = raw.decode("utf-8-sig")
+    del raw
+    # Preserve per-card diagnostics for nonfinite readings. Never take the last duplicate field.
+    try:
+        records = json.JSONDecoder(object_pairs_hook=_unique_object, parse_constant=float).decode(text)["evidence"]
+    except RecursionError as exc:
+        raise ValueError("Evidence JSON nesting is too deep") from exc
     if not isinstance(records, list):
         raise ValueError("Expected a list of evidence records")
     evidence = {}
@@ -37,7 +48,7 @@ def _evidence_index(evidence_bytes: bytes) -> dict[str, dict]:
         if not isinstance(key, str) or not _ID.fullmatch(key) or key in evidence:
             raise ValueError(f"Invalid or duplicate evidence ID: {key}")
         evidence[key] = card
-    return evidence
+    return evidence, digest
 
 
 def _references(draft: str) -> set[str]:
@@ -63,9 +74,8 @@ def _references(draft: str) -> set[str]:
 
 def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
     """Check evidence records linked by a draft and hash the bytes checked."""
-    raw, draft = evidence_file.read_bytes(), draft_file.read_bytes()
-    evidence, digest = _evidence_index(raw), hashlib.sha256(raw).hexdigest()
-    del raw
+    draft = draft_file.read_bytes()
+    evidence, digest = _evidence_index(evidence_file)
     return _gate(evidence, digest, draft)
 
 
@@ -73,6 +83,7 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
           checked: set[str] | None = None) -> dict[str, Any]:
     references = _references(draft_bytes.decode("utf-8-sig"))
     faults = []
+    last_doi = last_url = None
     for key in sorted(references):
         if checked is not None and key in checked:
             continue
@@ -82,26 +93,34 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
             continue
         if card.get("level") != "primary_full_text" or card.get("check") != "matched":
             faults.append(f"{key}: primary full-text evidence and a source match are required")
-        source = urlsplit(str(card.get("url", "")))
-        if not norm_doi(card.get("doi")) or source.scheme != "https" or not source.hostname:
-            faults.append(f"{key}: missing DOI or HTTPS source")
+        # Only reuse the format check for exactly the same identifiers.
+        doi, url = card.get("doi"), card.get("url", "")
+        if last_doi is None or doi != last_doi or url != last_url:
+            source = urlsplit(str(url))
+            if not norm_doi(doi) or source.scheme != "https" or not source.hostname:
+                faults.append(f"{key}: missing DOI or HTTPS source")
+            else:
+                last_doi, last_url = doi, url
         locator, note = card.get("locator"), card.get("note")
         if not (isinstance(locator, str) and locator.strip() and isinstance(note, str) and note.strip()):
             faults.append(f"{key}: missing locator or evidence note")
-        if card.get("kind") == "quantitative":
+        kind = card.get("kind")
+        if isinstance(kind, str) and kind.strip().casefold() == "quantitative":
             for field in ("metric", "value", "unit", "conditions", "baseline"):
                 value = card.get(field)
-                present = isinstance(value, str) and bool(value.strip())
-                if field == "value":
-                    present = present or type(value) is int or (isinstance(value, float) and isfinite(value))
-                if not present:
-                    faults.append(f"{key}: missing {field}")
-        if card.get("method") in ("ocr", "image_table", "figure_readout"):
+                if isinstance(value, str) and value.strip():
+                    continue
+                if field == "value" and (type(value) is int or (isinstance(value, float) and isfinite(value))):
+                    continue
+                faults.append(f"{key}: missing {field}")
+        method = card.get("method")
+        if isinstance(method, str) and method.strip().casefold() in ("ocr", "image_table", "figure_readout"):
             visual_check = card.get("visual_check")
             if isinstance(visual_check, str):
-                visual_check = visual_check.strip().casefold() not in {
-                    "", "0", "false", "no", "none", "null", "n/a", "pending", "unchecked", "not checked",
-                }
+                label = visual_check.strip().casefold()
+                visual_check = label not in {
+                    "", "0", "false", "no", "none", "null", "n/a", "pending", "unchecked",
+                } and not re.fullmatch(r"not\s+checked", label)
             if visual_check is not True:
                 faults.append(f"{key}: extraction requires a recorded visual check")
 
@@ -167,6 +186,15 @@ def _check_reader_copy(path: Path, expected: str) -> None:
             raise ValueError("SHA256 mismatch: review.md copy")
 
 
+def _has_entry(path: Path) -> bool:
+    """A dangling link is present, and must not be treated as a missing receipt."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def verify_round(round_dir: Path, *, reader_copy: Path | None = None) -> dict[str, Any]:
     """Recheck a saved review package and its optional correction."""
     root = round_dir.resolve()
@@ -198,11 +226,16 @@ def verify_round(round_dir: Path, *, reader_copy: Path | None = None) -> dict[st
         names = (f"{draft}-gate.json", f"gate-{draft}.json")
         found = False
         for name in names:
-            try:
-                (directory / name).lstat()
-            except FileNotFoundError:
+            # Resolving the required entry already checks existence. Probe only
+            # the optional second name or a failed resolution for a dangling link.
+            if found and not _has_entry(directory / name):
                 continue
-            receipt = confined(directory, name)
+            try:
+                receipt = confined(directory, name)
+            except FileNotFoundError:
+                if found or _has_entry(directory / name):
+                    raise
+                continue
             saved = read_json(receipt)
             if type(saved.get("linked_evidence")) is not int or saved != computed:
                 raise ValueError(f"Gate receipt mismatch or conflict: {receipt.relative_to(root)}")
@@ -213,28 +246,24 @@ def verify_round(round_dir: Path, *, reader_copy: Path | None = None) -> dict[st
     def check_version(directory, hashes):
         if not isinstance(hashes, dict):
             raise ValueError(f"Missing SHA256 map: {directory.relative_to(root)}")
-        files = {
-            key: confined(directory, name)
-            for key, name in (
-                ("evidence", "evidence.json"), ("baseline", "baseline.md"), ("revised", "revised.md"),
-            )
-        }
-        evidence = None
+        source = confined(directory, "evidence.json")
+        files = {"evidence": source}
+        evidence, digest = _evidence_index(source, expected=str(hashes.get("evidence", "")).lower(), root=root)
         checked = set()
         for draft in ("baseline", "revised"):
             # Decode once per version. Still check for a replaced file between drafts.
-            raw = files["evidence"].read_bytes()
-            digest = hashlib.sha256(raw).hexdigest()
-            if digest != str(hashes.get("evidence", "")).lower():
-                raise ValueError(f"SHA256 mismatch: {files['evidence'].relative_to(root)}")
-            if evidence is None:
-                evidence = _evidence_index(raw)
-            del raw
+            if draft == "revised" and hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"SHA256 mismatch: {source.relative_to(root)}")
+            files[draft] = confined(directory, f"{draft}.md")
             computed = _gate(evidence, digest, files[draft].read_bytes(), checked)
             if computed["draft_sha256"] != str(hashes.get(draft, "")).lower():
                 raise ValueError(f"SHA256 mismatch: {files[draft].relative_to(root)}")
             if computed["status"] != "structural_pass":
                 raise ValueError(f"Recomputed gate failed: {files[draft].relative_to(root)}")
+            if draft == "baseline":
+                # Their IDs suffice after a pass. Keep the cards unique to the next draft.
+                for key in checked:
+                    del evidence[key]
             check_receipts(directory, draft, computed)
         return files
 
@@ -285,7 +314,7 @@ def verify_round(round_dir: Path, *, reader_copy: Path | None = None) -> dict[st
                 if key in correction and confined(root, correction[key]) != expected:
                     raise ValueError(f"Correction {key} does not match the reviewed file")
             manifest = review.parent / "sha256.json"
-            if manifest.exists() or manifest.is_symlink():
+            if _has_entry(manifest):
                 recorded = read_json(confined(review.parent, manifest.name))
                 for key in corrected_files:
                     if str(recorded.get(key, "")).lower() != str(corrected_hashes[key]).lower():
