@@ -97,6 +97,19 @@ _LIMIT = re.compile(
     r"|(?P<more>\b(?:(?:more|higher|greater) than|above|over|not at most|exceed(?:s|ed|ing)?)|多于|大于|高于|超过了?)"
     r"|(?P<approximate>\b(?:approximately|about|roughly)|大?约为?))\s*$", re.I
 )
+# "or more precisely" and "or higher sensitivity" start other phrases.
+# Require a boundary or a condition after the English bound.
+_PAUSE = r"\s*(?:\Z|[.,;:!?，。；：！？、)\]）】”’])"
+_BOUND_END = rf"(?={_PAUSE}|\s+(?:on|in|for|at|with|during|across|when|if|under)\b)"
+# Avoid directional uses such as 左右两侧 and phrases such as 以上述方法.
+_ZH_BOUND_END = rf"(?={_PAUSE}|\s*[的时者且并或和与则才后为算属可应])"
+_LIMIT_AFTER = re.compile(
+    rf"(?P<minimum>\s*以上{_ZH_BOUND_END}|\s+or\s+(?:higher|above|greater|more){_BOUND_END})"
+    rf"|(?P<maximum>\s*以下{_ZH_BOUND_END}|\s+or\s+(?:lower|below|fewer|less){_BOUND_END})"
+    r"|(?P<above_reference>\s+or\s+(?:higher|greater|more)\s+than\b)"
+    r"|(?P<below_reference>\s+or\s+(?:lower|fewer|less)\s+than\b)"
+    rf"|(?P<approximate>\s*左右{_ZH_BOUND_END})", re.I
+)
 _IMPROVEMENT = re.compile(rf"\b(?:({_NEGATED_RESULT}|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
@@ -184,6 +197,15 @@ def _modifiers(text: str, start: int, end: int) -> dict:
     before = normalize_scientific_text(text[max(0, start - 64):start])
     before = _CONTRACTION.sub("not", " ".join(before.split()))
     after = normalize_scientific_text(text[end:end + 32])
+    result = _change_or_limit(before, after)
+    # Keep both parts of "did not increase by 5% or more". A bound
+    # cannot replace a negation, a direction or a change of basis.
+    if limit := _LIMIT_AFTER.match(text, end):
+        result["trailing_limit"] = limit.lastgroup
+    return result
+
+
+def _change_or_limit(before: str, after: str) -> dict:
     marker = _LIMIT.search(before) or _IMPROVEMENT.search(before) or _CHANGE_BEFORE.search(before)
     if marker:
         # Keep "never failed to rise" intact. Neither a shorter negative nor
@@ -466,13 +488,15 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
             conflicts.append("condition")
         conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
         missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
-        if "value_relation" in reported and "value_relation" not in stated:
-            conflicts.append("value_relation")
+        for field in ("value_relation", "trailing_limit"):
+            if field in reported and field not in stated:
+                conflicts.append(field)
         if reported.get("change_negation") and "change_negation" not in stated:
             conflicts.append("change_negation")
         if reported.get("change_basis") == "delta" and "change_basis" not in stated:
             conflicts.append("change_basis")
-        if "change_direction" in reported and not stated and "change_basis" not in reported:
+        if ("change_direction" in reported and "change_basis" not in reported
+                and not (stated.keys() - {"trailing_limit"})):
             missing.append("change_basis")
         if (ambiguous or _shared_value(quote, values)) and "ambiguous_attribution" not in issues:
             issues.append("ambiguous_attribution")
