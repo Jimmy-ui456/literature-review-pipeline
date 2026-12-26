@@ -71,6 +71,31 @@ def _atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> Non
         handle.write(text)
 
 
+def write_discovery_provenance(path: Path, provenance: dict[str, Any]) -> None:
+    """Write the same compact object without encoding all observations in a single string."""
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+    batch = 16
+    if not any(isinstance(value, list) and len(value) > batch for value in provenance.values()):
+        _atomic_write_text(path, encode(provenance) + "\n")
+        return
+    with _atomic_text_writer(path) as handle:
+        handle.write("{")
+        for index, (key, value) in enumerate(provenance.items()):
+            if index:
+                handle.write(",")
+            if not isinstance(value, list) or len(value) <= batch or not isinstance(key, str):
+                # Keep the standard encoder's key escaping and scalar formatting.
+                handle.write(encode({key: value})[1:-1])
+                continue
+            handle.write(encode(key) + ":[")
+            for start in range(0, len(value), batch):
+                if start:
+                    handle.write(",")
+                handle.write(encode(value[start:start + batch])[1:-1])
+            handle.write("]")
+        handle.write("}\n")
+
+
 _RECORD_FIELDS = tuple(field.name for field in fields(Record))
 
 

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from openpyxl import load_workbook
 
+from litsearch import outputs
 from litsearch.core import key_for, record_fingerprint
 from litsearch.evidence import write_review_bundle
 from litsearch.models import SOURCE_QUARANTINE, AuditEvent, Record
@@ -21,6 +22,50 @@ from litsearch.topics import keyword_topic
 
 
 class OutputSafetyTests(unittest.TestCase):
+    def test_provenance_batches_match_the_original_compact_json_bytes(self):
+        row = {"title": "测量 𝛼\nΔ", "source": 'a\\b"c', "fields": [None, -1.5, {"x": True}]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "discovery_provenance.json"
+            for count in (0, 1, 16, 17, 32, 129):
+                rows = [{**row, "n": i} for i in range(count)]
+                data = {"schema_version": 1, 'a"\n': rows, "observations": rows[::-1],
+                        "empty": [], "plan": {"name": "Δ"}, "partial": False}
+                expected = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                with self.subTest(count=count):
+                    outputs.write_discovery_provenance(path, data)
+                    self.assertEqual(path.read_bytes(), (expected + os.linesep).encode())
+                    self.assertEqual(data, json.loads(expected))
+            outputs.write_discovery_provenance(path, {})
+            self.assertEqual(path.read_bytes(), ("{}" + os.linesep).encode())
+
+    def test_provenance_limits_each_array_block_and_retains_the_last_complete_file(self):
+        encode = json.JSONEncoder.encode
+        sizes, objects = [], []
+
+        def track(encoder, value):
+            if isinstance(value, list):
+                sizes.append(len(value))
+            elif isinstance(value, dict):
+                objects.append(value)
+            return encode(encoder, value)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "discovery_provenance.json"
+            records = [{"n": i} for i in range(513)]
+            with patch.object(json.JSONEncoder, "encode", track):
+                small = {"observations": records[:16], "plan": {"schema_version": 1}}
+                outputs.write_discovery_provenance(path, small)
+                self.assertEqual(objects, [small])
+                outputs.write_discovery_provenance(path, {"observations": records})
+            self.assertGreater(len(sizes), 1)
+            self.assertEqual(sum(sizes), len(records))
+            original = path.read_bytes()
+            for bad, error in ((float("nan"), ValueError), (object(), TypeError)):
+                with self.assertRaises(error):
+                    outputs.write_discovery_provenance(path, {"observations": [*records, {"bad": bad}]})
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_streamed_xlsx_preserves_filters_styles_and_text_cells(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "table.xlsx"
