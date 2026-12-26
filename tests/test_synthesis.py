@@ -118,6 +118,41 @@ class SynthesisTests(unittest.TestCase):
             self.assertEqual([g["dois"] for g in report["groups"]], [["10.1234/synthetic-validation"]] * 2)
             self.assertFalse(report["unresolved_numeric"])
 
+    def test_fullwidth_and_invisible_heading_text_cannot_supply_or_hide_citations(self):
+        from litsearch.claim_links import audit
+
+        catalog = load_catalog([self.run_dir])
+        for i, (title, first, second) in enumerate([
+            ("比较［7］", "验证［2–4］", "题目 [\u200b8]"),
+            ("\u200b References", "参考文献 \u200b", "图示［样例］"),
+        ]):
+            with self.subTest(title=title):
+                spec = outline(*self.ids)
+                spec["title"] = title
+                spec["points"][0]["section"] = first
+                spec["points"][1]["section"] = second
+                out = self.root / f"case-{i}"
+                summary = self.make(out, outline_file=save(self.spec, spec))
+                saved = read(out / "outline.json")
+                self.assertEqual(saved["title"], title)
+                self.assertEqual([p["section"] for p in saved["points"]], [first, second])
+                self.assertEqual((summary["exported_points"], summary["cited_papers"]), (2, 1))
+                for ext in (["md", "docx"] if summary["word"] else ["md"]):
+                    report = audit(out / f"manuscript.{ext}", catalog)
+                    self.assertEqual([r["claim_ids"] for r in report["sentences"]], [[k] for k in self.ids])
+                    self.assertFalse(report["document_issues"])
+                md = (out / "manuscript.md").read_text(encoding="utf8")
+                self.assertIn("比较〔7〕" if i == 0 else "图示［样例］", md)
+                tex = (out / "manuscript.tex").read_text(encoding="utf8")
+                self.assertNotIn("\u200b", tex)
+                self.assertIn(r"\allowbreak{}", tex.split(r"\begin{thebibliography}")[0])
+                if summary["word"]:
+                    from litsearch_zotero.dynamic_citations import scan
+                    scanned = scan(out / "manuscript.docx")
+                    self.assertFalse(scanned["existing_bibliography"])
+                    self.assertFalse(scanned["unresolved_numeric"])
+                    self.assertEqual(len(scanned["groups"]), 2)
+
     def test_claim_reorder_is_stable_and_wrong_role_withheld(self):
         new = fixture(self.root / "new", reverse=True)
         self.assertEqual(self.ids[::-1], list(load_catalog([new]).claims))
