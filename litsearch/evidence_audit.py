@@ -13,10 +13,17 @@ from urllib.parse import urlsplit
 
 from .core import norm_doi
 
+_ID = re.compile(r"E\d+")
+# Match ordinary [E01] directly. Leave non-citations such as [E01 result](file) alone.
+_MARKER = re.compile(
+    r"\[(E\d+)\]|\[\s*(?:[,，、;；]\s*)?E\d+"
+    r"(?=\s*(?:[\[\],，、;；/–—-]|E\d|\Z))"
+)
+_GROUP_ITEM = re.compile(r"\s*(E\d+)\s*([,，、;；\]])")
+_PARAGRAPH_BREAK = re.compile(r"\n[^\S\n]*\n")
 
-def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
-    """Check evidence records linked by a draft and hash the bytes checked."""
-    evidence_bytes, draft_bytes = evidence_file.read_bytes(), draft_file.read_bytes()
+
+def _evidence_index(evidence_bytes: bytes) -> dict[str, dict]:
     records = json.loads(evidence_bytes.decode("utf-8-sig"))["evidence"]
     if not isinstance(records, list):
         raise ValueError("Expected a list of evidence records")
@@ -25,16 +32,48 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
         if not isinstance(card, dict):
             raise ValueError("Expected an object for each evidence record")
         key = card.get("id")
-        if not isinstance(key, str) or not re.fullmatch(r"E\d+", key) or key in evidence:
+        if not isinstance(key, str) or not _ID.fullmatch(key) or key in evidence:
             raise ValueError(f"Invalid or duplicate evidence ID: {key}")
         evidence[key] = card
+    return evidence
 
-    draft = draft_bytes.decode("utf-8-sig")
-    references = set(re.findall(r"\[(E\d+)\]", draft))
+
+def _references(draft: str) -> set[str]:
+    """Count explicit IDs, never infer a range or silently discard a malformed group."""
+    references = set()
+    for match in _MARKER.finditer(draft):
+        if single := match[1]:
+            references.add(single)
+            continue
+        start = position = match.start() + 1
+        while item := _GROUP_ITEM.match(draft, position):
+            references.add(item[1])
+            position = item.end()
+            if item[2] == "]":
+                break
+        if item is None or _PARAGRAPH_BREAK.search(draft, start, position):
+            line = draft.count("\n", 0, start) + 1
+            raise ValueError(f"List each evidence ID explicitly on line {line}, e.g. [E01, E02]")
     if not references:
         raise ValueError("No evidence IDs in draft; use [E01] after a supported claim")
+    return references
+
+
+def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
+    """Check evidence records linked by a draft and hash the bytes checked."""
+    raw, draft = evidence_file.read_bytes(), draft_file.read_bytes()
+    evidence, digest = _evidence_index(raw), hashlib.sha256(raw).hexdigest()
+    del raw
+    return _gate(evidence, digest, draft)
+
+
+def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
+          checked: set[str] | None = None) -> dict[str, Any]:
+    references = _references(draft_bytes.decode("utf-8-sig"))
     faults = []
     for key in sorted(references):
+        if checked is not None and key in checked:
+            continue
         card = evidence.get(key)
         if not card:
             faults.append(f"{key}: missing evidence")
@@ -44,7 +83,8 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
         source = urlsplit(str(card.get("url", "")))
         if not norm_doi(card.get("doi")) or source.scheme != "https" or not source.hostname:
             faults.append(f"{key}: missing DOI or HTTPS source")
-        if not all(isinstance(card.get(field), str) and card[field].strip() for field in ("locator", "note")):
+        locator, note = card.get("locator"), card.get("note")
+        if not (isinstance(locator, str) and locator.strip() and isinstance(note, str) and note.strip()):
             faults.append(f"{key}: missing locator or evidence note")
         if card.get("kind") == "quantitative":
             for field in ("metric", "value", "unit", "conditions", "baseline"):
@@ -63,9 +103,11 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
             if visual_check is not True:
                 faults.append(f"{key}: extraction requires a recorded visual check")
 
+    if checked is not None and not faults:
+        checked.update(references)
     return {
         "status": "fail" if faults else "structural_pass",
-        "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
+        "evidence_sha256": digest,
         "draft_sha256": hashlib.sha256(draft_bytes).hexdigest(),
         "linked_evidence": len(references),
         "issues": faults,
@@ -110,11 +152,20 @@ def verify_round(round_dir: Path) -> dict[str, Any]:
                 ("evidence", "evidence.json"), ("baseline", "baseline.md"), ("revised", "revised.md"),
             )
         }
+        evidence = None
+        checked = set()
         for draft in ("baseline", "revised"):
-            computed = gate(files["evidence"], files[draft])
-            for key, digest in (("evidence", computed["evidence_sha256"]), (draft, computed["draft_sha256"])):
-                if digest != str(hashes.get(key, "")).lower():
-                    raise ValueError(f"SHA256 mismatch: {files[key].relative_to(root)}")
+            # Decode once per version. Still check for a replaced file between drafts.
+            raw = files["evidence"].read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != str(hashes.get("evidence", "")).lower():
+                raise ValueError(f"SHA256 mismatch: {files['evidence'].relative_to(root)}")
+            if evidence is None:
+                evidence = _evidence_index(raw)
+            del raw
+            computed = _gate(evidence, digest, files[draft].read_bytes(), checked)
+            if computed["draft_sha256"] != str(hashes.get(draft, "")).lower():
+                raise ValueError(f"SHA256 mismatch: {files[draft].relative_to(root)}")
             if computed["status"] != "structural_pass":
                 raise ValueError(f"Recomputed gate failed: {files[draft].relative_to(root)}")
             names = (f"{draft}-gate.json", f"gate-{draft}.json")
