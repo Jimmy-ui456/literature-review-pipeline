@@ -5,6 +5,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import Enum
 
 
@@ -114,8 +115,12 @@ _PHYSICAL_UNIT = (
     r"毫秒|微秒|纳秒|秒|分钟|小时|摄氏度|赫兹|千赫|兆赫|吉赫|分贝|毫瓦|瓦特|毫伏|伏特|"
     r"纳米|微米|毫米|厘米|千米|毫升|微升|开尔文|欧姆|毫安|安培|电子伏特))"
 )
+_ENGINEERING_UNIT = (
+    r"(?:nm\s*/\s*(?:min|s|cycle|循环)|[ÅÅ]\s*/\s*(?:min|s|cycle)|"
+    r"[uμµ]m\s*/\s*(?:h|min)|[ÅÅ]|wph|片\s*/\s*(?:小时|h|批)|英寸|腔室|腔|LPM|(?-i:M))"
+)
 _KNOWN_QUANTITY_UNIT = (
-    rf"(?:{_RATIO_UNIT}|{_PERCENT_ERROR}|"
+    rf"(?:{_ENGINEERING_UNIT}|{_RATIO_UNIT}|{_PERCENT_ERROR}|"
     rf"(?:mM|μM|µM|uM|nM|pM)|{_PERCENT_UNIT}|{_PHYSICAL_UNIT})"
 )
 _KNOWN_QUANTITY_RE = re.compile(
@@ -125,6 +130,8 @@ _KNOWN_QUANTITY_RE = re.compile(
 _STAT_PREFIX = r"(?<![A-Za-z0-9_])(?:p(?:[- ]?value|\s+for\s+trend)?|n|r(?:²|\^2)?)\s*(?:[<>]=?|[=≤≥≈])\s*"
 _STATISTIC = re.compile(rf"{_STAT_PREFIX}{_SIGNED}(?![A-Za-z0-9_])", re.I)
 _STAT_COMMA = re.compile(rf"{_STAT_PREFIX}[+−-]?\d+,\d", re.I)
+_RATIO = re.compile(rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*:\s*{_DECIMAL}(?![A-Za-z0-9_:]|\.\d)")
+_SPLIT_EXPONENT = re.compile(rf"{_DECIMAL}\s+[eE]\s*\d+\s*{_KNOWN_QUANTITY_UNIT}(?![A-Za-z0-9_])")
 _LABEL = re.compile(
     r"(?:\b(?:fig(?:ure)?|panel|table)\.?|图|表)\s*\d+\s*(?-i:[A-Z])(?![A-Za-z0-9_])|"
     r"\b(?:"
@@ -224,6 +231,65 @@ def quantity_candidates(text: str) -> list[str]:
             if not (unclear and unclear.overlaps(m)) and not _incomplete(m, hint=True)]
 
 
+# Review-time detection is broader than the versioned card hints. Always
+# re-read the actual quote, never trust an imported list of candidate numbers.
+_REVIEW_UNIT = (
+    rf"(?:{_ENGINEERING_UNIT}|{_RATIO_UNIT}|[mμµunp]M|{_PERCENT_UNIT}|{_PHYSICAL_UNIT}|"
+    r"(?:[-‐‑–—]\s*)?folds?|倍)(?:(?![A-Za-z0-9_])|(?<=%)(?=CI\b))"
+)
+_REVIEW_RE = re.compile(
+    rf"(?P<literal>{_CHINESE_RATIO}|{_STATISTIC.pattern}|{_RATIO.pattern})|"
+    rf"(?<![A-Za-z0-9_.^−⁻/⁄+<>≤≥≈~-])(?<!\d,)"
+    rf"(?P<value>(?:(?:[<>]=|[<>≤≥≈~])\s*)?{_VALUE_WITH_ERROR}"
+    rf"(?:\s*(?:{_REVIEW_UNIT}\s*)?(?:{_RANGE_SEP}|{_PLUS_MINUS})\s*{_VALUE_WITH_ERROR})?)"
+    rf"\s*(?P<unit>{_REVIEW_UNIT})",
+    re.I,
+)
+
+
+def reading_key(value: str, unit: str) -> tuple[str, str]:
+    """Permit typography changes only. Do not convert units or ignore SI case."""
+    def compact(text: str) -> str:
+        view = normalize_scientific_text(text).strip().replace("−", "-")
+        view = re.sub(r"\s+", " ", view)
+        # In particular, 8 2.1 cannot become 82.1.
+        return re.sub(r"(?<!\d) | (?!\d)", "", view)
+
+    symbol = compact(unit)
+    if re.fullmatch(r"[-‐‑–—]folds?", symbol, re.I):
+        symbol = symbol[1:]
+    return compact(value), symbol
+
+
+@dataclass(frozen=True, slots=True)
+class Reading:
+    text: str
+    start: int
+    end: int
+    key: tuple[str, str]
+
+
+def readings(text: str) -> list[Reading]:
+    """Return whole readings and their original character offsets, never a suffix."""
+    if not _NUMERAL.search(text):
+        return []
+    view = _comparable(text)
+    labels = _Covered(m.span() for m in _LABEL.finditer(view))
+    unclear = _Covered(m.span() for m in _UNCLEAR_PRODUCT.finditer(view)) if _HAS_PRODUCT.search(view) else None
+    result = []
+    for match in _REVIEW_RE.finditer(view):
+        if (labels.contains(match) or (unclear and unclear.overlaps(match))
+                or _incomplete(match, hint=True)):
+            continue
+        start, end = match.span()
+        raw = text[start:end]
+        # Statistics and ratios retain the operator and both operands.
+        key = (reading_key(raw, "") if match["literal"] is not None
+               else reading_key(text[match.start("value"):match.end("value")], match["unit"]))
+        result.append(Reading(raw, start, end, key))
+    return result
+
+
 class _Covered:
     """Index intervals by start to avoid rescanning all quantities for every cue."""
 
@@ -263,6 +329,7 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     if "<" in normalized and ">" in normalized:
         normalized = render_numeric_superscripts(normalized)
     if (("," in normalized and (_COMMA_NUMBER.search(normalized) or _STAT_COMMA.search(normalized)))
+            or (("e" in normalized or "E" in normalized) and _SPLIT_EXPONENT.search(normalized))
             or ("(" in normalized and _AMBIGUOUS_PAREN.search(normalized))
             or (_HAS_PRODUCT.search(normalized) and _UNCLEAR_PRODUCT.search(normalized))):
         return QuantitySignal.NEEDS_REVIEW
@@ -270,6 +337,7 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     known_matches = [m for m in _KNOWN_QUANTITY_RE.finditer(normalized) if not labels.contains(m)]
     known_matches.extend(_FOLD_QUANTITY_RE.finditer(normalized))
     known_matches.extend(_STATISTIC.finditer(normalized))
+    known_matches.extend(_RATIO.finditer(normalized))
     if any(_incomplete(match) for match in known_matches):
         return QuantitySignal.NEEDS_REVIEW
     consumed_spans = _Covered(match.span() for match in known_matches)

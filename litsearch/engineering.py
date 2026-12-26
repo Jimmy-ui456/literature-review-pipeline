@@ -11,32 +11,29 @@ import json
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
+from .citation_numbers import NUMERIC_GROUPS, REFERENCE_LABEL, rendered_numbers
+from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import DOI_CONTRIBUTION, doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
 from .models import Record
 from .net import HttpClient, NetworkError
 from .outputs import _atomic_write_text, _write_csv
+from .quantities import QuantitySignal, classify_quantity_signal, readings
 from .source_notices import crossref_links, distinct_links
 
-VERSION = "engineering-preflight-1.0"
+VERSION = "engineering-preflight-1.1"
 KINDS = {"research", "review", "facility", "vendor", "institution", "hazard", "bibliography"}
 LEVELS = {"full_text", "official_document", "abstract", "excerpt", "bibliographic", "unconfirmed"}
 CONTEXT = ("target_material", "protected_material", "composition", "chemistry", "temperature",
            "duration", "geometry", "metric", "value", "unit", "measurement", "uncertainty", "limitations")
-NUM = r"\d+(?:\.\d+)?"
-MEASURE_RE = re.compile(
-    rf"(?<![\w.]){NUM}(?:\s*(?:±|[-–—]|至|to)\s*{NUM})?\s*"
-    r"(?:nm\s*/\s*(?:min|s|cycle)|[ÅÅ]\s*/\s*(?:min|s|cycle)|"
-    r"[uμµ]m\s*/\s*(?:h|min)|nm|[uμµ]m|mm|[ÅÅ]|°\s*C|℃|"
-    r"wph|片\s*/\s*(?:小时|h)|nm\s*/\s*循环|%|％|英寸|腔室|腔|片\s*/\s*批|"
-    r"LPM|M(?![a-z])|:\s*\d+(?:\.\d+)?)", re.I)
 _LINK_BODY = rf"(?:[^\s<>]|{DOI_CONTRIBUTION})+(?=\s|>|$)"
 URL_RE = re.compile(r"https?://" + _LINK_BODY)
 DOI_RE = re.compile(r"(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])" + _LINK_BODY)
@@ -146,16 +143,46 @@ def document_paragraphs(path: Path) -> list[str]:
     return _document_input(path, fingerprint=False)[0]
 
 
-def _document_input(path: Path, *, fingerprint: bool) -> tuple[list[str], str | None]:
+def _docx_input(path: Path, fingerprint: bool) -> tuple[bytes, str | None]:
+    """Hash and extract from the same open file, including on concurrent replacement."""
+    with path.open("rb") as handle:
+        def checksum() -> str:
+            handle.seek(0)
+            value = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                value.update(chunk)
+            return value.hexdigest()
+
+        initial = checksum() if fingerprint else None
+        try:
+            with ZipFile(handle) as archive:
+                if archive.namelist().count("word/document.xml") != 1:
+                    raise ValueError("Expected exactly one DOCX main document")
+                info = archive.getinfo("word/document.xml")
+                if info.file_size > 30 * 1024 * 1024:
+                    raise ValueError("DOCX XML exceeds 30 MB")
+                xml = archive.read(info)
+        except BadZipFile as exc:
+            raise ValueError("Invalid DOCX archive") from exc
+        if initial and initial != checksum():
+            raise ValueError("DOCX changed while being read")
+        if b"<!DOCTYPE" in xml:
+            raise ValueError("DOCX XML must not contain a DTD")
+        return xml, initial
+
+
+def _document_input(path: Path, *, fingerprint: bool,
+                    inspect_word: Callable[[bytes, ET.Element], None] | None = None) -> tuple[list[str], str | None]:
     if path.suffix.lower() == ".docx":
-        # DOCX uses selective ZIP reads. Do not buffer the entire archive to extract text.
-        with ZipFile(path) as z:
-            info = z.getinfo("word/document.xml")
-            if info.file_size > 30 * 1024 * 1024:
-                raise ValueError("DOCX XML exceeds 30 MB")
-            root = ET.fromstring(z.read(info))
-            return ["".join(
-                t.text or "" for t in p.findall(".//w:t", NS)) for p in root.findall(".//w:body//w:p", NS)], None
+        xml, file_hash = _docx_input(path, fingerprint)
+        try:
+            root = ET.fromstring(xml)
+        except ET.ParseError as exc:
+            raise ValueError("Invalid DOCX XML") from exc
+        if inspect_word:
+            inspect_word(xml, root)
+        return ["".join(t.text or "" for t in p.findall(".//w:t", NS))
+                for p in root.findall(".//w:body//w:p", NS)], file_hash
     if path.suffix.lower() not in {".md", ".txt"}:
         raise ValueError("document must be DOCX/Markdown/plain text")
     text, file_hash = _decode_input(path.read_bytes(), fingerprint)
@@ -169,18 +196,21 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
         line = raw.replace("\u200b", "").strip()
         if not line:
             continue
-        if re.fullmatch(r"(?:#+\s*)?(?:附录\s*[A-Z一二三0-9]+\s*[|｜:：、]?\s*)?参考文献(?:与(?:来源|可核验原始来源))?", line):
+        if re.fullmatch(r"(?:#+\s*)?(?:附录\s*[A-Z一二三0-9]+\s*[|｜:：、]?\s*)?"
+                        r"(?:参考文献(?:与(?:来源|可核验原始来源))?|References|Bibliography)", line, re.I):
             in_refs = True
             continue
         if not in_refs:
             body.append(line)
             continue
-        m = re.match(r"^\[(\d+)\]\s*(.*)", line)
+        m = REFERENCE_LABEL.match(line)
         if m:
-            current = m[1]
+            current = str(int(m[1]))
+            if current == "0":
+                errors.append("invalid_reference_number:0")
             if current in refs:
                 errors.append("duplicate_reference_number:" + current)
-            refs[current] = m[2]
+            refs[current] = line[m.end():].lstrip()
         elif current:
             refs[current] += " " + line
     if not in_refs:
@@ -188,12 +218,16 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
     return body, refs, errors
 
 
-def _citations(text: str) -> set[str]:
-    ids = set(re.findall(r"\[(\d+)\]", text))
-    for start, end in re.findall(r"\[(\d+)\]\s*[-–—]\s*\[(\d+)\]", text):
-        a, b = int(start), int(end)
-        if 0 < b - a <= 1000:
-            ids.update(str(n) for n in range(a, b + 1))
+def _citations(text: str, errors: list[str] | None = None, paragraph: int = 0) -> set[str]:
+    ids: set[str] = set()
+    clean = DOI_RE.sub(" ", URL_RE.sub(" ", text))
+    for match in NUMERIC_GROUPS.finditer(clean):
+        try:
+            ids.update(rendered_numbers(match[0]))
+        except ValueError:
+            if errors is None:
+                raise
+            errors.append(f"invalid_citation_group:paragraph_{paragraph}:{match[0][:64]}")
     return ids
 
 
@@ -207,11 +241,27 @@ def _matches_terms(text: str, terms: list[str]) -> bool:
                for term in terms)
 
 
-def quantity_hints(text: str) -> list[str]:
+def _measurement_text(text: str) -> str:
     # Exclude identifiers, URLs and citation numbering; hints never become data.
     clean = DOI_RE.sub(" ", URL_RE.sub(" ", text))
-    clean = re.sub(r"\[\d+\]", " ", clean)
-    return [m[0] for m in MEASURE_RE.finditer(clean)]
+    return NUMERIC_GROUPS.sub(" ", clean)
+
+
+def quantity_hints(text: str) -> list[str]:
+    return [r.text for r in readings(_measurement_text(text))]
+
+
+def _quote_replays(quote: str, content: str) -> bool:
+    """Reject fragments that cut off signs, significant digits, ranges or units."""
+    excerpt, source = norm_title(quote), norm_title(content)
+    start = source.find(excerpt)
+    if not excerpt or start < 0:
+        return False
+    # Inspect the quote in context, without trusting digits cut from a reading.
+    nearby = source[max(0, start - 128):start + len(excerpt) + 128]
+    left = min(start, 128)
+    right = left + len(excerpt)
+    return not any(r.start < left < r.end or r.start < right < r.end for r in readings(nearby))
 
 
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
@@ -222,7 +272,8 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     paragraphs, document_hash = _document_input(document, fingerprint=True)
     body, refs, hard = split_document(paragraphs)
     del paragraphs
-    used = set().union(*(_citations(x) for x in body)) if body else set()
+    cited_numbers = [_citations(p, hard, i) for i, p in enumerate(body, 1)]
+    used = {n for numbers in cited_numbers for n in numbers}
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
     identity_groups: dict[str, list[str]] = {}
@@ -260,8 +311,8 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     coverage = []
     for f in protocol["facets"]:
         terms = list(map(_fold, f["terms"]))
-        hits = [p for p in body if _matches_terms(p, terms)]
-        cited_sources = {sid for p in hits for n in _citations(p) for sid in map_ids.get(n, ())}
+        hits = [numbers for p, numbers in zip(body, cited_numbers, strict=True) if _matches_terms(p, terms)]
+        cited_sources = {sid for numbers in hits for n in numbers for sid in map_ids.get(n, ())}
         kinds = {by_id[s]["kind"] for s in cited_sources}
         supported = bool(kinds.intersection(f["source_kinds"]))
         coverage.append({"id": f["id"], "label": f["label"], "mention_count": len(hits),
@@ -274,7 +325,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     if claims_path:
         claims, claims_hash = _json_input(claims_path, fingerprint=True)
         if (type(claims.get("schema_version")) is not int or claims.get("schema_version") != 1
-                or claims.get("document_sha256") != (document_hash or digest(document))):
+                or claims.get("document_sha256") != document_hash):
             raise ValueError("claim ledger is stale or has invalid schema")
         if not isinstance(claims.get("checks"), list):
             raise ValueError("claim ledger requires checks")
@@ -284,26 +335,31 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
             if not isinstance(key, str) or key in claim_checks:
                 raise ValueError(invalid_hash)
             claim_checks[key] = c
-        if claim_checks and claim_checks.keys() - map(text_digest, body):
+        occurrences = Counter(map(text_digest, body))
+        if any(occurrences[key] != 1 for key in claim_checks):
             raise ValueError(invalid_hash)
     quantities = []
     for i, paragraph in enumerate(body, 1):
         hints = quantity_hints(paragraph)
-        if not hints:
-            continue
         paragraph_hash = text_digest(paragraph)
         check = claim_checks.get(paragraph_hash)
-        issues = []
+        measured = _measurement_text(paragraph)
+        uncertain = classify_quantity_signal(measured) is QuantitySignal.NEEDS_REVIEW
+        if not hints and check is None and not uncertain:
+            continue
+        issues = ["ambiguous_quantity"] if uncertain else []
+        detail = {}
         if check is None:
             issues.append("structured_data_check_missing")
         else:
             context = check.get("context", {})
-            if not isinstance(context, dict) or any(not isinstance(context.get(k), str) or not context[k] for k in CONTEXT):
+            if not isinstance(context, dict) or any(not isinstance(context.get(k), str) or not context[k].strip()
+                                                    for k in CONTEXT):
                 issues.append("engineering_context_incomplete")
             elif any(context[k] == "not_reported" for k in CONTEXT[:-1]):
                 issues.append("condition_or_measurement_not_reported")
             cids = check.get("source_ids", [])
-            cited = set().union(*(map_ids.get(n, set()) for n in _citations(paragraph)))
+            cited = {sid for n in cited_numbers[i - 1] for sid in map_ids.get(n, ())}
             if (not isinstance(cids, list) or not cids or any(not isinstance(s, str) for s in cids)
                     or not set(cids) <= cited):
                 issues.append("claim_source_not_cited_here")
@@ -313,30 +369,28 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                     canonical_url(u) for u in by_id[cids[0]]["urls"]}):
                 issues.append("snapshot_source_binding_missing")
             snap = check.get("snapshot_path", "")
-            path = (claims_path.parent / snap).resolve() if snap else None
+            path = (claims_path.parent / snap).resolve() if isinstance(snap, str) and snap.strip() else None
             content = _snapshot_text(path, check.get("snapshot_sha256"))
             if content is None:
                 issues.append("source_snapshot_missing_or_changed")
             else:
                 quote = check.get("quote", "")
-                if not quote or norm_title(quote) not in norm_title(content) or not check.get("locator"):
+                if (not isinstance(quote, str) or not _quote_replays(quote, content)
+                        or not isinstance(check.get("locator"), str) or not check["locator"].strip()):
                     issues.append("quote_or_locator_not_replayable")
-                elif any(norm_title(x) not in norm_title(quote) for x in hints):
-                    issues.append("numeric_hint_not_in_evidence_quote")
-                elif (isinstance(context, dict) and isinstance(context.get("value"), str)
-                      and isinstance(context.get("unit"), str)):
-                    value = norm_title(context["value"])
-                    unit = norm_title(context["unit"])
-                    if (not re.search(r"(?<![\d.])" + re.escape(value) + r"(?![\d.])", norm_title(quote))
-                            or unit not in norm_title(quote)):
-                        issues.append("context_value_or_unit_not_in_quote")
+                elif ("engineering_context_incomplete" not in issues and isinstance(cids, list)
+                      and len(cids) == 1 and isinstance(cids[0], str)):
+                    detail = check_quantities(measured, context,
+                                              [{"id": cids[0], "quote": quote}], check.get("attribution"))
+                    issues.extend(detail.pop("issues"))
+                    detail.update(locator=check["locator"], source_id=cids[0])
         quantities.append({"paragraph": i, "paragraph_sha256": paragraph_hash, "hints": hints,
-                           "text": paragraph, "issues": issues,
+                           "text": paragraph, "issues": issues, **detail,
                            "status": "needs_review" if issues else "mechanical_checks_complete",
                            "scientific_support": "not_automatically_assessed"})
     return {"schema_version": 1, "tool_version": VERSION, "status": "preflight_only",
             "scientific_approval": False,
-            "inputs": {"document": {"path": str(document.resolve()), "sha256": document_hash or digest(document)},
+            "inputs": {"document": {"path": str(document.resolve()), "sha256": document_hash},
                        "catalog": {"path": str(catalog_path.resolve()), "sha256": catalog_hash},
                        "claims_sha256": claims_hash,
                        "protocol_sha256": text_digest(json.dumps(protocol, sort_keys=True, ensure_ascii=False))},
@@ -473,7 +527,8 @@ def main(argv=None) -> int:
     _atomic_write_text(out / "protocol_snapshot.json", json.dumps(protocol, ensure_ascii=False, indent=2))
     manifest = {"tool_version": VERSION, "action": args.action, "started_at_utc": datetime.now(timezone.utc).isoformat(),
                 "network_used": args.action == "search", "status": "running", "scientific_approval": False}
-    manifest["code_sha256"] = {p.name: digest(p) for p in (Path(__file__), Path(__file__).with_name("verification.py"))}
+    manifest["code_sha256"] = {name: digest(Path(__file__).with_name(name)) for name in (
+        "engineering.py", "verification.py", "citation_numbers.py", "quantities.py", "claim_checks.py")}
     _atomic_write_text(out / "run_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
     try:
         if args.action == "plan":
@@ -485,9 +540,15 @@ def main(argv=None) -> int:
             result = audit_report(Path(args.document), Path(args.catalog), protocol, Path(args.claims) if args.claims else None)
             fields = ["id", "label", "mention_count", "status", "semantic_completeness"]
             _write_csv(out / "coverage.csv", [{k: x[k] for k in fields} for x in result["coverage"]], fields)
-            _write_csv(out / "quantity_checks.csv", [{"paragraph": x["paragraph"], "hints": " ; ".join(x["hints"]),
-                       "issues": " ; ".join(x["issues"]), "text": x["text"]} for x in result["quantity_checks"]],
-                       ["paragraph", "hints", "issues", "text"])
+            _write_csv(out / "quantity_checks.csv", ({
+                "paragraph": x["paragraph"], "hints": " | ".join(x["hints"]),
+                "issues": " | ".join(x["issues"]), "text": x["text"],
+                "核对提示": "，".join(ISSUE_TEXT.get(k, k) for k in x["issues"]),
+                "来源": x.get("source_id", ""), "位置": x.get("locator", ""),
+                "冲突字段": "、".join(x.get("conflicting_fields", [])),
+                "需人工判读": "、".join(x.get("unchecked_fields", [])),
+            } for x in result["quantity_checks"]),
+                ["paragraph", "hints", "issues", "text", "核对提示", "来源", "位置", "冲突字段", "需人工判读"])
         _atomic_write_text(out / "result.json", json.dumps(result, ensure_ascii=False, indent=2))
         code = 2 if result.get("hard_issues") or result.get("review_items") or result["status"] == "failed" else (
             3 if result["status"] == "budget_truncated" else 0)

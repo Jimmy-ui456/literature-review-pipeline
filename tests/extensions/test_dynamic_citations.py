@@ -128,6 +128,55 @@ class DynamicCitationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             numeric_refs("[6–2]")
 
+    def test_separate_bracket_range_requires_interior_mapping_and_keeps_neighbors(self):
+        docx(self.source, ["Left [1]", "–", "[3], [5] right."])
+        refs = {str(n): f"10.1000/r{n}" for n in (1, 2, 3, 5)}
+        self.assertEqual(scan(self.source)["unresolved_numeric"], ["[1]–[3], [5]"])
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            scan(self.source, {k: v for k, v in refs.items() if k != "2"})
+        plan = prepare(self.source, [item(v, "ABCD000" + k) for k, v in refs.items()], references=refs)
+        self.assertEqual(plan["groups"][0]["dois"], list(refs.values()))
+        convert(plan, self.output)
+        body = document_root(self.output).find(f".//{{{W}}}p")
+        self.assertEqual(paragraph_text(body), "Left [1,2,3,4] right.")
+
+    def test_same_five_paper_document_in_word_and_report_preflight(self):
+        from litsearch.engineering import audit_report, load_protocol
+        catalog = self.root / "sources.json"
+        bindings = {i: item_binding(item(f"10.1234/ml-{i}", f"ABCD000{i}")) for i in range(1, 6)}
+        sources = [{"id": str(i), "doi": row["doi"], "kind": "research", "access_level": "abstract",
+                    "urls": ["https://example.org/paper/" + str(i)], "citation": "Synthetic benchmark",
+                    "audit_note": "offline fixture"} for i, row in bindings.items()]
+        catalog.write_text(json.dumps({"schema_version": 1, "sources": sources}), encoding="utf8")
+        et = xml_module()
+        for display in ("[1,3–5]", "[1], [3–5]", "[1], [3]–[5]"):
+            with self.subTest(display=display):
+                root = et.Element(f"{{{W}}}document", nsmap={"w": W})
+                body = et.SubElement(root, f"{{{W}}}body")
+                for label, numbers in ((display, (1, 3, 4, 5)), ("[2]", (2,))):
+                    p = et.SubElement(body, f"{{{W}}}p")
+                    items = [{"uris": [bindings[i]["uri"]], "itemData": bindings[i]["itemData"]} for i in numbers]
+                    payload = {"citationID": "test" + str(numbers[0]), "citationItems": items}
+                    p.extend(field_runs("ADDIN ZOTERO_ITEM CSL_CITATION " + json.dumps(payload), label))
+                heading = et.SubElement(body, f"{{{W}}}p")
+                et.SubElement(et.SubElement(heading, f"{{{W}}}r"), f"{{{W}}}t").text = "参考文献"
+                for i, binding in bindings.items():
+                    p = et.SubElement(body, f"{{{W}}}p")
+                    runs = field_runs("ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY",
+                                      f"[ {i} ] Synthetic benchmark. doi:{binding['doi']}.")
+                    p.extend(runs[0 if i == 1 else 3:None if i == 5 else -1])
+                with ZipFile(self.output, "w") as archive:
+                    archive.writestr("word/document.xml", xml_bytes(root))
+                before = sha256(self.output)
+                result = verify(self.output)
+                self.assertTrue(result["numeric_correspondence_verified"], result["errors"])
+                self.assertEqual(result["number_to_doi"], {str(i): b["doi"] for i, b in bindings.items()})
+                report = audit_report(self.output, catalog, load_protocol("wet_etch"))
+                self.assertEqual(report["hard_issues"], [])
+                self.assertEqual(report["uncited_reference_numbers"], [])
+                self.assertEqual(report["inputs"]["document"]["sha256"], before)
+                self.assertEqual(sha256(self.output), before)
+
     def test_identity_and_remote_api_guard(self):
         broken = item()
         broken["csljson"] = json.dumps([{"DOI": "10.1000/wrong"}])

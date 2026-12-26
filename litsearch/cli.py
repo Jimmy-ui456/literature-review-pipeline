@@ -644,11 +644,23 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
             )
         # Use all screened rows so human reviewers can rescue relevant rule false-negatives.
         # Rescued rows still need identity and evidence verification on a subsequent run.
-        approved = (apply_review_decisions(merged, topic, payload=review) if args.review_decisions
+        checks: list[dict] = []
+        approved = (apply_review_decisions(merged, topic, payload=review, checks=checks) if args.review_decisions
                     else apply_review_decisions(merged, topic, None))
         for rec in merged:
             extract_evidence(rec, topic)
-        manifest["review_templates"] = write_review_bundle(out_dir, merged, topic, approved)
+        manifest["review_templates"] = write_review_bundle(out_dir, merged, topic, approved, checks=checks)
+        blocked = sum(r.review_status == "blocked_quantity" for r in merged)
+        manifest["claim_checks"] = {
+            "claims": len({r["claim_id"] for r in checks}), "links": len(checks),
+            "flagged_claims": len({r["claim_id"] for r in checks if r["issues"]}),
+            "withheld_records": blocked, "file": "review_claim_checks.csv",
+            "sha256": _sha256_file(out_dir / "review_claim_checks.csv"),
+        }
+        if blocked:
+            events.append(AuditEvent("claim_checks", "needs_review",
+                                     f"{blocked} 篇的数值或归属需重核，详见 review_claim_checks.csv"))
+        del checks
         manifest["reference_exports"] = {
             "records": len(approved), "source": "review_ready.json",
             "sha256": {name: _sha256_file(out_dir / name) for name in ("review_ready.json", *REFERENCE_FILES)},
@@ -728,6 +740,8 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         write_run_audit(out_dir, events, manifest)
     summary = {**manifest["counts"], "status": manifest["status"], "out_dir": str(out_dir.resolve()),
                "overview_file": manifest["overview_file"]}
+    if manifest["claim_checks"]["claims"]:
+        summary["claim_checks"] = manifest["claim_checks"]
     if collection is not None:
         summary["batch_changes"] = manifest["batch_changes"]
     if source_baseline is not None:

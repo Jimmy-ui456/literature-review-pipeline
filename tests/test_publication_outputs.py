@@ -36,7 +36,7 @@ def _approved_fixture():
         title="=SYNTHETIC_TITLE",
         doi="10.1234/synthetic-publication-output",
         identity_status="verified",
-        verified_abstract="SYNTHETIC_SOURCE_QUOTE_1 is a test fixture for the abstract.",
+        verified_abstract="SYNTHETIC_SOURCE_QUOTE_1 is an abstract fixture reporting 12 g/L.",
         pdf_identity_status="matched",
         pdf_sha256="d" * 64,
         results_pages=[4, 6],
@@ -61,6 +61,7 @@ def _approved_fixture():
     context = {field: f"SYNTHETIC_CONTEXT_{field.upper()}" for field in CONTEXT_FIELDS}
     context.update({
         "metric": "titer",
+        "value": "12", "unit": "g/L",
         "strain": "not_reported",
         "intervention": "not_checked",
         "comparator": "source_unavailable",
