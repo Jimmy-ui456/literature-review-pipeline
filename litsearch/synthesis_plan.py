@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 
+from .article_ids import valid_pmid
 from .core import KeywordIndex, keyword_hits, norm_doi
 from .discovery import Budgets, _KEYWORD_SOURCES, build_plan, validate_seeds
 from .review_queue import _STEPS
@@ -229,6 +230,28 @@ def _advice(row: _ReadingMatch, spec: dict) -> str:
     return _STEPS[row.step][0]
 
 
+def _conflict_locations(leads: list[Lead]) -> dict[tuple[str, str], tuple[int, int]]:
+    """Index the first direct conflict even if it falls outside the reading terms."""
+    found = {}
+    for row in leads:
+        if row.step != "metadata_conflict":
+            continue
+        if doi := norm_doi(row.doi):
+            found.setdefault(("DOI", doi), (row.run, row.number))
+        if valid_pmid(row.pmid):
+            found.setdefault(("PMID", row.pmid), (row.run, row.number))
+    return found
+
+
+def _conflict_hint(row: Lead, locations: dict[tuple[str, str], tuple[int, int]]) -> str:
+    matches = defaultdict(list)
+    for kind, value in (("DOI", norm_doi(row.doi)), ("PMID", row.pmid)):
+        if place := locations.get((kind, value)):
+            matches[place].append(kind)
+    return "".join(f"。同 {'、'.join(names)} 的书目冲突可先查来源 {run} 的总表第 {number} 条"
+                   for (run, number), names in matches.items())
+
+
 def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
     """Index unresolved questions once. A hit only points to the original review queue."""
     terms, dois = defaultdict(set), defaultdict(set)
@@ -243,6 +266,7 @@ def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
                 dois[doi].add(item.uid)
     if not terms and not dois:
         return []
+    conflicts = _conflict_locations(catalog.leads)
     words = tuple(terms)
     lookup = _keyword_lookup(words, len(catalog.leads))
 
@@ -287,6 +311,8 @@ def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
             values = dict(zip(LEAD_COLUMNS, (
                 row.run, row.number, row.candidate or "", *labels, row.title, row.doi, row.pmid, group,
             ), strict=True))
+            if match.caution and conflicts:
+                values["按问题核对"] += _conflict_hint(row, conflicts)
             order = (_GROUP_ORDER[group], _STEP_ORDER[row.step], not targeted, row.run, row.number, index)
             results.append((order, values))
     results.sort(key=lambda pair: pair[0])

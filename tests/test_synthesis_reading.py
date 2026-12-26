@@ -132,6 +132,46 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(refreshed[0]["按问题核对"], "design、results · 后续变更")
         self.assertEqual(items[1].next_steps["核对摘要"], 3)
 
+    def test_held_rows_point_to_the_conflicting_screened_row_not_its_candidate_position(self):
+        # The original conflict does not match the reading terms or appear in the candidate list.
+        conflict = pointer(81, "metadata_conflict", run=3, title="Other", doi="10.1234/alpha")
+        conflict.candidate = None
+        conflict.pmid = "431"
+        same = pointer(8, "verify", doi=conflict.doi)
+        same.pmid = conflict.pmid
+        other = pointer(9, "verify", doi="10.1234/unrelated")
+        same.caution = other.caution = "原核对提示"
+        items, rows = self.rows(same, other, conflict)
+        self.assertEqual([r["总表序号"] for r in rows], [8, 9])
+        original = "design、results · 原核对提示"
+        self.assertEqual(rows[0]["按问题核对"], original + "。同 DOI、PMID 的书目冲突可先查来源 3 的总表第 81 条")
+        self.assertEqual(rows[1]["按问题核对"], original)
+        self.assertTrue(all(r["复核分组"] == "先核对风险" for r in rows))
+        self.assertTrue(all(item.next_steps == {"原核对提示": 2} for item in items))
+        self.assertEqual(same.caution, "原核对提示")
+
+    def test_separate_conflict_locators_require_direct_identifiers_and_an_existing_hold(self):
+        doi = pointer(6, "metadata_conflict", run=2, title="Other", doi="10.1234/alpha")
+        pmid = pointer(29, "metadata_conflict", run=3, title="Other")
+        pmid.pmid = "123"
+        held = pointer(2, "verify", doi=doi.doi)
+        held.pmid, held.caution = pmid.pmid, "请先核对"
+        invalid = pointer(3, "verify")
+        invalid.pmid, invalid.caution = "0123", held.caution
+        unflagged = pointer(4, "verify", doi=doi.doi)
+        wrong = pointer(12, "metadata_conflict", run=4, title="Other")
+        wrong.pmid = invalid.pmid
+        later = pointer(15, "metadata_conflict", run=5, title="Other", doi=doi.doi)
+        _, rows = self.rows(held, invalid, unflagged, doi, pmid, wrong, later)
+        self.assertEqual(len(rows), 3)
+        note = rows[0]["按问题核对"]
+        self.assertIn("同 DOI 的书目冲突可先查来源 2 的总表第 6 条", note)
+        self.assertIn("同 PMID 的书目冲突可先查来源 3 的总表第 29 条", note)
+        self.assertNotIn("来源 5", note)
+        self.assertEqual(rows[1]["按问题核对"], "design、results · 请先核对")
+        self.assertEqual(rows[2]["复核分组"], "需核验书目")
+        self.assertNotIn("书目冲突", rows[2]["按问题核对"])
+
     def test_doi_only_match_and_cross_run_hold(self):
         item = pointer(3, "review_pdf", title="Unknown title", doi="10.1234/required")
         item.caution = "同一编号另有更新通知"
