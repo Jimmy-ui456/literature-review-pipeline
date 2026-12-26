@@ -172,6 +172,32 @@ class CitationAdversarialTests(unittest.TestCase):
         self.set_bibliography('[1] Wrong source. doi:10.1000/wrong.')
         self.assertFalse(verify(self.output)["structural_valid"])
 
+    def test_punctuation_in_a_real_suffix_survives_the_numbered_field_round_trip(self):
+        doi = "10.1234/study."
+        docx(self.source, [f"[DOI: {doi}]"])
+        convert(prepare(self.source, [item(doi)]), self.output)
+        for trailing in ("", "."):
+            with self.subTest(trailing=trailing):
+                self.set_bibliography("[1] Synthetic. doi:" + doi + trailing)
+                report = verify(self.output)
+                self.assertTrue(report["numeric_correspondence_verified"], report["errors"])
+                self.assertEqual(report["number_to_doi"], {"1": doi})
+        self.set_bibliography("[1］ Synthetic. doi:" + doi)
+        self.assertFalse(verify(self.output)["numeric_correspondence_verified"])
+
+    def test_punctuation_that_matches_two_items_cannot_prove_a_correspondence(self):
+        base = "10.1234/study"
+        for suffix in (".", ",", "，"):
+            other = base + suffix
+            with self.subTest(suffix=suffix):
+                docx(self.source, [f"[DOI: {base}] and [DOI: {other}]"])
+                self.output = self.directory / f"two-{ord(suffix)}.docx"
+                convert(prepare(self.source, [item(base), item(other, "BCDE2345")]), self.output)
+                self.set_bibliography(f"[1] doi:{base} [2] doi:{other}")
+                report = verify(self.output)
+                self.assertIn("bibliography_doi_mismatch:2", report["errors"])
+                self.assertFalse(report["numeric_correspondence_verified"])
+
     def test_same_reference_cannot_have_different_numbers(self):
         docx(self.source, ['[DOI: 10.1000/test] then [DOI: 10.1000/test]'])
         self.converted()

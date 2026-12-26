@@ -166,6 +166,55 @@ class DynamicCitationTests(unittest.TestCase):
         docx(self.source, ["Model [0.91] and estimate [0.81, 0.92] are unrelated."])
         self.assertFalse(scan(self.source)["unresolved_numeric"])
 
+    def test_explicit_doi_never_selects_a_different_suffix_or_case_variant(self):
+        for display, expected, wrong in (
+            ("10.1234/Study.", "10.1234/study.", "10.1234/study"),
+            ("10.1234/Study,", "10.1234/study,", "10.1234/study"),
+            ("10.1234/Study，", "10.1234/study，", "10.1234/study"),
+            ("10.1234/Study)", "10.1234/study)", "10.1234/study"),
+            ("10.1234/ÄBC", "10.1234/Äbc", "10.1234/äbc"),
+            ("https://doi.org/10.1234/A%23B", "10.1234/a#b", "10.1234/a%23b"),
+            ("https://doi.org/10.1234/A%3BB", "10.1234/a;b", "10.1234/a"),
+            ("https://doi.org/10.1234/A%2CB", "10.1234/a,b", "10.1234/a"),
+            ("https://doi.org/10.1234%2FA%2523B", "10.1234/a%23b", "10.1234/a#b"),
+            ("10.1234/A%23B", "10.1234/a%23b", "10.1234/a#b"),
+        ):
+            with self.subTest(display=display):
+                docx(self.source, [f"Use [DOI: {display}]."])
+                self.assertEqual(scan(self.source)["dois"], [expected])
+                self.assertFalse(prepare(self.source, [item(wrong)])["ready"])
+                plan = prepare(self.source, [item(wrong), item(expected, "BCDE2345")])
+                self.assertTrue(plan["ready"])
+                self.assertEqual(plan["bindings"][expected]["key"], "BCDE2345")
+                docx(self.source, ["Use [1]."])
+                self.assertEqual(scan(self.source, {"1": display})["dois"], [expected])
+
+    def test_chinese_url_boundaries_and_mixed_brackets_do_not_produce_partial_plans(self):
+        from litsearch.engineering import _citations
+        for token in ("https://example.org/abc[4]", "10.1234%2Fdata[4]", "10.1234/abc<1:X[4]>",
+                      "https://doi.org/10.1234/abc<1:X[4]>"):
+            with self.subTest(token=token):
+                text = f"参见 {token}。另一个结论［1］。"
+                docx(self.source, [text])
+                self.assertEqual(scan(self.source)["unresolved_numeric"], ["［1］"])
+                self.assertEqual(_citations(text), {"1"})
+        for display in ("［1]", "[1］", "[1]–［3]", "[1]–3", "[1]–3]"):
+            with self.subTest(display=display):
+                docx(self.source, ["[DOI: 10.1000/test] and " + display])
+                with self.assertRaises(ValueError):
+                    prepare(self.source, [item()], references={"1": "10.1000/test"})
+        docx(self.source, ["[DOI: https://doi.org/10.1234/abc%GG]"])
+        with self.assertRaises(ValueError):
+            scan(self.source)
+        for joined in ("10.1234/a,10.1234/b", "10.1234/a;10.1234/b"):
+            with self.subTest(joined=joined):
+                docx(self.source, ["Use [1]."])
+                with self.assertRaises(ValueError):
+                    scan(self.source, {"1": joined})
+        docx(self.source, ["[DOI: 10.1234/a,10.1234/b]"])
+        with self.assertRaises(ValueError):
+            scan(self.source)
+
     def test_huge_or_illegal_groups_are_rejected_before_mapping(self):
         for display in ("[" + ",".join(["1"] * 4200) + "]", "[1–502]", "[1]–[502]", "[3–4]–[5]"):
             with self.subTest(length=len(display)), self.assertRaises(ValueError):
