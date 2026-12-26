@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from litsearch.synthesis import prepare
 from litsearch.synthesis_editor import editor
+from litsearch.synthesis_report import _claim
 from litsearch.synthesis_sources import Catalog, load_catalog
 from tests.synthesis_fixture import fixture, outline, save
 from tests.test_synthesis_reading import pointer
@@ -18,6 +19,42 @@ def editor_data(html):
 
 
 class ReportTests(unittest.TestCase):
+    def test_each_quote_keeps_its_own_locator_when_the_abstract_and_pdf_text_are_identical(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            catalog = load_catalog([fixture(Path(tmp) / "source")])
+            claim = next(iter(catalog.claims.values()))
+            abstract = claim.data["evidence"][0]
+            pdf = dict(abstract, id="a" * len(abstract["id"]), source_kind="pdf_results", pages=[4, 5])
+            locations = {abstract["id"]: "已核验摘要", pdf["id"]: "PDF 第 4、5 页"}
+            for cards in ([abstract, pdf], [pdf, abstract]):
+                claim.data["evidence"] = cards
+                expected = [f'{locations[c["id"]]} · 字符 {c["start"]}–{c["end"]}' for c in cards]
+                self.assertEqual(claim.location, " / ".join(expected))
+                choice = editor_data(editor({}, catalog, []))["choices"][0]
+                self.assertEqual(choice["where"].split(" / "), expected)
+                self.assertEqual([q["id"] for q in choice["quotes"]], [c["id"] for c in cards])
+                quotes = _claim(claim).split("<blockquote>")[1:]
+                self.assertEqual(len(quotes), len(cards))
+                for block, card, position in zip(quotes, cards, expected, strict=True):
+                    text = block.split("</blockquote>")[0]
+                    self.assertIn(position, text)
+                    self.assertIn(card["id"], text)
+                    self.assertIn(card["quote"], text)
+
+    def test_filtered_preview_never_assigns_a_hidden_cards_locator_to_a_visible_quote(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            catalog = load_catalog([fixture(Path(tmp) / "source")])
+            claim = next(iter(catalog.claims.values()))
+            abstract = claim.data["evidence"][0]
+            blocked = dict(abstract, id="b" * len(abstract["id"]), source_kind="pdf_results",
+                           pages=[42], eligible=False, quote="Held quote")
+            for cards in ([blocked, abstract], [abstract, blocked]):
+                claim.data["evidence"] = cards
+                choice = editor_data(editor({}, catalog, []))["choices"][0]
+                self.assertEqual(choice["quotes"], [{"id": abstract["id"], "quote": abstract["quote"]}])
+                self.assertEqual(choice["where"], f'已核验摘要 · 字符 {abstract["start"]}–{abstract["end"]}')
+                self.assertIn("PDF 第 42 页", claim.location)
+
     def test_unlinked_approved_quotes_can_be_checked_before_choosing(self):
         with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
             root = Path(tmp)
@@ -47,6 +84,7 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("Held quotation", html)
             rows = {c["id"]: c for c in editor_data(html)["choices"]}
             self.assertEqual(rows[held.uid]["quotes"], [])
+            self.assertEqual(rows[held.uid]["caution"], held.caution)
             self.assertEqual(rows[safe.uid]["quotes"][0]["quote"], literal)
 
     def test_budget_warning_counts_shared_dois_only_once_and_leaves_the_plan_intact(self):

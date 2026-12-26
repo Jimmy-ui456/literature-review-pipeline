@@ -46,19 +46,29 @@ class Claim:
 
     @property
     def pdf(self) -> bool:
-        return any(card["source_kind"] == "pdf_results" for card in self.data["evidence"])
+        for card in self.data["evidence"]:
+            if card["source_kind"] == "pdf_results":
+                return True
+        return False
 
     @property
-    def location(self) -> str:
+    def locations(self) -> list[str]:
         parts = []
         for card in self.data["evidence"]:
             if card["source_kind"] == "pdf_results":
-                pages = "、".join(map(str, card["pages"]))
+                numbers = card["pages"]
+                pages = str(numbers[0]) if len(numbers) == 1 else "、".join(map(str, numbers))
                 place = f"PDF 第 {pages} 页" if pages else "PDF 页码待核对"
             else:
                 place = "已核验摘要"
             parts.append(f'{place} · 字符 {card["start"]}–{card["end"]}')
-        return " / ".join(parts)
+        return parts
+
+    @property
+    def location(self) -> str:
+        # The editor uses this separator only when every visible quote has a location.
+        # Locations contain fixed labels and numeric offsets, never quotation text.
+        return " / ".join(self.locations)
 
     @property
     def text(self) -> str:
