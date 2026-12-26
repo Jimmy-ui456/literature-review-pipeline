@@ -36,6 +36,7 @@ class InstalledExitTests(unittest.TestCase):
 MODULES = (
     "litsearch/synthesis.py", "litsearch/synthesis_plan.py", "litsearch/synthesis_sources.py",
     "litsearch/synthesis_coverage.py",
+    "litsearch/synthesis_repeats.py",
     "litsearch/synthesis_draft.py", "litsearch/synthesis_export.py", "litsearch/synthesis_report.py",
     "litsearch/synthesis_editor.py",
     "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py",
@@ -224,6 +225,7 @@ class ToolReleaseContractTests(unittest.TestCase):
     def test_synthesis_requires_its_imports_skill_guide_and_word_extra(self):
         for kind, item in (("wheel", "litsearch/synthesis_editor.py"),
                            ("wheel", "litsearch/synthesis_coverage.py"),
+                           ("wheel", "litsearch/synthesis_repeats.py"),
                            ("wheel", "litsearch/synthesis_sources.py"),
                            ("sdist", "skills/literature-research/references/synthesis.md"),
                            ("sdist", "docs/SYNTHESIS.md")):

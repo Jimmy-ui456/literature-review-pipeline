@@ -12,10 +12,11 @@ from .article_ids import valid_pmid
 from .batch_notices import _identifiers as _checked_ids
 from .batch_notices import _outgoing
 from .core import has_retraction_label, key_for, norm_doi, record_fingerprint, screening_abstract
-from .evidence import EVIDENCE_EXTRACTOR_VERSION, apply_review_decisions, bound_review_reference, text_hash
+from .evidence import (EVIDENCE_EXTRACTOR_VERSION, _reference_fields, apply_review_decisions,
+                       bound_review_reference, text_hash)
 from .jsonio import MAX_INPUT_JSON_BYTES, loads, read_bounded
 from .models import SOURCE_QUARANTINE, Record
-from .reading_groups import _saved_rows
+from .reading_groups import _signed_rows
 from .review_queue import _step
 from .topics import Topic, _parse_topic
 
@@ -77,6 +78,7 @@ class Lead:
     step: str
     background: bool
     caution: str = ""
+    copy_key: tuple[bytes, str] | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -175,7 +177,20 @@ def _check_approvals(rows: list[Record], items: list[dict], topic: Topic) -> Non
             raise ValueError("已审论点、引用材料或证据原句与筛选快照不一致，请重新核对")
 
 
-def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks) -> list[dict]:
+def _copy_key(row: Record, signature: bytes) -> tuple[bytes, str] | None:
+    """Only unverified, unflagged candidate copies may share a lookup in the optional index."""
+    if (row.identity_status != "unverified" or row.review_status != "pending"
+            or row.source_notices or row.processing_warnings
+            or not (row.doi or row.pmid) or (row.doi and not norm_doi(row.doi))
+            or (row.pmid and not valid_pmid(row.pmid))):
+        return None
+    # A canonical match must not hide a third input's conflicting original fields.
+    reference = _reference_fields(row)
+    original = {k: getattr(row, k) for k in reference if hasattr(row, k)}
+    return signature, digest([reference, original, row.abstract, row.verified_abstract, row.pmcid])
+
+
+def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, compare_copies: bool) -> list[dict]:
     manifest = read_json(folder / "run_manifest.json")
     topic = _parse_topic(read_json(folder / "topic_snapshot.json"))
     if (not isinstance(manifest, dict) or manifest.get("schema_version") != 3
@@ -206,7 +221,7 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks) -> 
     # Check exact membership of the retained list, not just its DOI values.
     # Capture next steps before replay resets the in-memory review status.
     rows = []
-    for number, candidate, row in _saved_rows(folder, manifest):
+    for number, candidate, row, signature in _signed_rows(folder, manifest):
         cards = Counter(c.get("source_kind") for c in row.evidence
                         if c.get("eligible") is True and row.identity_status == "verified")
         step = _step(row, candidate is not None, cards)
@@ -218,6 +233,8 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks) -> 
                 raise ValueError("审核记录仍有身份、候选资格或通知问题")
             catalog.leads.append(Lead(n, number, candidate, row.title, screening_abstract(row), norm_doi(row.doi),
                                       row.pmid, step, row.relevance_status == "background_review"))
+            if compare_copies and step == "verify" and candidate is not None:
+                catalog.leads[-1].copy_key = _copy_key(row, signature)
         if items or row.review_status == "approved":
             rows.append(row)
     _check_approvals(rows, items, topic)
@@ -241,7 +258,7 @@ def load_catalog(folders: list[Path]) -> Catalog:
         raise ValueError("同一结果目录请只选一次")
     for n, folder in enumerate(folders, 1):
         try:
-            items = _read_run(folder, n, catalog, checks)
+            items = _read_run(folder, n, catalog, checks, compare_copies=len(folders) > 1)
         except (TypeError, AttributeError, KeyError, IndexError) as exc:
             raise ValueError(f"第 {n} 组审核数据格式异常，请回查原始结果") from exc
         for paper in items:

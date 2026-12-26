@@ -10,6 +10,7 @@ DSH_SKILLS = ("literature-research", "paper-data-extraction", "word-zotero-citat
 SYNTHESIS_GUIDE = "skills/literature-research/references/synthesis.md"
 SYNTHESIS_FILES = ("litsearch/synthesis.py", "litsearch/synthesis_plan.py", "litsearch/synthesis_sources.py",
                    "litsearch/synthesis_coverage.py",
+                   "litsearch/synthesis_repeats.py",
                    "litsearch/synthesis_draft.py", "litsearch/synthesis_export.py",
                    "litsearch/synthesis_report.py", "litsearch/synthesis_editor.py")
 DSH_REQUIRED = {*DSH_FILES, "LICENSE", "README.md", "pyproject.toml", "docs/DEEPSEEK_HARNESS.md",
