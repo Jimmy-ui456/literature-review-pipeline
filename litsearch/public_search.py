@@ -451,8 +451,8 @@ def _review_forms(folder: Path) -> tuple[Spellings, discovery.Discovery]:
     return Spellings(search, choices), runner
 
 
-def _saved_terms(directory: Path, query: Search) -> tuple[str, ...]:
-    """A saved screen can change only the local comparison, never the remote plan."""
+def _saved_screen(directory: Path, query: Search) -> tuple[tuple[str, ...], str | None]:
+    """Read local spellings and an optional report digest, never a remote plan."""
     screen = directory.parent / "screen"
     index = screen / "run_manifest.json"
     marker = screen / "spelling_changes.csv"
@@ -461,14 +461,19 @@ def _saved_terms(directory: Path, query: Search) -> tuple[str, ...]:
     # A plain capture can be replayed without a working overview or screen manifest.
     if not marker.exists():
         if not index.is_file():
-            return ()
+            return (), None
         try:
             hint = discovery._read_json(index)
         except (OSError, ValueError, RecursionError):
-            return ()
-        if not isinstance(hint, dict) or "local_spelling" not in hint:
-            return ()
-        raise ValueError("本机补筛变化表缺失，请使用完整的原目录。")
+            return (), None
+        if isinstance(hint, dict) and "local_spelling" in hint:
+            raise ValueError("本机补筛变化表缺失，请使用完整的原目录。")
+        saved_input = hint.get("input") if isinstance(hint, dict) else None
+        if not isinstance(saved_input, dict) or "sha256" not in saved_input:
+            return (), None
+        digest = saved_input["sha256"]
+        # A malformed fingerprint cannot match. Do not keep an unbounded manifest value alive.
+        return (), digest if isinstance(digest, str) and len(digest) == 64 else ""
     manifest = discovery._read_json(index)
     source = directory / "discovery.json"
     if (not marker.is_file() or _redirected(source) or not isinstance(manifest, dict)
@@ -486,13 +491,14 @@ def _saved_terms(directory: Path, query: Search) -> tuple[str, ...]:
     topic = local_spellings.expand(original, terms)
     if manifest.get("topic_hash") != topic.fingerprint:
         raise ValueError("本机补筛词已经改变。")
-    return terms
+    return terms, manifest["input"]["sha256"]
 
 
 @dataclass(frozen=True)
 class _Inspection:
     search: Search
     checked: tuple[discovery.Discovery, dict] | None
+    screen_digest: str | None
 
     def replay(self) -> tuple[discovery.Discovery, dict]:
         """Reuse pagination work within this read only. Still check all input files."""
@@ -575,9 +581,10 @@ def inspect_capture(folder: Path, *, advancing: bool = False) -> _Inspection:
         if query.crossref_window_from and not any(
                 p.source == "crossref" and p.number == query.crossref_window_from for p in history):
             raise ValueError
+        local_terms, digest = _saved_screen(directory, query)
         search = replace(query, capture=directory, failures=tuple(failed), failure_codes=tuple(codes), history=history,
-                         index_hash=index_hash, local_terms=_saved_terms(directory, query))
-        return _Inspection(search, checked)
+                         index_hash=index_hash, local_terms=local_terms)
+        return _Inspection(search, checked, digest)
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as exc:
         raise ValueError("请选择公开检索生成的完整结果文件夹，或其中的 capture 文件夹。") from exc
 

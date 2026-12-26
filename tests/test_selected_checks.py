@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import shutil
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -531,6 +532,41 @@ class SelectedCheckTests(unittest.TestCase):
                     self.assertNotIn("反向查询返回 0 条", detail)
                 if mode == "zero":
                     self.assertIn("反向查询返回 0 条", detail)
+
+    def test_catalog_rejects_edited_titles_and_renumbering_before_showing_choices(self):
+        report = self.original.directory / "capture" / "discovery.json"
+        original = report.read_bytes()
+        missing = read(report)
+        missing["candidates"].pop(0)
+        missing["counts"]["candidates"] -= 1
+        for label, changed in (("title", original.replace(b"sample 1", b"sample X")),
+                               ("renumbered", json.dumps(missing).encode())):
+            with self.subTest(label=label):
+                self.assertNotEqual(original, changed)
+                report.write_bytes(changed)
+                with self.assertRaises(ValueError):
+                    checks.catalog(self.original.directory)
+                replay = search.run(search.LocalReplay(self.original.directory), self.root)
+                self.assertEqual(replay.network, 0)
+                self.assertEqual(checks.catalog(replay.directory).choices, self.book.choices)
+
+    def test_catalog_rejects_malformed_report_hash_but_can_replay_the_responses(self):
+        path = self.original.directory / "screen" / "run_manifest.json"
+        manifest = read(path)
+        for value in (None, ["invalid"], "x" * 1024):
+            with self.subTest(value_type=type(value).__name__):
+                manifest["input"]["sha256"] = value
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    checks.catalog(self.original.directory)
+                self.assertEqual(search.from_folder(self.original.directory), self.book.search)
+
+    def test_standalone_capture_has_the_same_choices_without_an_optional_screen(self):
+        bare = self.root / "standalone" / "capture"
+        shutil.copytree(self.original.directory / "capture", bare)
+        catalog = checks.catalog(bare)
+        self.assertEqual(catalog.choices, self.book.choices)
+        self.assertEqual(catalog.source_sha256, self.book.source_sha256)
 
     def test_selection_limits_explicit_consent_and_unchanged_input(self):
         for numbers in ((), (1, 1), (False,), (True,), (1.0,), (-1,), (9999,), range(1, 7)):
