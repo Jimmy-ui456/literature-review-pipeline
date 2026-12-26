@@ -16,6 +16,7 @@ from .synthesis_export import write_manuscript
 from .synthesis_plan import (LEAD_COLUMNS, LEAD_GROUPS, assign, find_leads, initial_outline, normalize_outline,
                              recovery_plans)
 from .synthesis_report import write_report, write_tables
+from .synthesis_repeats import write_check_index
 from .synthesis_sources import digest, load_catalog, read_json
 
 
@@ -87,6 +88,7 @@ def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None
         _write_csv(folder / "reading_leads.csv", leads, LEAD_COLUMNS)
         if older:
             _write_csv(folder / "changes.csv", changes, CHANGE_COLUMNS)
+        summary.update(write_check_index(folder, catalog, leads))
         summary.update(write_manuscript(folder, outline["title"], blocks))
         write_report(folder, outline, catalog, blocks, summary, plans, leads, changes if older else None)
         _save(folder / "synthesis_manifest.json", {"schema_version": 2, "state": state, "version": digest(state),

@@ -34,7 +34,8 @@ def _signature(item: dict) -> bytes:
     return hashlib.sha256(json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).digest()
 
 
-def _saved_rows(folder: Path, manifest: dict):
+def _signed_rows(folder: Path, manifest: dict):
+    """Return the complete saved-row signature already used for the membership check."""
     positions = defaultdict(deque)
     for i, row in enumerate(checked_screen_rows(folder, manifest, retained=True), 1):
         positions[_signature(row)].append(i)
@@ -47,7 +48,12 @@ def _saved_rows(folder: Path, manifest: dict):
         record = Record.from_dict(item)
         if record.topic_hash != manifest["topic_hash"] or SOURCE_QUARANTINE in record.processing_warnings:
             raise ValueError(f"总表第 {i} 条的课题不同或来源已隔离，不能分组。")
-        yield i, positions[key].popleft() if key in positions else None, record
+        yield i, positions[key].popleft() if key in positions else None, record, key
+
+
+def _saved_rows(folder: Path, manifest: dict):
+    for number, candidate, record, _ in _signed_rows(folder, manifest):
+        yield number, candidate, record
 
 
 def _check(record: Record) -> str:

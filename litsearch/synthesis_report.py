@@ -162,6 +162,12 @@ def _reading(leads: list[dict], summary: dict) -> str:
             f'<p>{len(leads):,} 条原记录对应 {summary["lead_matches"]:,} 次问题匹配。'
             '同一来源的同一行只列一次。命中词或 DOI 只用于安排阅读，尚未计入证据。</p>',
             '<p class="hint">按来源组和总表序号回查原检索结果。每组最多预览 5 条，点击问题编号可跳转。</p>']
+    if summary.get("repeat_rows"):
+        html.append(f'<p><a href="reading_checks.csv">跨批核对索引 · {summary["check_rows"]:,} 行</a>　'
+                    f'有 {summary["repeat_groups"]:,} 组待核书目在不同批次完全相同，'
+                    f'并排列出后少翻 {summary["repeat_rows"]:,} 行。'
+                    '<small>索引只用于回查。L1 是完整线索表的第一条数据，表头不计。'
+                    '请保留各批次的独立核验和审核记录。</small></p>')
     for key, group in LEAD_GROUPS.items():
         count = summary["lead_groups"][key]
         if not count:
