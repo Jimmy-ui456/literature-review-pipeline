@@ -47,7 +47,8 @@ _FORM = """
 <label><input id="quantitative" type="checkbox"> 要求定量论点</label></div>
 </fieldset>
 <div class="spread"><h3 id="selection">关联已审论点</h3>
-<input type="search" id="filter" placeholder="搜索题名、DOI、论点或编号" aria-label="查找可关联的论点"></div>
+<input type="search" id="filter" size="32" placeholder="搜题名、DOI、论点或编号"
+ aria-label="按题名、DOI、论点或编号查找可关联的论点"></div>
 <div id="candidates"></div>
 <button id="choice-more" type="button" aria-controls="candidates" hidden></button>
 <div class="spread" style="margin:14px 0 0">
@@ -176,6 +177,10 @@ $('fields').oninput=event=>{
   if(['role','pdf','quantitative'].includes(key)) resetChoices();
 };
 $('filter').oninput=resetChoices;
+$('filter').onkeydown=event=>{
+  // Filtering is live. Keep Enter available to the IME without submitting the outline.
+  if(event.key==='Enter' && !event.isComposing) event.preventDefault();
+};
 $('point').onchange=()=>show(points.find(p=>p.id===$('point').value));
 $('add').onclick=()=>{
   if(points.length>=500) return;

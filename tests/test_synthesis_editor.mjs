@@ -86,6 +86,27 @@ test('a new title has no lock warning on an unlocked plan', () => {
   assert.equal(e.get('title-warning').hidden, true)
 })
 
+test('Enter in the live filter never submits a draft or interferes with composition', async () => {
+  const e = editor(['design'], [], sameTitleChoices(2))
+  e.open('design')
+  e.typeQuestion('保留手改的问题')
+  const field = e.get('filter')
+  field.value = '相同题名'
+  field.oninput()
+  function prevented(key, isComposing = false) {
+    let cancelled = false
+    field.onkeydown?.({ key, isComposing, preventDefault() { cancelled = true } })
+    return cancelled
+  }
+  assert.equal(prevented('Enter'), true)
+  assert.equal(prevented('Enter', true), false)
+  for (const key of ['Tab', 'Escape', 'ArrowDown', 'Process']) assert.equal(prevented(key), false)
+  assert.equal(e.get('notice').textContent, '改动尚未下载。')
+  const [question] = await e.download()
+  assert.equal(question.question, '保留手改的问题')
+  assert.deepEqual(question.claims, [])
+})
+
 test('a new question does not inherit a removed question’s revision key', async () => {
   const e = editor(['q1', 'q2', 'q4'])
   e.open('q2')
