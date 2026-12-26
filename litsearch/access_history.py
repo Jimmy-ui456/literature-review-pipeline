@@ -344,7 +344,8 @@ def _local_directory(directory: Path) -> bool:
             and directory.is_dir())
 
 
-def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
+def checked_items(catalog: Catalog, folder: Path, *, include_text: bool = True) -> tuple[Checked, ...]:
+    """Only verify and return the optional reading text when a caller can link to it."""
     from .access_batch import MAX_SELECTED
 
     directory = Path(folder).absolute()
@@ -375,7 +376,7 @@ def checked_items(catalog: Catalog, folder: Path) -> tuple[Checked, ...]:
                 checked[number] = Checked(number, "pending", caveat="" if valid else "请先核对清单中的未开始记录。")
                 continue
             try:
-                checked[number] = _status(directory, row, choice, manifest)
+                checked[number] = _status(directory, row, choice, manifest, include_text=include_text)
             except (OSError, ValueError, TypeError, KeyError, RecursionError):
                 checked[number] = Checked(number, "unchecked")
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
@@ -464,7 +465,7 @@ def skip_existing_pdfs(catalog: Catalog, folder: Path, previous: History = Histo
 
 
 def inspect(catalog: Catalog, folder: Path, previous: History = History()) -> History:
-    items = checked_items(catalog, folder)
+    items = checked_items(catalog, folder, include_text=False)
 
     def numbers(state: str) -> frozenset[int]:
         return frozenset(item.number for item in items if item.state == state)
