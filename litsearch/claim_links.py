@@ -42,7 +42,7 @@ _HINTS = {
     "multiple_sources": "同一句对应多篇已审文献，请逐篇确认读数归属和条件是否可比",
     "withheld_source": "本句涉及暂缓使用的文献，请逐篇核对",
     "citation_position": "引文位于句中或句首，请核对其所指范围",
-    "word_fields_uncertain": "请在 Word 中核对引文域、页码或交叉引用，以及修订和隐藏文字",
+    "word_fields_uncertain": "请在 Word 中核对本句和对应书目的引文域、页码及交叉引用，并检查修订和隐藏文字",
 }
 
 
@@ -91,6 +91,7 @@ def _sentences(paragraph: str):
 class _Reference(NamedTuple):
     identifiers: set[str]
     invalid_pmid: bool
+    from_field: bool = False
 
 
 def _identifiers(entry: str, known_dois: set[str]) -> _Reference:
@@ -142,6 +143,8 @@ def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[
                 elif not references[n].identifiers:
                     issues.append("identifier_missing")
                 else:
+                    if references[n].from_field:
+                        issues.append("word_fields_uncertain")
                     cited.append(references[n].identifiers)
         else:
             keys = _inline_keys(display)
@@ -285,7 +288,7 @@ def _claim_entry(claim) -> dict:
             "readings": claim.data.get("quantity_check", {}).get("matches", [])}
 
 
-def _ordinary_field_markers(root) -> dict[int, list[int]]:
+def _ordinary_field_markers(root, field_masks: dict[int, bytes]) -> dict[int, list[int]]:
     """Locate citations from ordinary fields and measurements containing page numbers."""
     from .citation_numbers import NUMERIC_GROUPS, ordinary_field_text_nodes, word_field_mask, word_text
 
@@ -296,7 +299,7 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
 
     affected = {}
     number = 0
-    for paragraph in root.findall(".//w:body//w:p", NS):
+    for index, paragraph in enumerate(root.findall(".//w:body//w:p", NS)):
         # Mirror split_document's trimming and numbering without modifying the
         # draft, its text, the position of a repeated sentence or its digest.
         raw = word_text(paragraph).replace("\u200b", "")
@@ -306,6 +309,7 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
         if not any(el in ordinary for el in paragraph.iter()):
             continue
         mask = word_field_mask(paragraph, ordinary, strip_zero_width=True)
+        field_masks[index] = mask
         leading = len(raw) - len(raw.lstrip())
         offsets = []
         for mark in bracket_matches(raw):
@@ -326,9 +330,10 @@ def _ordinary_field_markers(root) -> dict[int, list[int]]:
 def audit(document: Path, catalog: Catalog) -> dict:
     word_issues = []
     field_markers = {}
+    field_masks = {}
 
     def inspect_word(xml, root):
-        field_markers.update(_ordinary_field_markers(root))
+        field_markers.update(_ordinary_field_markers(root, field_masks))
         codes = "".join(t.text or "" for t in root.findall(".//w:instrText", NS))
         codes += "".join(t.get("{" + NS["w"] + "}instr", "") for t in root.findall(".//w:fldSimple", NS))
         if any(root.find(".//w:" + name, NS) is not None for name in ("del", "ins", "vanish", "moveFrom")):
@@ -348,7 +353,25 @@ def audit(document: Path, catalog: Catalog) -> dict:
         original_count = len(paragraphs)
         paragraphs, unclosed = _markdown_lines(paragraphs)
         excluded = original_count - len(paragraphs)
-    body, refs, errors = split_document(paragraphs)
+    # Build a second view of references using the very same line boundaries.
+    # Mask fields only in this view. The displayed values remain review candidates.
+    static_parts = {}
+    field_labels = set()
+
+    def inspect_reference(number, index, start, line, label_end):
+        if mask := field_masks.get(index):
+            span = mask[start:start + len(line)]
+            if b"\x01" in span[:label_end]:
+                field_labels.add(number)
+            if b"\x01" in span[label_end:]:
+                line = "".join("\x00" if marked and not c.isspace() else c
+                               for c, marked in zip(line, span, strict=True))
+        if label_end:
+            static_parts[number] = [line[label_end:].lstrip()]
+        else:
+            static_parts[number].append(line)
+
+    body, refs, errors = split_document(paragraphs, inspect_reference=inspect_reference if field_masks else None)
     # Explicit DOI/PMID markers work without a numbered bibliography.
     if errors == ["bibliography_heading_missing"]:
         errors.clear()
@@ -357,6 +380,10 @@ def audit(document: Path, catalog: Catalog) -> dict:
     index = _Index(catalog)
     known_dois = {k[4:] for k in index.by_source if k.startswith("doi:")}
     references = {n: _identifiers(entry, known_dois) for n, entry in refs.items()}
+    for n, parts in static_parts.items():
+        plain = " ".join(parts)
+        if n in field_labels or (plain != refs[n] and _identifiers(plain, known_dois) != references[n]):
+            references[n] = references[n]._replace(from_field=True)
     uses = Counter(k for ref in references.values() for k in ref.identifiers)
     duplicate = {n for n, ref in references.items() if any(uses[k] > 1 for k in ref.identifiers)}
     duplicate.update(e.partition(":")[2] for e in errors if e.startswith("duplicate_reference_number:"))

@@ -186,11 +186,19 @@ def _document_input(path: Path, *, fingerprint: bool,
     return text.splitlines(), file_hash
 
 
-def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], list[str]]:
+def split_document(
+        paragraphs: list[str], *,
+        inspect_reference: Callable[[str, int, int, str, int], None] | None = None,
+) -> tuple[list[str], dict[str, str], list[str]]:
+    """Report the label, paragraph, line offset, text and label end before joining reference lines.
+
+    Offsets use visible paragraph text with zero-width spaces removed.
+    """
     body, refs, errors = [], {}, []
     in_refs, current = False, ""
-    for raw in paragraphs:
-        paragraph = raw.replace("\u200b", "").strip()
+    for index, raw in enumerate(paragraphs):
+        visible = raw.replace("\u200b", "")
+        paragraph = visible.strip()
         if not paragraph:
             continue
         if not in_refs:
@@ -202,7 +210,10 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
                 body.append(before)
             in_refs = True
             paragraph = paragraph[heading.end():]
-        for raw_line in paragraph.splitlines():
+        cursor = len(visible.rstrip()) - len(paragraph) if inspect_reference else 0
+        for raw_line in paragraph.splitlines(keepends=True):
+            start = cursor
+            cursor += len(raw_line)
             line = raw_line.strip()
             if not line or bibliography_heading(line):
                 continue
@@ -215,6 +226,9 @@ def split_document(paragraphs: list[str]) -> tuple[list[str], dict[str, str], li
                 refs[current] = line[m.end():].lstrip()
             elif current:
                 refs[current] += " " + line
+            if current and inspect_reference:
+                start += len(raw_line) - len(raw_line.lstrip())
+                inspect_reference(current, index, start, line, m.end() if m else 0)
     if not in_refs:
         errors.append("bibliography_heading_missing")
     return body, refs, errors
