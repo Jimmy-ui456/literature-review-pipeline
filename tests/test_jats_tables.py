@@ -90,6 +90,23 @@ class ArticleTableTests(unittest.TestCase):
         self.assertIn("多行共用首格".encode(), script)
         self.assertNotIn(b"drawImage(", script)
 
+    def test_cross_table_lookup_uses_the_existing_display_cells_without_a_second_index(self):
+        first = wrap('<tr><td>−0.50</td><td>0.50</td><td>0.50<sup>a</sup></td></tr>')
+        second = wrap('<tr><td>0.50</td><td colspan="2">0.50%</td></tr>'
+                      '<tr><td>Blank</td><td></td></tr>', name="t2", label="表 2")
+        out = io.BytesIO()
+        parse_document(DocumentBytes(article(first + second), ".xml"), Options(), html_review=out)
+        html = out.getvalue()
+        self.assertEqual(html.count(b'id="lookup"'), 1)
+        self.assertIn(b'id="found" role="status"', html)
+        self.assertIn("缺格和空白的提示不参与匹配".encode(), html)
+        groups = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>',
+                                      html, re.S)[1])["groups"]
+        self.assertEqual([[c["value"] for c in g["cells"]] for g in groups],
+                         [["−0.50", "0.50", "0.50〔上标 a〕"], ["0.50", "0.50%", "Blank", "", None]])
+        self.assertEqual(html.count(b"0.50"), 5)
+        self.assertNotIn(b"@LOOKUP@", html)
+
     def test_ambiguous_missing_and_cross_table_footnotes_never_resolve_by_position(self):
         rows = ('<tr><td>One<xref ref-type="table-fn" rid="shared">1</xref>'
                 '<xref ref-type="table-fn" rid="away">1</xref>'
