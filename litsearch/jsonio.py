@@ -27,13 +27,17 @@ def read_bounded(path: Path, limit: int, too_large: str, *,
     return raw
 
 
+class _DuplicateKey(ValueError):
+    """Defer the diagnostic until the caller's permitted field names are known."""
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     result = dict(pairs)
     if len(result) != len(pairs):
         seen = set()
         for key, _ in pairs:
             if key in seen:
-                raise ValueError(f"JSON 包含重复字段 {key[:80]!r} (duplicate JSON key)")
+                raise _DuplicateKey(key)
             seen.add(key)
     return result
 
@@ -78,7 +82,7 @@ def _validate_tree(value: Any, check_text: bool, depth: int = 0) -> None:
             _check_surrogates(child)
 
 
-def loads(source: bytes | str) -> Any:
+def loads(source: bytes | str, *, diagnostic_keys: frozenset[str] | None = None) -> Any:
     try:
         text = source.decode("utf-8-sig") if isinstance(source, bytes) else source
         value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_finite, parse_float=_finite)
@@ -88,5 +92,9 @@ def loads(source: bytes | str) -> Any:
         if check_text or text.count("{") + text.count("[") > _MAX_DEPTH:
             _validate_tree(value, check_text)
         return value
+    except _DuplicateKey as exc:
+        key = exc.args[0]
+        name = f" {key[:80]!r}" if diagnostic_keys is None or key in diagnostic_keys else ""
+        raise ValueError(f"JSON 包含重复字段{name} (duplicate JSON key)") from None
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError("invalid JSON input") from exc
