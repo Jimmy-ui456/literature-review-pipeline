@@ -79,6 +79,28 @@ Europe PMC 有时会把英文单词的断词位置显示为横线。只有书目
 
 可选的 [arXiv](https://info.arxiv.org/help/api/tou.html)、[HAL](https://api.archives-ouvertes.fr/docs/search)、[Zenodo](https://developers.zenodo.org/) 核对可能只得到入口。没有明确许可和可核对的版本就不自动取文件。登录、订阅、访问受限或限流时请停止，按图书馆或出版方提供的合法方式查看。遇到编号、版本或文件校验冲突，先核查来源。保留原文归属和许可信息，勿擅自分发文件。是否适用于综述、撤稿或更正状态仍要另外确认。
 
+## 从原文复核一段话
+
+手头有出版文章的 `article.xml` 时，可以在本机按片段查找正文。把示例 DOI 和路径换成实际值。若有同篇的 `reading.txt`，可一并核对行号。程序只向终端输出 JSON，不联网，也不会改动阅读清单。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --find "validation set" --find "30%" --reading reading.txt
+```
+
+每次至多给 16 个片段，忽略大小写并合并连续空白，命中任意一个即可。默认显示前 20 段，`matches` 是命中的正文片段总数。若 `more` 为真，可用 `--offset 20 --limit 20` 查看下一页。每页最多 100 段。
+
+若已有 `literature-parse-remote` 的结果，可以把同一报告中某段的 `anchor` 和文件的 `source_sha256` 填入下面的命令。只有 XML 字节完全相同时才能按旧编号回查。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-anchor "body/sec[1]/p[3]" --source-sha256 "<原报告的完整校验值>"
+```
+
+- `source_anchor` 沿用远程命令的编号，计入同级所有元素。`xml_path` 只计同名元素，可从原文的 `article` 根节点查找。标题后面的第一段可能分别是 `p[2]` 和 `p[1]`。
+- `part` 从 1 开始，区分同一段中被表格、列表等隔开的文字。`reading_line` 也从 1 开始。全文不一致、内容重复或无法对应原始节点时不报行号。列表中的多段可能共用阅读文本的一行。
+- `preview` 是定位预览。引用、上下标和公式单独标记，不跨标记拼接检索。只在公式中出现的值、表格、图注、脚注和补充材料请另查原件。`references` 最多列出 64 个交叉引用，`references_complete` 为假时请回查全部引用。
+
+仅支持 UTF-8 的单篇 JATS 文章和阅读文本，每个文件最多 12 MB。程序核对文首 DOI，检查题名是否缺失、重复或带出版变动提示。含版本号的 PMC 原件按首版核对。命中后仍需核对文献类型、原句、条件、单位和引用对象。没有命中也不能据此排除文献。
+
 ## 另查 arXiv 作者稿
 
 没有正式版 DOI 时，可以先查作者稿。输入 `federated learning`，点击窗口上方的“查 arXiv”。按题名检索时只向 [arXiv 官方接口](https://info.arxiv.org/help/api/user-manual.html) 发送题名短语。每词查一页，每页 20 或 50 条。查询结果保存在单独的 `arxiv-…` 文件夹中。

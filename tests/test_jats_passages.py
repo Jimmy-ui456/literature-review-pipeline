@@ -1,0 +1,296 @@
+"""Synthetic regression tests for JATS prose passage iteration."""
+
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+from litsearch.document_source import _jats_body
+from litsearch.jats_passages import iter_jats_passages, locate, main
+
+
+def passages(xml: str):
+    return list(iter_jats_passages(ET.fromstring(xml)))
+
+
+class JatsPassagesTests(unittest.TestCase):
+    def test_same_type_sibling_indices_and_paragraph_ids(self):
+        result = passages(
+            """<body><sec id='s1'><p id='p1'>First.</p><p>Second.</p>
+            <sec><p>Nested.</p></sec></sec></body>"""
+        )
+        self.assertEqual(
+            [(p.xml_path, p.part, p.id, p.text) for p in result],
+            [
+                ("body/sec[1]/p[1]", 1, "p1", "First."),
+                ("body/sec[1]/p[2]", 1, None, "Second."),
+                ("body/sec[1]/sec[1]/p[1]", 1, None, "Nested."),
+            ],
+        )
+
+    def test_list_items_quote_and_box_prose_inside_and_outside_paragraphs(self):
+        result = passages(
+            """<body>
+            <p id='outer'>Before <list><list-item><p>List inside outer.</p>
+            <p>Second list paragraph.</p></list-item></list> after.</p>
+            <list><list-item><p>List outside.</p></list-item></list>
+            <disp-quote><p>Quoted.</p></disp-quote>
+            <boxed-text><p>Boxed.</p></boxed-text>
+            </body>"""
+        )
+        self.assertEqual(
+            [(p.xml_path, p.part, p.id, p.text) for p in result],
+            [
+                ("body/p[1]", 1, "outer", "Before"),
+                ("body/p[1]/list[1]/list-item[1]/p[1]", 1, None, "List inside outer."),
+                ("body/p[1]/list[1]/list-item[1]/p[2]", 1, None, "Second list paragraph."),
+                ("body/p[1]", 2, "outer", "after."),
+                ("body/list[1]/list-item[1]/p[1]", 1, None, "List outside."),
+                ("body/disp-quote[1]/p[1]", 1, None, "Quoted."),
+                ("body/boxed-text[1]/p[1]", 1, None, "Boxed."),
+            ],
+        )
+
+    def test_block_tail_text_is_kept_and_excluded_content_is_skipped(self):
+        result = passages(
+            """<body><p>Start.<table-wrap><caption><p>Table caption.</p></caption>
+            <table><tr><td>Cell prose-like text.</td></tr></table></table-wrap>
+            table tail <fig><caption><p>Figure caption.</p></caption></fig> figure tail
+            <fn><p>Note text.</p></fn> note tail <app><p>Appendix text.</p></app>
+            appendix tail End.</p></body>"""
+        )
+        self.assertEqual(
+            [(p.xml_path, p.part, p.text) for p in result],
+            [
+                ("body/p[1]", 1, "Start."),
+                ("body/p[1]", 2, "table tail"),
+                ("body/p[1]", 3, "figure tail"),
+                ("body/p[1]", 4, "note tail"),
+                ("body/p[1]", 5, "appendix tail End."),
+            ],
+        )
+
+    def test_section_exclusions_and_inline_markup_text(self):
+        result = passages(
+            """<body><sec><p>Keep <italic>inner</italic><sup>2</sup>
+            <xref ref-type='bibr' rid='r1'>[12]</xref> <bold>3a</bold>.</p></sec>
+            <sec sec-type='supplementary-material'><p>Supplement.</p></sec>
+            <sec sec-type='appendix'><p>Appendix.</p></sec>
+            <sec sec-type='references'><p>References.</p></sec>
+            <sec sec-type='acknowledgments'><p>Acknowledgments.</p></sec>
+            </body>"""
+        )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].xml_path, "body/sec[1]/p[1]")
+        self.assertEqual(result[0].text, "Keep inner2 [12] 3a.")
+
+    def test_non_body_root_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Expected a JATS body"):
+            list(iter_jats_passages(ET.fromstring("<article/>")))
+
+
+DOI = "10.1234/reading"
+
+
+def article(body, *, doi=DOI, extra=""):
+    return (f'<article article-type="research-article"><front><article-meta>'
+            f'<article-id pub-id-type="doi">{doi}</article-id>'
+            '<title-group><article-title>Machine learning validation</article-title></title-group>'
+            f'{extra}</article-meta></front><body>{body}</body></article>').encode("utf-8")
+
+
+class LocationTests(unittest.TestCase):
+    def setUp(self):
+        offline = patch("socket.socket.connect", side_effect=AssertionError("unexpected network"))
+        offline.start()
+        self.addCleanup(offline.stop)
+
+    def test_unique_snippet_lines_require_the_article_text_not_just_a_lucky_hit(self):
+        raw = article('<sec><p>Overview.</p><list><list-item><p id="r1">'
+                      'Fed<bold>Avg</bold> improved by 30%.</p>'
+                      '</list-item></list><p>Limitations.</p></sec>')
+        reading = b"Overview.\r\n\r\nFedAvg improved by 30%.\r\n\r\nLimitations.\r\n"
+        found = locate(raw, DOI, ["fedavg improved", "30%"], reading=reading)
+        self.assertEqual(found["source_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(found["matches"], 1)
+        self.assertEqual(found["science_approval"], "none")
+        row = found["locations"][0]
+        self.assertEqual((row["reading_line"], row["id"], row["part"]), (3, "r1", 1))
+        self.assertEqual(row["terms"], ["fedavg improved", "30%"])
+        self.assertEqual(row["xml_path"], "body/sec[1]/list[1]/list-item[1]/p[1]")
+        self.assertEqual(ET.fromstring(raw).find(row["xml_path"]).get("id"), "r1")
+        wrong = locate(raw, DOI, ["30%"], reading=reading.replace(b"Overview.", b"Unrelated."))
+        self.assertIsNone(wrong["locations"][0]["reading_line"])
+        self.assertEqual(wrong["reading_status"], "different_text")
+        self.assertEqual(wrong["locations"][0]["xml_path"], row["xml_path"])
+
+    def test_repeated_text_keeps_two_paths_and_no_guessed_line(self):
+        raw = article("<p>Same result.</p><p>Same result.</p>")
+        found = locate(raw, DOI, ["same"], reading=b"Same result.\n\nSame result.")
+        self.assertEqual(found["matches"], 2)
+        self.assertEqual([r["reading_line"] for r in found["locations"]], [None, None])
+        self.assertEqual([r["xml_path"] for r in found["locations"]], ["body/p[1]", "body/p[2]"])
+        final = locate(raw, DOI, ["same"], offset=1, limit=1)
+        self.assertEqual(final["matches"], 2)
+        self.assertEqual([r["xml_path"] for r in final["locations"]], ["body/p[2]"])
+
+    def test_remote_numbering_differs_from_xml_path_and_replay_binds_the_same_file(self):
+        raw = article('<sec><title>Data</title><p>One.</p>'
+                      '<p id="two">Result <italic>A.</italic></p><p>Different.</p></sec>')
+        remote = _jats_body(raw, DOI)["blocks"][2]
+        self.assertEqual(remote["anchor"], "body/sec[1]/p[3]")
+        self.assertNotEqual(ET.fromstring(raw).find(remote["anchor"]).get("id"), remote["id"])
+        sha = hashlib.sha256(raw).hexdigest()
+        got = locate(raw, DOI, [], source_anchor=remote["anchor"], source_sha256=sha)
+        row = got["locations"][0]
+        self.assertEqual(row["source_anchor"], remote["anchor"])
+        self.assertEqual(row["xml_path"], "body/sec[1]/p[2]")
+        self.assertEqual(ET.fromstring(raw).find(row["xml_path"]).get("id"), remote["id"])
+        self.assertEqual(row["preview"], remote["text"])
+        for checksum in ("", "0" * 64, hashlib.sha256(raw + b"\n").hexdigest()):
+            with self.assertRaises(ValueError):
+                locate(raw, DOI, [], source_anchor=remote["anchor"], source_sha256=checksum)
+        with self.assertRaises(ValueError):
+            locate(raw, DOI, ["Result"], source_anchor=remote["anchor"], source_sha256=sha)
+
+    def test_missing_text_in_a_marker_does_not_borrow_a_different_paragraphs_line(self):
+        raw = article('<p id="one">First <unknown>raw<fn> hidden</fn></unknown> test.</p>'
+                      '<p id="two">First raw hidden test.</p>')
+        got = locate(raw, DOI, ["First"], reading=b"First raw test.\n\nFirst raw hidden test.")
+        self.assertEqual([r["reading_line"] for r in got["locations"]], [None, 3])
+
+    def test_replay_includes_each_prose_part_but_no_inline_table_or_misplaced_list_text(self):
+        raw = article('<p>Start.<list><list-item><p>Item.</p></list-item></list>'
+                      '<table-wrap><caption>Hidden.</caption></table-wrap>End.</p>')
+        anchor = _jats_body(raw, DOI)["blocks"][0]["anchor"]
+        data = locate(raw, DOI, [], source_anchor=anchor, source_sha256=hashlib.sha256(raw).hexdigest(),
+                      reading=b"Start.Item.End.")
+        self.assertEqual(data["selection"], "source_anchor")
+        self.assertEqual([(p["part"], p["preview"], p["reading_line"]) for p in data["locations"]],
+                         [(1, "Start.", 1), (2, "End.", 1)])
+        self.assertEqual(data["article_type"], "research-article")
+        self.assertEqual(data["source_bytes"], len(raw))
+
+    def test_truncation_is_explicit_and_malformed_reading_cannot_supply_line_numbers(self):
+        raw = article("<p>Results." + '<xref ref-type="bibr" rid="R">42</xref>' * 70 +
+                      "</p><p>Results on holdout.</p>")
+        reply = locate(raw, DOI, ["results"], limit=1, reading=b"\xff\xfe?")
+        self.assertTrue(reply["more"])
+        self.assertEqual(reply["reading_status"], "different_text")
+        row = reply["locations"][0]
+        self.assertIsNone(row["reading_line"])
+        self.assertEqual(row["reference_count"], 70)
+        self.assertFalse(row["references_complete"])
+        self.assertEqual(len(row["references"]), 64)
+        self.assertEqual(locate(raw, DOI, ["42"])["status"], "no_matching_passages")
+
+    def test_reading_and_xml_inputs_are_bounded_and_redirects_are_not_opened(self):
+        raw = article("<p>Results.</p>")
+        with patch("litsearch.jats_passages.MAX_JATS_BYTES", len(raw)):
+            with self.assertRaises(ValueError):
+                locate(raw, DOI, ["results"], reading=raw + b" ")
+            with self.assertRaises(ValueError):
+                locate(raw + b" ", DOI, ["results"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            with (contextlib.redirect_stderr(io.StringIO()),
+                  patch("litsearch.jats_passages._redirected", side_effect=lambda p: p == path.parent),
+                  patch("litsearch.jats_passages.read_bounded", side_effect=AssertionError("no read"))):
+                self.assertNotEqual(main([str(path), "--doi", DOI, "--find", "results"]), 0)
+
+    def test_casefold_expansion_does_not_move_the_preview_past_the_match(self):
+        raw = article("<p>" + "ß" * 700 + " Selected passage.</p>")
+        got = locate(raw, DOI, ["SELECTED", "passage", "selected"])
+        self.assertIn("Selected passage.", got["locations"][0]["preview"])
+        self.assertEqual(got["locations"][0]["terms"], ["SELECTED", "passage"])
+
+    def test_trace_markers_without_inventing_measurements(self):
+        raw = article('<p>Model v2<xref ref-type="bibr" rid="a27">27</xref> used 9 nm<sup>2</sup>. '
+                      'Set ODIR-2019<sup><xref ref-type="fn" rid="fn1">1</xref></sup>. '
+                      'See <xref ref-type="table" rid="t1">Table 1</xref>.</p>'
+                      '<p>Mask 4<xref ref-type="bibr" rid="b2"/>7, CO<sub>2</sub>. '
+                      'Sample 5<inline-graphic/>3.</p>'
+                      '<p>Test 8<inline-formula><tex-math>99</tex-math></inline-formula>2.</p>')
+        terms = ["v227", "20191", "47", "53", "8992", "nm2", "27", "99", "CO2"]
+        self.assertEqual(locate(raw, DOI, terms)["matches"], 0)
+        result = locate(raw, DOI, ["Model v2", "ODIR-2019", "9 nm", "mask", "test"])
+        self.assertEqual(result["matches"], 3)
+        self.assertNotIn("v227", result["locations"][0]["preview"])
+        self.assertIn("上标", result["locations"][0]["preview"])
+        self.assertIn("下标", result["locations"][1]["preview"])
+        self.assertIn("公式", result["locations"][2]["preview"])
+        refs = result["locations"][0]["references"]
+        self.assertEqual([(r["type"], r["target"]) for r in refs],
+                         [("bibr", "a27"), ("fn", "fn1"), ("table", "t1")])
+
+    def test_hidden_blocks_never_make_matches_or_join_numbers(self):
+        raw = article('<p>Left 1<table-wrap><caption><p>Hidden 998</p></caption><table><tr><td>Hidden 24</td>'
+                      '</tr></table></table-wrap>9 right.</p>'
+                      '<p><fig><caption>Hidden figure</caption></fig></p>'
+                      '<sec sec-type="appendix"><p>Hidden appendix.</p></sec><p>1<fn>Hidden 3</fn>5.</p>')
+        self.assertEqual(locate(raw, DOI, ["hidden", "19", "15", "998", "24"])["matches"], 0)
+        selected = locate(raw, DOI, ["left", "right"])
+        self.assertEqual([r["part"] for r in selected["locations"]], [1, 2])
+
+    def test_mismatched_article_ambiguous_identifier_and_notices_are_not_searchable(self):
+        para = "<p>Original result.</p>"
+        samples = [article(para, doi="10.1234/other"), article(para, doi=""),
+                   article(para, extra=f'<article-id pub-id-type="doi">{DOI}</article-id>'),
+                   article(para, extra='<related-article related-article-type="correction-forward"/>'),
+                   article(para).replace(b"</body>", b"</body><body/>"),
+                   article(para).replace(b"research-article", b"retraction"),
+                   article(para).replace(b"Machine learning", b"Retraction: Machine learning"),
+                   b'<!DOCTYPE article [<!ENTITY v "value">]>' + article(para)]
+        for raw in samples:
+            with self.subTest(case=raw[:90]), self.assertRaises(ValueError):
+                locate(raw, DOI, ["result"])
+        for terms in ([], [""], ["  "], ["t"] * 30):
+            with self.assertRaises(ValueError):
+                locate(article(para), DOI, terms)
+
+    def test_cli_outputs_only_the_requested_locations_and_leaves_source_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.xml"
+            before = article("<sec><p>First study.</p><p>Next study.</p></sec>")
+            path.write_bytes(before)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = main([str(path), "--doi", DOI, "--find", "First"])
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(out.getvalue())["matches"], 1)
+            self.assertNotIn("Next study", out.getvalue())
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertNotEqual(main([str(path), "--doi", "10.1234/other", "--find", "First"]), 0)
+
+    def test_foreign_elements_cannot_change_the_anchor_or_form_new_numbers(self):
+        raw = article('<sec xmlns:h="http://www.w3.org/1999/xhtml"><h:p>Not JATS.</h:p>'
+                      '<p id="one">First 1<unknown>94</unknown>0.</p></sec>')
+        self.assertEqual(locate(raw, DOI, ["1940", "10.", "Not JATS"])["matches"], 0)
+        row = locate(raw, DOI, ["First"])["locations"][0]
+        self.assertEqual(ET.fromstring(raw).find(row["xml_path"]).get("id"), "one")
+
+    def test_missing_or_conflicting_front_matter_and_invalid_limits_are_rejected(self):
+        raw = article("<p>Result.</p>")
+        for extra in ('<article-id pub-id-type="manuscript">man</article-id>',
+                      '<article-id pub-id-type="pmcid-ver">PMC1234.2</article-id>',
+                      '<article-id pub-id-type="pmid">124</article-id>'
+                      '<article-id pub-id-type="pmid">125</article-id>',
+                      '<title-group><trans-title-group><trans-title>Retraction: result</trans-title>'
+                      '</trans-title-group></title-group>'):
+            with self.assertRaises(ValueError):
+                locate(article("<p>Result.</p>", extra=extra), DOI, ["result"])
+        for kw in [dict(offset=-1), dict(limit=101), dict(limit=0), dict(limit=True)]:
+            with self.assertRaises(ValueError):
+                locate(raw, DOI, ["result"], **kw)
+
+
+if __name__ == "__main__":
+    unittest.main()

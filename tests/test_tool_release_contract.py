@@ -50,7 +50,7 @@ MODULES = (
     "litsearch/ocr_layout.py", "litsearch/ocr_rules.py", "litsearch/ocr_skew.py", "litsearch/ocr_symbols.py",
     "litsearch/jsonio.py",
     "litsearch/pdf_regions.py", "litsearch/pdf_ruling.py", "litsearch/pdf_forms.py",
-    "litsearch/jats_tables.py",
+    "litsearch/jats_tables.py", "litsearch/jats_passages.py",
     "litsearch/query_coverage.py", "litsearch/keyword_gaps.py", "litsearch/review_queue.py",
     "litsearch/screening_benchmark.py", "litsearch/candidate_diff.py", "litsearch/known_papers.py",
     "litsearch/evidence_diff.py",

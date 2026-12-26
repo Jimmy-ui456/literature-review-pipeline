@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -237,7 +238,8 @@ def _text(node: ET.Element) -> str:
     return " ".join("".join(node.itertext()).split())
 
 
-def _paragraphs(body: ET.Element) -> list[str]:
+def iter_reading_paragraphs(body: ET.Element) -> Iterator[tuple[ET.Element, str]]:
+    """Keep the source node with each paragraph used to generate reading.txt."""
     # Only paragraphs reached through article sections count. Treat a paragraph with
     # nested block elements as one unit, excluding the content of tables and figures.
     def content(node):
@@ -249,7 +251,6 @@ def _paragraphs(body: ET.Element) -> list[str]:
             if element.tail:
                 yield element.tail
 
-    result = []
     todo = [body]
     while todo:
         node = todo.pop()
@@ -258,10 +259,13 @@ def _paragraphs(body: ET.Element) -> list[str]:
         if node.tag == "p":
             text = " ".join("".join(content(node)).split())
             if text:
-                result.append(text)
+                yield node, text
         elif node.tag in {"body", "sec", "list", "list-item", "disp-quote", "boxed-text"}:
             todo.extend(reversed(node))
-    return result
+
+
+def _paragraphs(body: ET.Element) -> list[str]:
+    return [text for _, text in iter_reading_paragraphs(body)]
 
 
 def parse_xml(raw: bytes) -> ET.Element:
