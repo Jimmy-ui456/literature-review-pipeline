@@ -505,7 +505,7 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
 {_query_totals(manifest)}
 {_keyword_totals(manifest)}
 <div class="cols"><section><h2>先处理这些记录</h2>
-<p><a href="review_queue.csv">打开复核清单</a>，按“建议操作”筛选。清单包括未保留的记录。</p>
+<p><a href="review_queue.csv">复核清单</a>含未保留记录。按“建议操作”筛选。“顺序”只表示处理先后。</p>
 {_verification_note(manifest)}
 {_candidate_groups(manifest["review_queue"])}
 <ul>{actions}</ul></section>
@@ -515,20 +515,21 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
 抽查特殊拼写、缺失摘要和疑似重复项。</p>
 <h3>2　核对原文</h3>
 <p>查看<a href="identity_audit.csv">核验明细</a>和<a href="download_coverage.csv">全文获取情况</a>。
-按<a href="evidence_cards.json">证据卡</a>回查摘录与页码。只有摘要时请注明来源。</p>
+在同批<a href="evidence_cards.json">证据卡</a>和模板中按 Ctrl+F 查完整 record_hash，再核对 record_key。
+有多项匹配或 review_warning 时先消除歧义。按页码核对摘录，仅有摘要时注明来源。</p>
 <h3>3　记录审核决定</h3>
 {details}
-<p>复制模板，逐条填写理由和证据编号。另存副本后，在新目录重新运行审核。编辑表格不会改变审核状态。</p>
-<details><summary>旧决定需要重核时，怎样查看变化？</summary>
-<p>将下面的 old 和 new 换成两次运行的目录。打开生成的 CSV，先看原句、页码、引用书目和数值提示的变化。</p>
+<p>在模板副本中逐条填写理由和证据编号，另选新目录运行审核。改表不会改变审核状态。</p>
+<details><summary>如何复核旧决定？</summary>
+<p>将 old 和 new 换成两次结果目录，在 CSV 中对照原句、页码、书目和数值提示。</p>
 <p><code>python -m litsearch.screening_benchmark --run old --run new --compare-evidence changes.csv</code></p>
-<p>只在本机比较，原结果和审核决定保持不变。两次运行都要有筛选总表的校验值。</p></details>
+<p>两份筛选总表均需校验值。本地比较保留原结果和审核决定。</p></details>
 <nav>{_template_links(manifest["review_templates"])}</nav>
 <details><summary>查看审核输出</summary>
 <nav><a href="review_ready.json">通过清单</a><a href="review_claims.csv">结论与证据</a>
 <a href="review_materials.md">审核材料</a></nav></details></section></div>
 {_references(manifest)}
-<footer>这里显示本次运行的数据，不能推算所有相关论文的召回率。保留整份输出目录以便回查。
+<footer>本次数据无法推算总召回率。请保留完整输出目录以便回查。
 <nav><a href="run_manifest.json">运行记录</a><a href="topic_snapshot.json">课题配置</a>
 <a href="all_screened_records.json">筛选总表</a></nav></footer></main></body></html>"""
     path = out / "review_overview.html"
