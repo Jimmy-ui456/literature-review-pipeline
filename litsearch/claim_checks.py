@@ -60,19 +60,20 @@ _JOINT_OWNERS = re.compile(rf"(?<![A-Za-z0-9_°]){_OWNER}(?:{_OWNER_JOIN}{_OWNER
 _ACTOR = re.compile(rf"(?<![A-Za-z0-9_-])(?:([A-Z]){_OWNER_JOIN})?"
                     r"([A-Z])\s+(?i:achieved|scored|reached|obtained|yielded)\b")
 _ARM_TARGET = rf"(?:group\b|arm\b|{'|'.join(SCORE_METRICS.values())})"
+# Consume the full negation before considering a shorter positive suffix.
+_NEGATED_RESULT = r"(?:not|never|fail(?:ed|s)? to)"
+_NOT_ZH = r"(?:未[能曾]?|没(?:有)?能?)"
+_OUTER_NEGATION = re.compile(rf"(?:\b(?:{_NEGATED_RESULT}|no) |(?:并非|不是|{_NOT_ZH}|不)\s*)$", re.I)
 _CHANGE_BEFORE = re.compile(
-    r"(?P<negated>\b(?:not|never|no)\s+|并未|没有|未曾|未|不)?"
-    r"(?:(?P<up>\b(?:increase[ds]?|rose|rise|grew|gain(?:ed)?)\b|上升|增加|增长|提高|升高|升(?=[至到]))"
-    r"|\b(?:decrease[ds]?|decline[ds]?|fell|fall|drop(?:ped)?|reduction|reduced)\b|下降|减少|降低|降(?=[至到]))"
+    rf"(?P<negated>\b(?:{_NEGATED_RESULT}|no)\s+|(?:{_NOT_ZH}|不)\s*)?"
+    r"(?:(?P<up>\b(?:increase[ds]?|rose|risen?|grew|gain(?:ed)?)\b|上升|增加|增长|提高|升高|升(?=[至到]))"
+    r"|\b(?:decrease[ds]?|decline[ds]?|fell|fall(?:en)?|drop(?:ped)?|reduction|reduced)\b|下降|减少|降低|降(?=[至到]))"
     r"(?:\s*(?:(?P<delta>by\b|of\b|了)|(?P<endpoint>to\b|到|至)))?\s*$", re.I
 )
 _CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|decline|drop|reduction|lower)\b", re.I)
 # Limit comparisons to the words immediately before the specified reading.
 # No inference about whether a metric such as loss should go up or down.
 _CONTRACTION = re.compile(r"\b(?:is|are|was|were|do|does|did|has|have|had|could|would)n['’]t\b", re.I)
-# Consume the full negation before considering a shorter positive suffix.
-_NEGATED_RESULT = r"(?:not|never|fail(?:ed|s)? to)"
-_NOT_ZH = r"(?:未[能曾]?|没(?:有)?能?)"
 _LIMIT = re.compile(
     rf"(?:(?P<negated>\b(?:not|never|{_NEGATED_RESULT} reach(?:ed|ing)?)|不为|不是|不等于|并非|{_NOT_ZH}达到?)"
     r"|(?P<maximum>\b(?:at most|up to|(?:no|not) (?:more|higher|greater) than|not above|not over)"
@@ -83,7 +84,7 @@ _LIMIT = re.compile(
     r"|(?P<more>\b(?:(?:more|higher|greater) than|above|over|not at most|exceed(?:s|ed|ing)?)|多于|大于|高于|超过了?)"
     r"|(?P<approximate>\b(?:approximately|about|roughly)|大?约为?))\s*$", re.I
 )
-_IMPROVEMENT = re.compile(r"\b(?:(not|never|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
+_IMPROVEMENT = re.compile(rf"\b(?:({_NEGATED_RESULT}|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
@@ -135,11 +136,16 @@ def _modifiers(text: str, start: int, end: int) -> dict:
     before = normalize_scientific_text(text[max(0, start - 64):start])
     before = _CONTRACTION.sub("not", " ".join(before.split()))
     after = normalize_scientific_text(text[end:end + 32])
-    if limit := _LIMIT.search(before):
-        return {"value_relation": limit.lastgroup}
-    if improvement := _IMPROVEMENT.search(before):
-        return {"change_basis": "delta", "change_negation": bool(improvement[1])}
-    if marker := _CHANGE_BEFORE.search(before):
+    marker = _LIMIT.search(before) or _IMPROVEMENT.search(before) or _CHANGE_BEFORE.search(before)
+    if marker:
+        # Keep "never failed to rise" intact. Neither a shorter negative nor
+        # an inferred positive is a literal match for this qualification.
+        if outer := _OUTER_NEGATION.search(before, 0, marker.start()):
+            return {"value_relation": before[outer.start():].casefold()}
+        if marker.re is _LIMIT:
+            return {"value_relation": marker.lastgroup}
+        if marker.re is _IMPROVEMENT:
+            return {"change_basis": "delta", "change_negation": bool(marker[1])}
         result = {"change_negation": bool(marker["negated"])}
         if marker["delta"] or marker["endpoint"]:
             result["change_basis"] = "delta" if marker["delta"] else "endpoint"

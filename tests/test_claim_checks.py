@@ -42,6 +42,50 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_stacked_negations_cannot_be_shortened_to_a_single_negative(self):
+        for full, shortened in (
+            ("did not fail to rise to ", "did not rise to "),
+            ("never failed to decrease by ", "failed to decrease by "),
+            ("didn't fail to improve by ", "did not improve by "),
+            ("never failed to exceed ", "at most "),
+            ("had not failed to reach ", "did not reach "),
+            ("并非未能提高到", "未能提高到"),
+            ("并非 未能提高到", "未能提高到"),
+            ("不是没能降低至", "没能降低至"),
+        ):
+            with self.subTest(full=full):
+                phrase, single = full + "82.1%", shortened + "82.1%"
+                self.assertTrue(check(single, phrase)["issues"])
+                self.assertTrue(check(phrase, single)["issues"])
+                self.assertTrue(check("82.1%", phrase)["issues"])
+                self.assertFalse(check(phrase, phrase)["issues"])
+
+    def test_a_failed_change_is_neither_an_observed_change_nor_a_point_estimate(self):
+        for failed, equivalent, positive in (
+            ("failed to rise to ", "did not rise to ", "rose to "),
+            ("failed to increase by ", "didn't increase by ", "increased by "),
+            ("fails to decrease by ", "does not decrease by ", "decreased by "),
+            ("fail to improve by ", "did not improve by ", "improved by "),
+            ("failed to drop to ", "did not drop to ", "dropped to "),
+            ("has not risen to ", "hasn't risen to ", "rose to "),
+            ("has not fallen to ", "did not fall to ", "fell to "),
+            ("未能提高到", "没有提高到", "提高到"),
+            ("未能 提高到", "未能提高到", "提高到"),
+            ("没能\n下降至", "没能下降至", "下降至"),
+            ("没能下降至", "未下降至", "下降至"),
+            ("没有能增加到", "没增加到", "增加到"),
+            ("未能降低至", "并未降低至", "降低至"),
+        ):
+            with self.subTest(failed=failed):
+                negative, same, actual = (phrase + "82.1%" for phrase in (failed, equivalent, positive))
+                for a, b in ((negative, actual), (actual, negative), ("82.1%", negative)):
+                    self.assertIn("change_negation", check(a, b)["conflicting_fields"])
+                self.assertFalse(check(negative, same)["issues"])
+                self.assertFalse(check(same, negative)["issues"])
+                self.assertFalse(check(actual, actual)["issues"])
+        for quote in ("The first test failed, but accuracy rose to 82.1%.", "未能完成初测，准确率提高到82.1%。"):
+            self.assertFalse(check("Accuracy rose to 82.1%.", quote)["issues"])
+
     def test_not_exceeding_a_threshold_cannot_be_reported_as_exceeding_or_exact(self):
         for upper, above in (("did not exceed ", "exceeded "), ("doesn't exceed ", "exceeds "),
                              ("never exceeded ", "exceeded "), ("failed to exceed ", "exceeded "),
@@ -194,6 +238,9 @@ class NumericBoundaryTests(unittest.TestCase):
             ("The test did not reach 82.1% accuracy.", "82.1% accuracy", "accuracy"),
             ("Model A 82.1% decrease in error.", "Model A 82.1%", "Model A"),
             ("Accuracy did not increase by 82.1%.", "increase by 82.1%", "increase"),
+            ("Accuracy failed to improve by 82.1%.", "improve by 82.1%", "improve"),
+            ("Accuracy never failed to rise to 82.1%.", "failed to rise to 82.1%", "rise"),
+            ("准确率未能提高到82.1%。", "提高到82.1%", "提高"),
         ):
             with self.subTest(source=source):
                 detail = check_quantities(excerpt, {"value": "82.1", "unit": "%"},
@@ -369,6 +416,22 @@ class NumericBoundaryTests(unittest.TestCase):
 
 
 class ReviewLinkTests(unittest.TestCase):
+    def test_failed_change_holds_the_paper_and_can_be_rechecked(self):
+        for phrase, changed in (("failed to improve by", "improved by"), ("未能提高到", "提高到")):
+            with self.subTest(phrase=phrase):
+                quote, text = (TEXT.replace("was", word) for word in (phrase, changed))
+                rec, payload, claim = reviewed(quote=quote, text=text)
+                payload["decisions"][0]["claims"].append(
+                    dict(kind="qualitative", text="The model was evaluated.", evidence_ids=claim["evidence_ids"]))
+                checks = []
+                self.assertFalse(apply_review_decisions([rec], TOPIC, payload=payload, checks=checks))
+                self.assertEqual([row["review_status"] for row in checks], ["blocked_quantity"] * 2)
+                self.assertEqual((claim["text"], rec.abstract), (text, quote))
+                claim["text"] = quote
+                restored, = apply_review_decisions([rec], TOPIC, payload=payload)
+                self.assertEqual(len(restored["claims"]), 2)
+                self.assertEqual(rec.review_status, "approved")
+
     def test_shared_quotes_preserve_all_card_ids_and_ambiguity(self):
         cards = [{"id": f"card-{i}", "quote": TEXT} for i in range(4)]
         with patch("litsearch.claim_checks.readings", wraps=readings) as parse:
