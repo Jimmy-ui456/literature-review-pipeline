@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINTS = (
-    "litsearch", "litsearch.discovery", "litsearch.discovery_bridge", "litsearch.engineering",
+    "litsearch", "litsearch.discovery", "litsearch.discovery_bridge", "litsearch.engineering", "litsearch.synthesis",
     "litsearch.document_parse", "litsearch.screening_benchmark", "litsearch.service_probe",
     "litsearch.claim_links",
     "litsearch_zotero.dynamic_citations", "litsearch_zotero.word_plugin",
@@ -33,7 +33,7 @@ def probe() -> dict:
         load_entry(name)
     for required in ("openpyxl", "pypdf", "lxml.etree"):
         importlib.import_module(required)
-    optional = ["pdfplumber", "pypdfium2", "PIL.Image"]
+    optional = ["pdfplumber", "pypdfium2", "PIL.Image", "docx"]
     if os.name == "nt":
         optional.append("win32com.client")
     missing = []

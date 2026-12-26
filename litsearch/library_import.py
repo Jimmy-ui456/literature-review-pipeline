@@ -826,4 +826,3 @@ def read_libraries(paths: list[Path], *,
         issues.extend({"文件序号": index, **issue} for issue in errors)
     return records, {"format": "library_batch", "files": files, "entries": entries, "bytes": size,
                      "imported": len(records), "skipped": len(issues)}, issues
-

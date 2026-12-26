@@ -19,6 +19,9 @@ from .reading_groups import _saved_rows
 from .review_queue import _step
 from .topics import Topic, _parse_topic
 
+REVIEW_HOLDS = frozenset({"retracted", "retraction_label", "publication_update", "metadata_conflict",
+                          "ambiguous", "updates_unknown", "document_type", "recheck_claim", "recheck_quantity"})
+
 
 def digest(value: object) -> str:
     return text_hash(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
@@ -73,6 +76,7 @@ class Lead:
     pmid: str
     step: str
     background: bool
+    caution: str = ""
 
 
 @dataclass
@@ -262,10 +266,20 @@ def load_catalog(folders: list[Path]) -> Catalog:
     for claim in catalog.claims.values():
         for key in checks.expand(_identifiers(claim.paper["doi"], claim.paper["pmid"])):
             versions.setdefault(key, set()).add(claim.paper["reference_sha256"])
-    for claim in catalog.claims.values():
-        ids = checks.expand(_identifiers(claim.paper["doi"], claim.paper["pmid"]))
+
+    def caution(doi: str, pmid: str) -> str:
+        ids = checks.expand(_identifiers(doi, pmid))
         if ids & checks.blocked:
-            claim.caution = "同一编号另有排除、冲突或更新通知，需核对"
-        elif any(len(versions[i]) > 1 for i in ids):
-            claim.caution = "同一编号存在不同书目版本，需核对"
+            return "同一编号另有排除、冲突或更新通知，需核对"
+        if any(len(versions.get(i, ())) > 1 for i in ids):
+            return "同一编号存在不同书目版本，需核对"
+        return ""
+
+    for claim in catalog.claims.values():
+        claim.caution = caution(claim.paper["doi"], claim.paper["pmid"]) or claim.caution
+    for lead in catalog.leads:
+        # The queue retains the original action, but a card from a different
+        # run must not appear ready to read when its source is now on hold.
+        if lead.step not in REVIEW_HOLDS and lead.step != "excluded":
+            lead.caution = caution(lead.doi, lead.pmid)
     return catalog

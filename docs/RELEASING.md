@@ -14,7 +14,7 @@
 从本仓库根目录、独立虚拟环境执行：
 
 ```powershell
-python -m pip install -e ".[parsing,test,release,citations]"
+python -m pip install -e ".[parsing,test,release,citations,writing]"
 python scripts/run_local_tests.py
 python scripts/build_release.py --out-dir dist/local-release
 ```

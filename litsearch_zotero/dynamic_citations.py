@@ -19,14 +19,18 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
-from litsearch.citation_numbers import (REFERENCE_LABEL, bracket_matches, numeric_refs as numeric_refs,
-                                        rendered_numbers, trim_doi_punctuation)
+from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL,
+                                        bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
+                                        rendered_numbers)
+from litsearch.core import norm_doi as canonical_doi
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 CP = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
 VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
 NS = {"w": W}
-DOI_RE = re.compile(r"(?<![A-Za-z0-9])10\.\d{4,9}/[^\s;,，；\]<>]+", re.I)
+_DOI_START = r"(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])"
+DOI_RE = re.compile(r"(?<![A-Za-z0-9])" + _DOI_START + r"[^\s;；\]<>]+")
+_JOINED_NAMES = re.compile(r"[,，;；]" + _DOI_START)
 SCHEMA = "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
 DEFAULT_STYLE = "http://www.zotero.org/styles/ieee"
 ITEM_URI = re.compile(r"http://zotero\.org/(?:users/(?:local/[A-Za-z0-9]+|\d+)|groups/\d+)/items/[A-Z0-9]{8}")
@@ -63,7 +67,21 @@ def sha256(path: Path) -> str:
 def norm_doi(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("DOI must be a string")
-    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I).lower()
+    name = canonical_doi(value.strip())
+    # A citation or metadata field must never stand for a list of identifiers.
+    return "" if _JOINED_NAMES.search(name) else name
+
+
+def _explicit_doi(part: str, token: str) -> str:
+    """A bracketed identifier is a field. Only peel a visible enclosing pair."""
+    prefix = part[:part.index(token)].rstrip()
+    for left, right in (("(", ")"), ("（", "）")):
+        if prefix.endswith(left) and token.endswith(right) and token.count(right) > token.count(left):
+            token = token[:-1]
+    doi = norm_doi(token)
+    if not doi:
+        raise ValueError("Incomplete display DOI")
+    return doi
 
 
 def strict_json(value):
@@ -177,7 +195,7 @@ def paragraph_text(paragraph) -> str:
 def scan(path: Path, references: dict | None = None) -> dict:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
-            or not isinstance(d, str) or not DOI_RE.fullmatch(norm_doi(d)) for n, d in references.items())):
+            or not isinstance(d, str) or not norm_doi(d) for n, d in references.items())):
         raise ValueError("References must map positive reference-number strings to complete DOI strings")
     root = document_root(path)
     groups, unresolved_numeric = [], []
@@ -199,10 +217,7 @@ def scan(path: Path, references: dict | None = None) -> dict:
                     tail = part[part.find(matches[0]) + len(matches[0]):].strip()
                     if tail.strip(".,，。 "):
                         raise ValueError("Unexpected text after a DOI may contain another source; use one DOI per semicolon-delimited source")
-                    token = trim_doi_punctuation(matches[0])
-                    if not DOI_RE.fullmatch(token):
-                        raise ValueError("Incomplete display DOI")
-                    dois.append(norm_doi(token))
+                    dois.append(_explicit_doi(part, matches[0]))
                 dois = list(dict.fromkeys(dois))
             elif ids := rendered_numbers(match[0]):
                 if references is None:
@@ -249,7 +264,7 @@ def item_binding(row: dict) -> dict:
     if uri.rsplit("/", 1)[-1] != row["key"]:
         raise ValueError("Zotero item key/URI mismatch")
     doi = norm_doi(data.get("DOI", ""))
-    if not DOI_RE.fullmatch(doi) or doi != norm_doi(csl.get("DOI", "")):
+    if not doi or doi != norm_doi(csl.get("DOI", "")):
         raise ValueError(f"Zotero/CSL DOI mismatch: {row['key']}")
     if not csl.get("title") or not csl.get("issued") or not csl.get("author"):
         raise ValueError(f"Incomplete author/title/year metadata: {row['key']}")
@@ -633,7 +648,7 @@ def _verify_root(root) -> dict:
                     errors.append("citation_item_identity_invalid")
                     continue
                 doi = norm_doi(raw_doi)
-                if not DOI_RE.fullmatch(doi):
+                if not doi:
                     errors.append("citation_item_identity_invalid")
                     continue
                 if doi in uris and uris[doi] != uri:
@@ -692,7 +707,7 @@ def _verify_root(root) -> dict:
     bib_map = {}
     for index in range(1, len(entries), 2):
         n, entry = entries[index:index + 2]
-        found = {norm_doi(trim_doi_punctuation(x)) for x in DOI_RE.findall(entry)}
+        found = {doi for token in BIBLIOGRAPHY_DOI_RE.findall(entry) for doi in bibliography_dois(token, uris)}
         if found:
             if len(found) != 1 or not found.issubset(uris):
                 errors.append("bibliography_doi_mismatch:" + n)

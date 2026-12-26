@@ -20,7 +20,7 @@ HTML 表格使用标准库，无额外解析依赖。PDF 表格使用 pdfplumber
 
 Linux CI 在隔离安装包测试时强制执行真实 Tesseract 合成图片测试，缺少引擎、缺少依赖或测试被跳过均视为失败。真实论文第 3 页的可选本地回归通过环境变量 `LITSEARCH_DPANTHENOL_PDF` 指定已持有的 PDF，不随发行包提供。合成 OCR 验证文字及数字识别，实际扫描表仍需核对单元格、数字和单位。
 
-安装后有三个命令：literature-service-probe、literature-discover、literature-parse；对应的 python -m 调用在下面给出。所有输出应使用新的独立目录。
+安装后可使用 `literature-service-probe`、`literature-discover`、`literature-parse` 和 `literature-parse-remote`。目录型输出应使用新的独立目录。
 
 ## 3：真实服务验证工具
 
@@ -286,6 +286,17 @@ OCR 默认关闭。`always` 强制识别整页并保留独立的文字层结果�
 复查表的局部坐标和偏移量保存在 `pages[].ocr_check.region`。导出到复核页和 Excel 的位置已换算成整页坐标。若在复查表的上下沿各检测到跨中线的横线，程序将这组读数留在“复查未对齐”，同时提示按整页核对。无框线、倾斜或边线模糊的跨栏表可能检测不到，使用前请先看原页。
 
 轻微歪斜时，程序会在原图上检查至少两条不同高度的平行线。确认表头和数据行的结构后才输出。角度只用于分组，单元格和原始词的坐标始终指向未经旋转的图像。若 `rule_evidence.coordinates` 为 `deskewed_image_pixels_top_left`，仅表格外框、表头分界线和列切分点使用校正后的坐标。`rotation_center_pixels`、`layout_rotation_degrees_ccw` 分别记录旋转中心及逆时针角度。没有清晰表题、表线破损或行列混杂时仍可能漏表。
+
+## 按链接读取全文
+
+对有权访问的直链，可按需读取远程 PDF 或 JATS XML。工具将原文响应读入内存，向标准输出返回提取结果。PDF 支持原生文字和可选 OCR，OCR 可能生成短期临时图像。若要保留证据快照，可保存提取结果或所需的核对片段，其体积取决于所选内容。
+
+~~~sh
+literature-parse-remote "https://example.org/article.pdf" --doi "10.0000/example" --pages 1-5 --ocr auto
+literature-parse-remote "https://example.org/article.xml" --doi "10.0000/example"
+~~~
+
+单次读取上限为 20 MB，PDF 每次最多选 30 页。JSON 保留实际提取范围、来源字节数、SHA-256、取回时间和移除查询参数值的最终地址。PDF 的 DOI 由调用者提供，需核对首页标题和 DOI。JATS 要求文首 DOI 匹配并含有可提取的正文，正文段落及图表题注带定位信息。遇到未解析的 XML 实体时会报错，可改用 PDF。引用扫描页、图或表前应对照原文。退出码 0 表示所选范围已提取并待核对，3 表示部分提取，2 表示失败。
 
 ## 合成验证与发布
 

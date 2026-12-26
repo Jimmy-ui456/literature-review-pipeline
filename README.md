@@ -120,6 +120,16 @@ python -m litsearch --topic pantothenate --source europepmc --out-dir outputs/pa
 
 核对数字时，从 `review_claim_checks.csv` 按结论编号查找证据卡、原句和读数。多个对象出现相同单位的读数时，可指定唯一的原文片段。参见[数值与归属](docs/PIPELINE_GUIDE.md#核对数值和归属)。
 
+## 按综述问题安排阅读和写作
+
+在文献库助手中选“综述编排”。只填题目即可开始。已有筛选结果时，添加一个或多个结果目录，打开新生成的 `index.html`。按问题编辑大纲，先看哪些文献可以回查原文，再决定哪些问题需要补检索。
+
+```text
+python -m litsearch.synthesis --title "图神经网络的跨域评估" --keyword "graph neural network" --out-dir runs/outline-01
+```
+
+已审论点需要明确关联到问题。工作稿的每句都能回查依据，改写和跨文献综合需人工复核。需要 Word 核对稿时可安装 `python -m pip install ".[writing]"`。详见[大纲、证据、补检索和逐句核对](docs/SYNTHESIS.md)。
+
 ## EndNote、Mendeley、JabRef、NoteExpress 和 Zotero
 
 换库后担心搜不到原来的文献，可在“导回核对”勾选“同时核对摘要和书目关键词”。报告会标出哪些条目缺了内容或发生变化，便于回查原文件。想先看效果，可打开“导入练习”生成的指南，对照勾选前后的两份报告，无需打开个人文献库。
@@ -192,8 +202,10 @@ python -m litsearch_zotero.audit_missing_pdfs --help
 - **正文能选中，表格选不中**，可用 `--ocr auto --review-html`。当一页里只有一个表题，紧贴其下的图片又没有文字层时，程序会尝试单独识别图片。复核表中可用“回查版面”筛出没有提取出数值的区域。
 - **双栏扫描件漏了表**，可在上述两次识别的命令上加 `--ocr-check-region`。如果首次只能定位表格区域，程序会尝试单独复查那一栏。请看复核表里的“复查未对齐”工作表，第二次识别的数字不会自动填入首读结果。
 
-`literature-service-probe` 和 `literature-discover` 默认只生成离线计划。`literature-parse` 解析指定的本地 PDF、HTML、JATS 全文 XML 或图片。OCR 需外部 Tesseract。不同来源分别保留位置与待复核状态。[工程工具说明](docs/ENGINEERING_TOOLS.md)
+`literature-service-probe` 和 `literature-discover` 默认只生成离线计划。`literature-parse` 解析指定的本地 PDF、HTML、JATS 全文 XML 或图片。`literature-parse-remote` 从有权访问的直链读取指定 PDF 页或 JATS 正文，原文在内存中处理。OCR 需外部 Tesseract。不同来源分别保留位置与待复核状态。[工程工具说明](docs/ENGINEERING_TOOLS.md)
 
 ## 发布状态与反馈
+
+通用科学表述准则和可选的证据记录校验详见 [综述证据校验与写作](docs/EVIDENCE_AUDIT.md)。
 
 公开准备的核查范围和未完成能力见 [发布准备说明](docs/RELEASE_READINESS.md)。遇到问题请通过仓库 Issues 提交运行环境、命令、错误和脱敏后的最小示例；不要提交论文全文、私有研究数据或 API 密钥。

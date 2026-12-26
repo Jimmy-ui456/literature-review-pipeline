@@ -42,6 +42,113 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_direction_and_change_amount_cannot_be_swapped_with_the_final_reading(self):
+        for text, quote, field in (
+            ("Accuracy increased by 82.1%.", "Accuracy decreased by 82.1%.", "change_direction"),
+            ("Accuracy fell to 82.1%.", "Accuracy rose to 82.1%.", "change_direction"),
+            ("准确率上升至82.1%。", "准确率下降至82.1%。", "change_direction"),
+            ("准确率提高了82.1%。", "Accuracy increased to 82.1%.", "change_basis"),
+            ("Accuracy increased to 82.1%.", "Accuracy increased by 82.1%.", "change_basis"),
+            ("Accuracy was 82.1%.", "An increase of 82.1% in accuracy.", "change_basis"),
+            ("Accuracy increased by 82.1%.", "Accuracy did not increase by 82.1%.", "change_negation"),
+            ("准确率提高了82.1%。", "准确率并未提高了82.1%。", "change_negation"),
+        ):
+            with self.subTest(text=text, quote=quote):
+                detail = check(text, quote)
+                self.assertIn("subject_or_condition_mismatch", detail["issues"])
+                self.assertIn(field, detail["conflicting_fields"])
+        for text, source in (
+            ("准确率提高至82.1%。", "Accuracy increased to 82.1%."),
+            ("准确率下降了82.1%。", "Accuracy fell by 82.1%."),
+            ("Accuracy was 82.1%.", "Accuracy rose to 82.1%."),
+            ("Accuracy was 82.1%.", "Latency decreased by 3 ms. Accuracy was 82.1%."),
+            ("Accuracy increased by 82.1%.", "An 82.1% increase in accuracy."),
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(check(text, source)["issues"])
+        self.assertIn("unverified_qualifier",
+                      check("Accuracy increased by 82.1%.", "Accuracy was 82.1%.")["issues"])
+
+    def test_scope_of_control_and_subject_cannot_be_removed_by_shortening_an_excerpt(self):
+        for text, source in (("Treatment accuracy 82.1%.", "Control accuracy 82.1%."),
+                             ("A achieved 82.1%.", "B achieved 82.1%.")):
+            with self.subTest(source=source):
+                self.assertIn("subject_or_condition_mismatch", check(text, source)["issues"])
+        result = check_quantities("A reached 82.1%.", {"value": "82.1", "unit": "%"},
+                                  [{"id": "card", "quote": "A reached 90.0%, B reached 82.1%."}],
+                                  {"evidence_id": "card", "subject": "reached", "excerpt": "reached 82.1%"})
+        self.assertTrue(result["issues"])
+        self.assertFalse(check("Model A achieved 82.1%.", "Model A achieved 82.1%.")["issues"])
+        self.assertFalse(check("Accuracy was 82.1%.", "Quality control included a test. Accuracy was 82.1%.")["issues"])
+
+    def test_an_explicit_limit_negation_or_relative_gain_is_not_a_point_estimate(self):
+        for phrase in ("was not", "did not increase to", "was at least", "was less than", "was at most",
+                       "improved by", "increased", "was approximately", "was never"):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(check("Accuracy was 82.1%.", f"Accuracy {phrase} 82.1%.")["issues"])
+        for source in ("准确率不为82.1%。", "准确率不低于82.1%。", "准确率未达到82.1%。", "准确率最多82.1%。",
+                       "准确率约为82.1%。", "Accuracy was 82.1% lower than expected."):
+            with self.subTest(source=source):
+                self.assertTrue(check("准确率为82.1%。", source)["issues"])
+        for claim, source in (("Accuracy was at most 82.1%.", "Accuracy was no more than 82.1%."),
+                              ("准确率至少为82.1%。", "Accuracy was at least 82.1%."),
+                              ("Accuracy was 82.1%.", "At least 100 samples were used. Accuracy was 82.1%."),
+                              ("Accuracy improved by 82.1%.", "Accuracy improved by 82.1%.")):
+            with self.subTest(text=claim):
+                self.assertFalse(check(claim, source)["issues"])
+        self.assertTrue(check("Accuracy was at most 82.1%.", "Accuracy was at least 82.1%.")["issues"])
+
+    def test_selected_excerpt_cannot_hide_an_adjacent_comparison_or_negation(self):
+        for source, excerpt, subject in (
+            ("At most 82.1% accuracy was observed.", "82.1% accuracy", "accuracy"),
+            ("The test did not reach 82.1% accuracy.", "82.1% accuracy", "accuracy"),
+            ("Model A 82.1% decrease in error.", "Model A 82.1%", "Model A"),
+            ("Accuracy did not increase by 82.1%.", "increase by 82.1%", "increase"),
+        ):
+            with self.subTest(source=source):
+                detail = check_quantities(excerpt, {"value": "82.1", "unit": "%"},
+                                          [{"id": "a", "quote": source}],
+                                          {"evidence_id": "a", "subject": subject, "excerpt": excerpt})
+                self.assertIn("invalid_attribution", detail["issues"])
+        source = "Model A increased by 82.1% and Model B rose to 92.1%."
+        excerpt = "Model A increased by 82.1%"
+        detail = check_quantities(excerpt, {"value": "82.1", "unit": "%"},
+                                  [{"id": "a", "quote": source}],
+                                  {"evidence_id": "a", "subject": "Model A", "excerpt": excerpt})
+        self.assertFalse(detail["issues"])
+
+    def test_incomplete_statistics_and_ratios_do_not_support_their_prefixes(self):
+        for source, prefix in [
+            ("n = 10,000", "n = 10"), ("n = 10–20", "n = 10"),
+            ("p = 0.05%", "p = 0.05"), ("p=0.05-0.07", "p=0.05"),
+            ("p=0.050.1", "p=0.050"), ("p = .03 to .07", "p = .03"),
+            ("r = 0.93 ± 0.01", "r = 0.93"), ("2:1.5%", "2:1.5"),
+            ("2:1–4:1", "2:1"), ("2:1–4:1", "4:1"),
+        ]:
+            with self.subTest(source=source, prefix=prefix):
+                self.assertIs(classify_quantity_signal(source), QuantitySignal.NEEDS_REVIEW)
+                self.assertFalse(readings(source))
+                self.assertIn("context_value_or_unit_not_in_quote",
+                              check(prefix, source, prefix, "not_applicable")["issues"])
+        for data, value in [("p=.1, n=20", "p=.1"), ("R² = 0.93.", "R² = 0.93"),
+                            ("ratio 20:1", "20:1"), ("p < 1.2×10⁻³", "p < 1.2×10⁻³")]:
+            with self.subTest(data=data):
+                self.assertFalse(check(data, data, value, "not_applicable")["issues"])
+
+    def test_an_exact_repeated_unit_in_a_range_is_only_typographic(self):
+        for unit in ("ms", "mV", "mg/L", "°C", "%"):
+            with self.subTest(unit=unit):
+                source = f"Result 1.2 {unit}–2.3 {unit}."
+                wording = f"Result 1.2–2.3 {unit}."
+                result = check(wording, source, "1.2–2.3", unit)
+                self.assertFalse(result["issues"], result)
+                reading, = result["matches"]
+                self.assertEqual(source[reading["start"]:reading["end"]], f"1.2 {unit}–2.3 {unit}")
+                self.assertTrue(check(f"Result 2.3 {unit}.", source, "2.3", unit)["issues"])
+        for bad in ("1.2 s–2.3 ms", "1.2 MS–2.3 ms", "1.2 mV–2.3 ms"):
+            with self.subTest(source=bad):
+                self.assertTrue(check("1.2–2.3 ms", bad, "1.2–2.3", "ms")["issues"])
+
     def test_unit_powers_are_not_interchangeable_with_the_base(self):
         for suffix in ("h⁻¹", "h^-1", "h−1", "h-1", "μm⁻¹", "μm^{-1}", "s⁻²"):
             with self.subTest(suffix=suffix):
@@ -100,6 +207,9 @@ class NumericBoundaryTests(unittest.TestCase):
     def test_a_shared_trailing_unit_needs_review_but_statistics_have_distinct_meanings(self):
         for text, quote, number, unit in [
             ("Accuracy 92.1%.", "Accuracy was 82.1 and 92.1%, respectively.", "92.1", "%"),
+            ("Accuracy 92%.", "Accuracy was 82 and 92%, respectively.", "92", "%"),
+            ("Accuracy 92%.", "Accuracy was 92% and 82.", "92", "%"),
+            ("准确率为92%。", "两项准确率分别为82、92%。", "92", "%"),
             ("Accuracy 0.81.", "Accuracy 0.81 and 0.92.", "0.81", "not_applicable"),
             ("准确率为92.1%。", "两项准确率分别为82.1、92.1%。", "92.1", "%")
         ]:

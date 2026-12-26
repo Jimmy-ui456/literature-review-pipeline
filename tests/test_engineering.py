@@ -113,6 +113,18 @@ class EngineeringAuditTests(unittest.TestCase):
                 self.assertEqual(_citations("Claim [4] and " + partial, errors, 8), {"4"})
                 self.assertEqual(errors, ["invalid_citation_group:paragraph_8:" + partial])
 
+    def test_sentence_after_link_and_malformed_brackets_share_word_syntax(self):
+        for link in ("HTTPS://example.org/a[1]", "10.1234/fig[1]"):
+            text = f"原始资料 {link}。模型准确率为 82.1%［2］。"
+            self.assertEqual(_citations(text), {"2"})
+            self.assertEqual(quantity_hints(text), ["82.1%"])
+        for display in ("［1]", "[1］", "[1]–［3]", "[1]–3", "[1]–3]"):
+            with self.subTest(display=display):
+                issues = []
+                self.assertEqual(_citations("Use " + display, issues), set())
+                self.assertEqual(len(issues), 1)
+                self.assertTrue(issues[0].startswith("invalid_citation_group:"))
+
     def test_wrapped_reference_preserves_balanced_parentheses_in_doi(self):
         self.source["doi"] = "10.1000/foo(2024)"
         self.write_catalog()
@@ -120,6 +132,18 @@ class EngineeringAuditTests(unittest.TestCase):
                             encoding="utf8")
         result = audit_report(self.doc, self.catalog, self.protocol)
         self.assertEqual(result["references"][0]["source_ids"], ["s1"])
+
+    def test_prose_period_cannot_select_between_two_distinct_catalog_identifiers(self):
+        self.source["doi"] = "10.1234/study."
+        self.write_catalog()
+        self.doc.write_text("Test [1].\nReferences\n[1] Nanomaterials. doi:10.1234/study.", encoding="utf8")
+        one = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertEqual(one["references"][0]["source_ids"], ["s1"])
+        other = {**self.source, "id": "s2", "doi": "10.1234/study", "urls": ["https://example.org/another"]}
+        self.catalog.write_text(json.dumps({"schema_version": 1, "sources": [self.source, other]}), encoding="utf8")
+        ambiguous = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertEqual(ambiguous["references"][0]["source_ids"], [])
+        self.assertIn("reference_1:ambiguous_doi_punctuation", ambiguous["hard_issues"])
 
     def test_invalid_clusters_do_not_create_partial_associations(self):
         for display in ("[0]", "[1,1]", "[1], [1]", "[3]–[1]", "[1–90000]", "[1,3–5,4]", "[1,,4]",

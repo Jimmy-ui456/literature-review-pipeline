@@ -1996,6 +1996,8 @@ def main(argv: list[str] | None = None) -> int:
     subject = parser.add_mutually_exclusive_group()
     subject.add_argument("--topic", help="Profile name or JSON file (default: pantothenate)")
     subject.add_argument("--keyword", action="append", help="Search only these literal phrases; repeat for variants")
+    subject.add_argument("--from-plan", type=Path,
+                         help="Use a saved plan.json unchanged. Offline unless --online is explicit.")
     parser.add_argument("--source", choices=_KEYWORD_SOURCES, action="append",
                         help="repeat for multiple providers, default europepmc. OpenAlex, OpenAIRE, DOAJ and dblp are for literal keywords only")
     parser.add_argument("--crossref-journal-only", action="store_true",
@@ -2025,11 +2027,13 @@ def main(argv: list[str] | None = None) -> int:
               "depth": args.max_depth, "page_size": args.page_size}
     if args.retry_failed and not args.online:
         parser.error("--retry-failed requires --online")
-    if saved and (args.topic is not None or args.keyword or args.alias or args.aliases_json or args.source
-                  or args.seeds_json or args.crossref_journal_only or args.europepmc_open_extra
-                  or args.crossref_publisher_extra
-                  or any(v is not None for v in limits.values())):
-        parser.error("Replay and retry reuse the saved plan. Do not override its terms, sources, seeds or limits.")
+    if args.from_plan and saved:
+        parser.error("--from-plan cannot be combined with --replay or --retry-failed")
+    overrides = (args.topic is not None or args.keyword or args.alias or args.aliases_json or args.source
+                 or args.seeds_json or args.crossref_journal_only or args.europepmc_open_extra
+                 or args.crossref_publisher_extra or any(v is not None for v in limits.values()))
+    if (saved or args.from_plan) and overrides:
+        parser.error("Do not override the terms, sources, seeds or limits of a saved plan.")
     if args.crossref_journal_only and (args.replay or "crossref" not in (args.source or [])):
         parser.error("--crossref-journal-only requires --source crossref and cannot alter a replay")
     if args.keyword and (args.replay or args.alias or args.aliases_json):
@@ -2037,7 +2041,9 @@ def main(argv: list[str] | None = None) -> int:
     if (args.alias or args.aliases_json) and not args.topic and not args.replay:
         print("Aliases extend the default pantothenate topic. Use --keyword for a separate subject.", file=sys.stderr)
     try:
-        if saved:
+        if args.from_plan:
+            plan = validate_plan(_read_json(args.from_plan))
+        elif saved:
             # Replay uses the saved protocol exactly, not silently changed defaults.
             plan = _read_json(saved / "plan.json")
         else:

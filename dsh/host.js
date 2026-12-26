@@ -103,7 +103,7 @@ export function apply(ctx) {
         kind: 'success',
         text: [
           '文献检索与证据整理 v' + manifest.version,
-          '检索与补漏 · literature-research',
+          '检索与补漏、综述编排与审稿 · literature-research',
           '论文表格与 OCR · paper-data-extraction',
           'Word / Zotero 动态引文 · word-zotero-citations',
           '可直接描述任务。版本检查和升级位于“插件 → 文献检索与证据整理”。',

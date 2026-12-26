@@ -1,13 +1,16 @@
 """A read-only next step for every screened record, kept separate from approvals."""
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .article_ids import valid_pmid
 from .core import (CITATION_LABELS, SEPARATION_REASONS, has_retraction_label, key_for, norm_doi, norm_title,
                    patent_ids, record_fingerprint)
 from .models import Record
+from .net import registry_failed
 from .outputs import _write_csv
 from .pdf_identity import BODY_FORM_HOLD, PDF_ISSUES
 from .reference_types import BY_TYPE
@@ -132,8 +135,38 @@ def publication_group(rec: Record) -> str:
     return next(iter(groups), "other")
 
 
-def _version_note(rec: Record) -> str:
-    related = set()
+def preprint_links(provenance: dict) -> dict[str, set[str]]:
+    """Keep display hints for imported observations, never an identity or notice."""
+    hints = defaultdict(set)
+    for link in provenance["observations"]:
+        obs = link["observation"]
+        if link["record_index"] is None or obs["route"].get("provider") != "europepmc":
+            continue
+        item = obs["payload"]
+        source = item.get("source")
+        links = item.get("commentCorrectionList")
+        if not isinstance(links, dict) or not isinstance(source, str) or registry_failed(links) or registry_failed(item):
+            continue
+        entries = links.get("commentCorrection")
+        if not isinstance(entries, list):
+            continue
+        for row in entries:
+            if not isinstance(row, dict) or registry_failed(row) or not isinstance(row.get("type"), str):
+                continue
+            direction = source.upper(), notice_kind(row["type"]), row.get("source")
+            if direction == ("PPR", "preprint of", "MED"):
+                ppr, pmid = item.get("id"), row.get("id")
+            elif direction == ("MED", "preprint in", "PPR"):
+                ppr, pmid = row.get("id"), item.get("id")
+            else:
+                continue
+            if valid_pmid(pmid) and isinstance(ppr, str) and re.fullmatch(r"PPR[1-9][0-9]{0,15}", ppr):
+                hints[link["source_id"]].add(f"Europe PMC 将预印本 {ppr} 与 PMID {pmid} 关联，版本待核")
+    return hints
+
+
+def _version_note(rec: Record, versions: dict[str, set[str]] | None = None) -> str:
+    related = {hint for key in rec.source_ids for hint in versions.get(key, ())} if versions else set()
     source_pmids = set()
     source_dois = set()
     local = set()
@@ -272,6 +305,7 @@ def _step(rec: Record, retained: bool, cards: Counter) -> str:
 
 
 def write_review_queue(out: Path, records: list[Record], candidates: list[Record], *,
+                       versions: dict[str, set[str]] | None = None,
                        library_groups: dict[int, LibraryGroup] | None = None) -> dict:
     """Link to the current decision template without copying quotes or reviewer notes."""
     selected = {id(rec) for rec in candidates}
@@ -301,7 +335,7 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
                     rank, label, rec.title, rec.doi, rec.pmid, pdf_count, abstract_count, next_step,
                     "是" if retained else "否", rec.relevance_status, rec.identity_status, rec.pdf_identity_status,
                     rec.review_status, key_for(rec), record_fingerprint(rec), *_notice_columns(rec),
-                    " | ".join(rec.publication_types), _version_note(rec), _SOURCE_GROUPS[category], _check_issues(rec),
+                    " | ".join(rec.publication_types), _version_note(rec, versions), _SOURCE_GROUPS[category], _check_issues(rec),
                 ), strict=True))
                 if library_groups is not None:
                     group = library_groups[id(rec)]
