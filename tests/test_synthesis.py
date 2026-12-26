@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import hashlib
+import importlib.util
 import io
 import tempfile
 import unittest
@@ -53,6 +54,28 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual("".join(chunks), doi)
         self.assertIn(doi, (self.out / "manuscript.md").read_text(encoding="utf-8"))
         self.assertIn(doi, (self.out / "cited.bib").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(importlib.util.find_spec("docx"), "optional Word export dependency not installed")
+    def test_word_resolves_each_body_style_once_and_preserves_pending_paragraphs(self):
+        from docx import Document
+        from docx.parts.document import DocumentPart
+
+        spec = outline(*self.ids)
+        spec["points"].append(dict(spec["points"][0], id="pending", section="待补材料", claims=[]))
+        with patch.object(DocumentPart, "get_style_id", autospec=True, side_effect=DocumentPart.get_style_id) as lookup:
+            report = self.make(outline_file=save(self.spec, spec))
+        self.assertTrue(report["word"])
+        self.assertEqual(report["exported_points"], 2)
+        paragraphs = Document(self.out / "manuscript.docx").paragraphs
+        self.assertEqual([p.style.name for p in paragraphs],
+                         ["Title", "Normal", "Heading 1", "Normal", "Heading 1", "Normal", "Heading 1", "Normal"])
+        self.assertEqual([p.text for p in paragraphs[2::2]], ["实验设计", "结果", "待补材料"])
+        self.assertIn("82.1%", paragraphs[5].text)
+        self.assertIn("待补证据或核对表述 · pending", paragraphs[-1].text)
+        self.assertEqual(paragraphs[-1].style.paragraph_format.line_spacing, 1.4)
+        names = [call.args[1] for call in lookup.call_args_list]
+        for name in ("Heading 1", "Normal"):
+            self.assertEqual(names.count(name), 1, names)
 
     def test_manual_dois_with_brackets_remain_distinct_without_becoming_citations(self):
         from litsearch.citation_numbers import URL_RE
