@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import fields
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -252,9 +253,10 @@ def quantity_hints(text: str) -> list[str]:
     return [r.text for r in readings(_measurement_text(text))]
 
 
-def _quote_replays(quote: str, content: str) -> bool:
+def _quote_replays(quote: str, content: str, normalize: Callable[[str], str] = norm_title) -> bool:
     """Keep the snapshot and claim checks on the same numeric and attribution rules."""
-    return snapshot_contains_quote(norm_title(content), norm_title(quote))
+    source = normalize(content) if len(content) <= 512 * 1024 else norm_title(content)
+    return snapshot_contains_quote(source, norm_title(quote))
 
 
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
@@ -339,6 +341,9 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
         if any(occurrences[key] != 1 for key in claim_checks):
             raise ValueError(invalid_hash)
     quantities = []
+    # Only this report's last eligible text. Reread and verify every snapshot
+    # before lookup, even if its path, size and modification time are unchanged.
+    prepare_snapshot = lru_cache(maxsize=1)(norm_title)
     for i, paragraph in enumerate(body, 1):
         hints = quantity_hints(paragraph)
         paragraph_hash = text_digest(paragraph)
@@ -375,7 +380,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                 issues.append("source_snapshot_missing_or_changed")
             else:
                 quote = check.get("quote", "")
-                if (not isinstance(quote, str) or not _quote_replays(quote, content)
+                if (not isinstance(quote, str) or not _quote_replays(quote, content, prepare_snapshot)
                         or not isinstance(check.get("locator"), str) or not check["locator"].strip()):
                     issues.append("quote_or_locator_not_replayable")
                 elif ("engineering_context_incomplete" not in issues and isinstance(cids, list)
