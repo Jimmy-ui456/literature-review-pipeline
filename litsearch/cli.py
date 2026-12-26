@@ -180,7 +180,8 @@ def _load_reviews(paths: list[str], topic: Topic) -> tuple[dict, dict]:
     return combined, {**audit(combined), "parts": parts}
 
 
-def _load_records(path: Path, *, manifest: dict[str, Any] | None = None) -> list[Record]:
+def _load_records(path: Path, *, manifest: dict[str, Any] | None = None,
+                  comparison_alerts: dict[int, str] | None = None) -> list[Record]:
     if path.stat().st_size > MAX_INPUT_JSON_BYTES:
         raise ValueError("输入JSON超过200MB安全上限")
     raw = path.read_bytes()
@@ -194,12 +195,19 @@ def _load_records(path: Path, *, manifest: dict[str, Any] | None = None) -> list
         payload = payload.get("records")
     if not isinstance(payload, list):
         raise ValueError("输入JSON必须是记录数组，或含records数组的对象")
+    if comparison_alerts is not None:
+        from .candidate_diff import _alerts
+
     records = []
     for index, item in enumerate(payload, 1):
         if not isinstance(item, dict):
             raise ValueError(f"第{index}条记录不是对象")
         try:
             record = Record.from_dict(item)
+            # The local comparison can retain fixed caution labels only.
+            # Do not retain the original record or restore any trust fields.
+            if comparison_alerts is not None and (warning := _alerts(record)):
+                comparison_alerts[index - 1] = warning
             record.clear_derived_fields()
             records.append(record)
         except ValueError as exc:

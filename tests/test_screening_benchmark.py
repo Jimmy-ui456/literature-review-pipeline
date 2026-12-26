@@ -630,6 +630,44 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         self.assertEqual(main([*args, "--run", self.one]), 1)
         self.assertFalse(out.exists())
 
+    def test_candidate_cli_sees_checked_warnings_but_reimport_always_clears_trust(self):
+        from litsearch.cli import _load_records
+
+        left = self.known_run("before", [])
+        right = self.known_run("after", [])
+        path = left / "literature_records.json"
+        rows = json.loads(path.read_bytes())
+        rows[0].update(identity_status="metadata_conflict", review_status="approved",
+                       review_notes="Private decision", verified_abstract="Private text")
+        rows[1].update(relevance_status="document_type_check", pdf_identity_status="mismatch_or_unconfirmed")
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        report = left / "run_manifest.json"
+        manifest = json.loads(report.read_bytes())
+        manifest["record_files_sha256"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        report.write_text(json.dumps(manifest), encoding="utf-8")
+        args = ["--run", str(left), "--run", str(right), "--compare-candidates"]
+        with network_blocked(), redirect_stdout(StringIO()):
+            self.assertEqual(main([*args, str(self.labels)]), 0)
+        with self.labels.open(encoding="utf-8-sig", newline="") as handle:
+            by_index = {item["第一轮序号"]: item for item in csv.DictReader(handle)}
+        self.assertEqual(by_index["1"]["核对原因"], "第一轮有题录冲突。")
+        self.assertEqual(by_index["2"]["核对原因"], "第一轮需核对文献类型，需核对 PDF 身份。")
+        self.assertTrue(all(r["变化"] == "两轮相同" for r in by_index.values()))
+        self.assertNotIn("Private", self.labels.read_text(encoding="utf-8-sig"))
+        imported = _load_records(path)
+        self.assertEqual((imported[0].identity_status, imported[0].review_status), ("unverified", "pending"))
+        self.assertFalse(imported[0].review_notes or imported[0].verified_abstract)
+        self.assertEqual((imported[1].relevance_status, imported[1].pdf_identity_status),
+                         ("unscreened", "unverified"))
+        del manifest["record_files_sha256"]
+        report.write_text(json.dumps(manifest), encoding="utf-8")
+        legacy = self.root / "legacy.csv"
+        with network_blocked(), redirect_stdout(StringIO()) as messages:
+            self.assertEqual(main([*args, str(legacy)]), 0)
+        self.assertIn("只能核对条数", messages.getvalue())
+        with legacy.open(encoding="utf-8-sig", newline="") as handle:
+            self.assertTrue(all(not r["核对原因"] for r in csv.DictReader(handle)))
+
     def test_comparison_distinguishes_missing_new_and_changed_source_notices(self):
         from litsearch.candidate_diff import write_comparison
         old = {"source": "pubmed", "type": "retraction in", "pmid": "45"}

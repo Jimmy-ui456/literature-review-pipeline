@@ -144,7 +144,13 @@ def _missing_reason(keys: dict[str, str], withheld: set[str], screened: set[tupl
 
 
 def write_comparison(path: Path, first: list[Record], second: list[Record], *,
-                     withheld: set[str] | None = None, screened: set[tuple[str, str]] | None = None) -> Counter:
+                     withheld: set[str] | None = None, screened: set[tuple[str, str]] | None = None,
+                     first_alerts: dict[int, str] | None = None, second_alerts: dict[int, str] | None = None) -> Counter:
+    def warning(rows: list[Record], pos: int | None, saved: dict[int, str] | None) -> str:
+        if pos is None:
+            return ""
+        return saved.get(pos, "") if saved is not None else _alerts(rows[pos])
+
     identifiers = _page_identifiers if withheld is not None else _identifiers
     a, b = ([identifiers(r) for r in run] for run in (first, second))
     groups = defaultdict(list)
@@ -187,8 +193,7 @@ def write_comparison(path: Path, first: list[Record], second: list[Record], *,
                     reason = _missing_reason(a[i], withheld, screened or set())
                 if "来源通知" in changed:
                     reason = "对照两轮复核清单的“版本提示”。本轮未列通知不能说明旧通知已撤销。"
-                reason += _alert_note(_alerts(first[i]) if i is not None else "",
-                                      _alerts(second[j]) if j is not None else "")
+                reason += _alert_note(warning(first, i, first_alerts), warning(second, j, second_alerts))
                 writer.writerow([label, changed, reason, *(excel_safe(v) if v else v for v in fields)])
     return Counter({label: len(groups[label]) for label in _ORDER})
 
