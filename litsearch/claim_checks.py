@@ -57,6 +57,11 @@ _PREV_OWNER = re.compile(rf"(?<![A-Za-z0-9_])({_SHORT_NAME}){_OWNER_JOIN}$")
 _OWNER = (rf"(?:(?:(?i:models?|groups?)\s+|(?:模型|组别)\s*)?{_SHORT_NAME}(?:组|模型)?"
           r"|(?i:(?:control|treatment)\s+(?:group|arm))|对照组|处理组|实验组)")
 _JOINT_OWNERS = re.compile(rf"(?<![A-Za-z0-9_°]){_OWNER}(?:{_OWNER_JOIN}{_OWNER})+(?![A-Za-z0-9_])")
+_REPORT_JOIN = re.compile(r"\s*(?:[，,、&]|与|及|和|\b(?i:and|versus)\b)\s*")
+_NAMED_REPORT = re.compile(
+    rf"(?P<owner>(?P<kind>(?i:model|group)(?=\s)|模型|组别)\s*(?P<name>{_SHORT_NAME}))"
+    r"(?:\s+(?i:measured|reported|recorded|required|needed|drew|used)\s+|\s*(?:测得|实测|记录为|需要)\s*)"
+)
 _ACTOR = re.compile(rf"(?<![A-Za-z0-9_-])(?:([A-Z]){_OWNER_JOIN})?"
                     r"([A-Z])\s+(?i:achieved|scored|reached|obtained|yielded)\b")
 _ARM_TARGET = rf"(?:group\b|arm\b|{'|'.join(SCORE_METRICS.values())})"
@@ -166,6 +171,41 @@ def _contains(text: str, value: str) -> bool:
     return re.search(left + re.escape(value) + right, " ".join(normalize_scientific_text(text).split())) is not None
 
 
+def _reports_meet_at_unit(quote: str, joint: re.Match, fragment: str, subject: str,
+                          values: list[Reading], parse: _Reader) -> bool:
+    """In 'model A measured 3 V and model B measured 2 V', V is not an owner."""
+    unit_end = joint.start() + 1
+    join = _REPORT_JOIN.match(quote, unit_end)
+    left = _NAMED_REPORT.match(quote)
+    right = _NAMED_REPORT.match(quote, join.end()) if join else None
+    if not left or not right or right.end("owner") != joint.end():
+        return False
+    if left["kind"].casefold() != right["kind"].casefold() or left["name"] == right["name"]:
+        return False
+    # Require two complete statements and nothing else. A leading condition,
+    # negation or trailing qualification may affect both measurements.
+    measured = next((r for r in values if r.start == right.end() and r.key[1]), None)
+    if not measured or quote[measured.end:].strip() not in ("", ".", "。"):
+        return False
+    if (fragment, subject) not in ((quote[:unit_end], left["owner"]),
+                                  (quote[right.start():measured.end], right["owner"]),
+                                  (quote[right.start():], right["owner"])):
+        return False
+    unit = quote[joint.start()]
+    if any(r.start == left.end() and r.end == unit_end and r.key[1] == unit for r in values):
+        return True
+    # A mixed-unit uncertainty such as '3 mV ± 0.2 V' still ends in a unit.
+    # Recognising its syntax must never grant support for either operand.
+    amount, sep, error = quote[left.end():unit_end].partition("±")
+    if not sep:
+        return False
+    for part, symbol in ((amount.strip(), measured.key[1]), (error.strip(), unit)):
+        tokens = parse(part)
+        if len(tokens) != 1 or tokens[0].text != part or tokens[0].key[1] != symbol:
+            return False
+    return True
+
+
 def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[str, int] | None:
     """Resolve a unique literal span, without turning the tail of a number into evidence."""
     fragment, subject = attribution.get("excerpt"), attribution.get("subject")
@@ -181,12 +221,15 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
         return None
     # "A and B achieved ..." cannot become "B achieved ..." by trimming
     # a quotation. A separate result between the two owners breaks the list.
-    if any(m.start() < start < m.end() or m.start() < end < m.end() for m in _JOINT_OWNERS.finditer(quote)):
+    values = parse(quote)
+    if any((m.start() < start < m.end() or m.start() < end < m.end())
+           and not _reports_meet_at_unit(quote, m, fragment, subject, values, parse)
+           for m in _JOINT_OWNERS.finditer(quote)):
         return None
     if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
         return None
     original = set()
-    for r in parse(quote):
+    for r in values:
         if r.start < start < r.end or r.start < end < r.end:
             return None
         if start <= r.start and r.end <= end:
