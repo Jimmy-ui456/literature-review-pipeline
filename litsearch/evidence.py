@@ -9,11 +9,12 @@ from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
 
+from .claim_checks import ISSUE_TEXT, check_quantities, claim_id
 from .core import PAGE_MARKER_RE, find_terms, key_for, keyword_hits, known_locator, record_fingerprint, split_sentences
 from .jsonio import loads, read_bounded
 from .models import Record
 from .outputs import _atomic_write_text, _md_text, _write_csv, _write_json_array
-from .quantities import QuantitySignal, classify_quantity_signal, quantity_candidates
+from .quantities import QuantitySignal, classify_quantity_signal, quantity_candidates, readings
 from .topics import KeywordTopic, Topic
 
 
@@ -351,7 +352,7 @@ _NO_REVIEW_PAYLOAD = object()
 
 
 def apply_review_decisions(records: list[Record], topic: Topic, path: Path | None = None, *,
-                           payload: object = _NO_REVIEW_PAYLOAD) -> list[dict]:
+                           payload: object = _NO_REVIEW_PAYLOAD, checks: list[dict] | None = None) -> list[dict]:
     if path is not None and payload is not _NO_REVIEW_PAYLOAD:
         raise ValueError("人工审阅仅可提供文件路径或已读取的内容")
     if path is not None or payload is not _NO_REVIEW_PAYLOAD:
@@ -369,6 +370,7 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
         return []
     seen: set[tuple[str, str]] = set()
     approved: list[dict] = []
+    reports = []
     # A malformed later decision must not leave earlier rows approved in memory.
     changes: list[tuple[Record, str, str]] = []
     for decision in review_decision_items(payload, topic):
@@ -436,8 +438,13 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
             quantity_signal = classify_quantity_signal(claim["text"])
             if quantity_signal is QuantitySignal.NEEDS_REVIEW:
                 raise ValueError("疑似数量表达需核对后才能批准")
-            if claim["kind"] == "qualitative" and quantity_signal is QuantitySignal.QUANTITATIVE:
+            if claim["kind"] == "qualitative" and (quantity_signal is QuantitySignal.QUANTITATIVE
+                                                  or readings(claim["text"])):
                 raise ValueError("含定量信号的结论必须标为quantitative并填写完整context")
+            if claim["kind"] == "qualitative" and "attribution" in claim:
+                raise ValueError("仅定量结论可指定数值归属片段")
+            if "attribution" in claim and not isinstance(claim["attribution"], dict):
+                raise ValueError("attribution 必须是包含证据编号、对象和原文片段的对象")
             if claim["kind"] == "quantitative":
                 context = claim.get("context")
                 if not isinstance(context, dict) or any(
@@ -448,18 +455,37 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
                     raise ValueError("定量 claim 必须填写产物、宿主、菌株、改造、对照、培养、培养基、指标、数值、单位、时间、规模和局限；缺失写 not_reported")
                 if context["metric"] not in {"titer", "yield", "productivity", "conversion", "other"}:
                     raise ValueError("metric 必须区分 titer/yield/productivity/conversion/other")
-            checked_claims.append({**claim, "evidence": [cards[i] for i in ids]})
+            # Generated results can never be supplied by a decision file.
+            checked = {k: v for k, v in claim.items() if k not in {"claim_id", "quantity_check", "evidence"}}
+            checked.update(claim_id=claim_id(identity[1], claim), evidence=[cards[i] for i in ids])
+            checked_claims.append(checked)
         else:
             if not _current_evidence(rec, topic, checked_claims):
                 changes.append((rec, "blocked_evidence", notes))
                 continue
-            changes.append((rec, "approved", notes))
-            approved.append({"record_key": identity[0], "record_hash": identity[1], "topic_hash": topic.fingerprint,
-                             **reference, "reference_sha256": reference_hash, "role": role,
-                             "reviewer": decision["reviewer"], "reason": decision["reason"],
-                             "claims": checked_claims, "identity_checks": rec.identity_checks})
+            # Re-read only current, eligible cards. Keep the original review
+            # atomic: an unresolved claim withholds the entire reference.
+            for claim in checked_claims:
+                if claim["kind"] == "quantitative":
+                    claim["quantity_check"] = check_quantities(
+                        claim["text"], claim["context"], claim["evidence"], claim.get("attribution"))
+            if len({c["claim_id"] for c in checked_claims}) != len(checked_claims):
+                raise ValueError("同一篇内重复提交了相同的结论和证据")
+            blocked = any(c.get("quantity_check", {}).get("issues") for c in checked_claims)
+            status = "blocked_quantity" if blocked else "approved"
+            changes.append((rec, status, notes))
+            item = {"record_key": identity[0], "record_hash": identity[1], "topic_hash": topic.fingerprint,
+                    **reference, "reference_sha256": reference_hash, "role": role,
+                    "reviewer": decision["reviewer"], "reason": decision["reason"],
+                    "claims": checked_claims, "identity_checks": rec.identity_checks}
+            if checks is not None:
+                reports.extend(_claim_report(item, status))
+            if not blocked:
+                approved.append(item)
     for rec, status, notes in changes:
         rec.review_status, rec.review_notes = status, notes
+    if checks is not None:
+        checks.extend(reports)
     return deepcopy(approved)
 
 
@@ -468,10 +494,39 @@ _REVIEW_CONTEXT_FIELDS = (
     "medium", "metric", "value", "unit", "time", "scale", "limitations",
 )
 _REVIEW_CLAIM_CSV_FIELDS = [
-    "record_key", "title", "doi", "claim_index", "kind", "text", "role",
+    "record_key", "title", "doi", "claim_index", "claim_id", "kind", "text", "role",
     *_REVIEW_CONTEXT_FIELDS, "context_json", "evidence_ids_json", "source_kinds_json", "evidence_json",
     "claim_json",
 ]
+
+_CHECK_FIELDS = [
+    "record_key", "doi", "claim_index", "claim_id", "review_status", "kind", "text", "value", "unit",
+    "issues", "核对提示", "冲突字段", "需人工判读", "evidence_id", "source_kind", "pages", "section",
+    "原句", "对应读数", "matches_json",
+]
+
+
+def _claim_report(item: dict, status: str) -> Iterator[dict]:
+    """One line per claim/card association; never treat row count as paper count."""
+    for index, claim in enumerate(item["claims"], 1):
+        check = claim.get("quantity_check", {})
+        context = claim.get("context") or {}
+        issues = check.get("issues", [])
+        for card in claim["evidence"]:
+            matches = [m for m in check.get("matches", []) if m["evidence_id"] == card["id"]]
+            yield {
+                "record_key": item["record_key"], "doi": item["doi"], "claim_index": index,
+                "claim_id": claim.get("claim_id", ""), "kind": claim["kind"], "text": claim["text"],
+                "review_status": status, "value": context.get("value", "") if isinstance(context, dict) else "",
+                "unit": context.get("unit", "") if isinstance(context, dict) else "",
+                "issues": " | ".join(issues), "核对提示": "，".join(ISSUE_TEXT[k] for k in issues),
+                "冲突字段": "、".join(check.get("conflicting_fields", [])),
+                "需人工判读": "、".join(check.get("unchecked_fields", [])),
+                "evidence_id": card["id"], "source_kind": card["source_kind"],
+                "pages": ",".join(map(str, card.get("pages", []))), "section": card.get("section", ""),
+                "原句": card["quote"], "对应读数": " | ".join(m["reading"] for m in matches),
+                "matches_json": _review_json(matches),
+            }
 
 
 def _review_output_projection(approved: list[dict]) -> dict:
@@ -507,10 +562,13 @@ def _review_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, approved: list[dict]) -> list[dict]:
+def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, approved: list[dict], *,
+                        checks: list[dict] | None = None) -> list[dict]:
     projection = _review_output_projection(approved)
     templates = _write_review_templates(out_dir, records, topic)
     _write_json_array(out_dir / "review_ready.json", projection["approved"])
+    rows = checks if checks is not None else (row for item in approved for row in _claim_report(item, "approved"))
+    _write_csv(out_dir / "review_claim_checks.csv", rows, _CHECK_FIELDS)
     _write_json_array(out_dir / "evidence_cards.json", (
         {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence} for rec in records
     ))
@@ -537,6 +595,16 @@ def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, appr
                 f"### Claim {row['claim_index']}（{_md_text(_review_display(claim.get('kind', '')))}）", "",
                 "人工结论：" + _md_text(_review_display(claim.get("text", ""))), "",
             ])
+            if claim.get("claim_id"):
+                lines.extend(["结论编号 " + _md_text(claim["claim_id"]), ""])
+            if check := claim.get("quantity_check"):
+                lines.extend(["数值对应只按原文核对，科学含义仍需人工判断。", ""])
+                if check["unchecked_fields"]:
+                    lines.extend(["需人工判读的字段 " + _md_text("、".join(check["unchecked_fields"])), ""])
+                for m in check["matches"]:
+                    lines.append(f"- {_md_text(m['reading'])} · {_md_text(m['evidence_id'])} "
+                                 f"· 原句字符 [{m['start']}, {m['end']})")
+                lines.append("")
             claim_metadata_fields = ("material_grade", "comparability")
             present_claim_metadata = [field for field in claim_metadata_fields if field in claim]
             if present_claim_metadata:
@@ -606,6 +674,7 @@ def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, appr
             "title": item.get("title", ""),
             "doi": item.get("doi", ""),
             "claim_index": row["claim_index"],
+            "claim_id": claim.get("claim_id", ""),
             "kind": claim.get("kind", ""),
             "text": claim.get("text", ""),
             "role": item.get("role", ""),

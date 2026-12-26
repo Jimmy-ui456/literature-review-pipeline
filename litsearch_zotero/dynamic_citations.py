@@ -19,12 +19,14 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
+from litsearch.citation_numbers import (REFERENCE_LABEL, bracket_matches, numeric_refs as numeric_refs,
+                                        rendered_numbers, trim_doi_punctuation)
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 CP = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
 VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
 NS = {"w": W}
-DOI_RE = re.compile(r"10\.\d{4,9}/[^\s;,，；\]<>]+", re.I)
-BRACKETS = re.compile(r"\[[^\[\]\r\n]+\]")
+DOI_RE = re.compile(r"(?<![A-Za-z0-9])10\.\d{4,9}/[^\s;,，；\]<>]+", re.I)
 SCHEMA = "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
 DEFAULT_STYLE = "http://www.zotero.org/styles/ieee"
 ITEM_URI = re.compile(r"http://zotero\.org/(?:users/(?:local/[A-Za-z0-9]+|\d+)|groups/\d+)/items/[A-Z0-9]{8}")
@@ -172,31 +174,6 @@ def paragraph_text(paragraph) -> str:
     return "".join(paragraph.xpath(".//w:t/text()", namespaces=NS))
 
 
-def numeric_refs(text: str) -> list[str]:
-    if not re.fullmatch(r"\[\s*\d+(?:\s*[-–—]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—]\s*\d+)?)*\s*\]", text):
-        if re.fullmatch(r"\[[\d\s,，–—\-]+\]", text):
-            raise ValueError("Invalid numeric citation syntax")
-        return []
-    result = []
-    for part in re.split(r"[,，]", text[1:-1]):
-        limits = re.split(r"[-–—]", part.strip())
-        a, b = int(limits[0]), int(limits[-1])
-        if not 0 < a <= b <= a + 500:
-            raise ValueError("Invalid or oversized citation range")
-        result.extend(str(n) for n in range(a, b + 1))
-    if len(result) != len(set(result)):
-        raise ValueError("Duplicate reference numbers in citation")
-    return result
-
-
-def rendered_numbers(text: str) -> list[str]:
-    """Read numeric CSL results including IEEE's separate bracket pairs."""
-    text = re.sub(r"\]\s*[-–—]\s*\[", "–", text.strip())
-    if not re.fullmatch(r"\[\d[\d\s,，–—\-]*\](?:\s*[,，]\s*\[\d[\d\s,，–—\-]*\])*", text):
-        return []
-    return [n for part in re.findall(r"\[[^\]]+\]", text) for n in numeric_refs(part)]
-
-
 def scan(path: Path, references: dict | None = None) -> dict:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
@@ -204,6 +181,7 @@ def scan(path: Path, references: dict | None = None) -> dict:
         raise ValueError("References must map positive reference-number strings to complete DOI strings")
     root = document_root(path)
     groups, unresolved_numeric = [], []
+    used_dois = {}
     in_bibliography = False
     for index, paragraph in enumerate(root.xpath("/w:document/w:body//w:p", namespaces=NS)):
         text = paragraph_text(paragraph)
@@ -211,7 +189,7 @@ def scan(path: Path, references: dict | None = None) -> dict:
             in_bibliography = True
         if in_bibliography:
             continue
-        for match in BRACKETS.finditer(text):
+        for match in bracket_matches(text):
             dois = []
             if DOI_RE.search(match[0]):
                 for part in re.split(r"[;；]", match[0][1:-1]):
@@ -221,17 +199,23 @@ def scan(path: Path, references: dict | None = None) -> dict:
                     tail = part[part.find(matches[0]) + len(matches[0]):].strip()
                     if tail.strip(".,，。 "):
                         raise ValueError("Unexpected text after a DOI may contain another source; use one DOI per semicolon-delimited source")
-                    dois.append(norm_doi(matches[0]))
+                    token = trim_doi_punctuation(matches[0])
+                    if not DOI_RE.fullmatch(token):
+                        raise ValueError("Incomplete display DOI")
+                    dois.append(norm_doi(token))
                 dois = list(dict.fromkeys(dois))
-            elif references is None and numeric_refs(match[0]):
-                unresolved_numeric.append(match[0])
-            if not dois and references is not None:
-                ids = numeric_refs(match[0])
-                if ids:
+            elif ids := rendered_numbers(match[0]):
+                if references is None:
+                    unresolved_numeric.append(match[0])
+                else:
                     missing = [n for n in ids if n not in references]
                     if missing:
                         raise ValueError(f"No explicit DOI mapping for reference numbers: {missing}")
-                    dois = list(dict.fromkeys(norm_doi(references[n]) for n in ids))
+                    for n in ids:
+                        doi = norm_doi(references[n])
+                        if used_dois.setdefault(doi, n) != n:
+                            raise ValueError(f"Multiple reference numbers map to one DOI: {used_dois[doi]}, {n}")
+                        dois.append(doi)
             if dois:
                 groups.append({"paragraph": index, "start": match.start(), "end": match.end(),
                                "original": match[0], "dois": dois})
@@ -553,19 +537,20 @@ def _main_field_coverage(root) -> dict:
             elif kind == "end":
                 depth = max(0, depth - 1)
             if paragraph is not None:
-                outside.setdefault(paragraph, []).append("\n")
+                # A field boundary cannot complete a bracket or end a real line.
+                outside.setdefault(paragraph, []).append("\x00")
         elif el.tag == f"{{{W}}}fldSimple":
             if paragraph is not None:
-                outside.setdefault(paragraph, []).append("\n")
+                outside.setdefault(paragraph, []).append("\x00")
         elif el.tag == f"{{{W}}}t" and not depth and paragraph is not None:
             if not any(p.tag == f"{{{W}}}fldSimple" for p in el.iterancestors()):
                 outside.setdefault(paragraph, []).append(el.text or "")
     candidates = []
     paragraphs = root.xpath("//w:p", namespaces=NS)
     for index, paragraph in enumerate(paragraphs):
-        for match in BRACKETS.finditer("".join(outside.get(paragraph, []))):
+        for match in bracket_matches("".join(outside.get(paragraph, []))):
             try:
-                numbers = numeric_refs(match[0])
+                numbers = rendered_numbers(match[0])
                 valid = True
             except ValueError:
                 numbers, valid = [], False
@@ -696,7 +681,8 @@ def _verify_root(root) -> dict:
         errors.append("expected_one_bibliography")
     bibliography = bibliographies[0] if len(bibliographies) == 1 else ""
     pending = not bibliography.strip() or "Zotero Refresh" in bibliography
-    entries = re.split(r"\[(\d+)\]", bibliography)
+    entries = REFERENCE_LABEL.split(bibliography)
+    entries[1::2] = [str(int(n)) for n in entries[1::2]]
     bibliography_numbers = entries[1::2]
     used_numbers = {n for refs, _ in numeric_groups for n in refs}
     if bibliography_numbers and set(bibliography_numbers) != used_numbers:
@@ -706,7 +692,7 @@ def _verify_root(root) -> dict:
     bib_map = {}
     for index in range(1, len(entries), 2):
         n, entry = entries[index:index + 2]
-        found = {norm_doi(x.rstrip(".,;。；")) for x in DOI_RE.findall(entry)}
+        found = {norm_doi(trim_doi_punctuation(x)) for x in DOI_RE.findall(entry)}
         if found:
             if len(found) != 1 or not found.issubset(uris):
                 errors.append("bibliography_doi_mismatch:" + n)

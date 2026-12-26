@@ -71,6 +71,8 @@ literature-cite verify "review_zotero.docx" --out final_check.json
 
 ## 重复条目与已有数字引用
 
+Word 静态扫描、动态域显示核验和工程预检使用同一套方括号编号规则。`[1,3–5]` 与 `[1], [3]–[5]` 都包含 1、3、4、5。编号映射必须覆盖区间内每篇文献。逆序、重复、过大或两端含多个编号的范围会要求复核。解析编号不能证明原文支持该句。要核对引文中的量值，请看[数值与归属](PIPELINE_GUIDE.md#核对数值和归属)。
+
 同一个 DOI 匹配多个 Zotero 条目时，`prepare` 返回 `ambiguous`，不会随机选择。审阅候选后写入 `selections.json`：
 
 ```json

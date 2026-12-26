@@ -32,6 +32,7 @@ _STEPS = {
     "updates_unknown": ("补查撤稿和更正", "书目匹配，更新核验未完成。检查服务或缓存后重新核验。"),
     "document_type": ("核对文献类型", "确认是原文、更新通知还是附件。题名中的 correction 也可能指技术校正。综述不能当作原始研究。"),
     "recheck_claim": ("重新核对结论和证据", "用本次模板重新核对书目信息、原文页码、证据卡编号、材料依赖和结论。每条结论内不要重复引用同一张卡。"),
+    "recheck_quantity": ("核对数值归属", "查看 review_claim_checks.csv 中的核对提示，按结论编号回查原句、对象、单位和条件。整篇暂缓导出。"),
     "review_pdf": ("核对正文", "按 evidence_cards.json 的页码回查原文，核对上下文后填写人工审核模板。"),
     "review_abstract": ("核对摘要", "目前只有可复核的摘要卡。不能据此声称已查阅全文。"),
     "pdf_mismatch": ("核对 PDF 身份", "首页未确认。请核对题名、DOI 或 PMID 并检查是否为补充材料。"),
@@ -290,6 +291,8 @@ def _step(rec: Record, retained: bool, cards: Counter) -> str:
         return "document_type"
     if rec.review_status == "blocked_evidence":
         return "recheck_claim"
+    if rec.review_status == "blocked_quantity":
+        return "recheck_quantity"
     if rec.review_status == "approved":
         return "approved"
     if cards["pdf_results"]:

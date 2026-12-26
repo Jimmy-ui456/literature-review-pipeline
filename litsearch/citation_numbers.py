@@ -1,0 +1,95 @@
+"""Citation marker syntax shared by plain-text and Word readers.
+
+Recognising a display does not establish that it is a citation or identify
+the source. Callers still need a bibliography, DOI map or field metadata.
+"""
+from __future__ import annotations
+
+import re
+
+_SPACE = r"[^\S\r\n]*"
+_DASH = r"[-–—]"
+_SEPARATORS = ",，、;；"
+_OTHER = rf"{_SEPARATORS}–—\- \t\u00a0\u202f\u3000"
+_BODY = rf"(?=[{_OTHER}]*\d)[\d{_OTHER}]+"
+# Include visibly unfinished groups at the end of a line so the caller can
+# report them instead of silently converting a valid subset of the document.
+_GROUP = rf"(?:\[{_BODY}\]|［{_BODY}］|[\[［]{_BODY}(?=[.。!?！？]?(?:\r?\n|$)))"
+# Preserve the whole span, including separators, when replacing a Word
+# citation. Never join runs across a field/paragraph boundary (a newline).
+NUMERIC_GROUPS = re.compile(rf"{_GROUP}(?:{_SPACE}(?:[,，]|{_DASH}){_SPACE}{_GROUP})*")
+BRACKETS = re.compile(rf"{NUMERIC_GROUPS.pattern}|\[[^\[\]\r\n\x00]+\]")
+_INLINE = re.compile(
+    rf"(?:(?i:https?://)|(?<![a-zA-Z\d])10\.[0-9]{{4,9}}/)[^\s<>\x00]*|(?P<bracket>{BRACKETS.pattern})")
+_PART = re.compile(rf"\s*(\d{{1,9}})(?:\s*{_DASH}\s*(\d{{1,9}}))?\s*")
+_NEXT = re.compile(rf"(?<=\]){_SPACE}[,，]{_SPACE}(?=\[)")
+_PAIR = re.compile(rf"\[\s*(\d{{1,9}})\s*\]{_SPACE}{_DASH}{_SPACE}\[\s*(\d{{1,9}})\s*\]")
+REFERENCE_LABEL = re.compile(rf"[\[［]{_SPACE}(\d{{1,9}}){_SPACE}[\]］]")
+_MAX_SPAN = 500
+_MAX_ITEMS = 4096
+
+
+def bracket_matches(text: str):
+    """Return original offsets, excluding brackets embedded in URLs or DOI names."""
+    for match in _INLINE.finditer(text):
+        if match.lastgroup == "bracket":
+            yield match
+
+
+def trim_doi_punctuation(value: str) -> str:
+    """Remove prose wrappers from a citation token. Preserve balanced DOI suffixes."""
+    text = value.rstrip(".,;。；，")
+    for opening, closing in (("[", "]"), ("［", "］"), ("(", ")"), ("（", "）")):
+        if not text.endswith(closing):
+            continue
+        excess = text.count(closing) - text.count(opening)
+        if excess > 0:
+            text = text[:max(len(text.rstrip(closing)), len(text) - excess)]
+    return text
+
+
+def numeric_refs(text: str) -> list[str]:
+    """Parse a single bracket. Reject malformed groups before using any IDs."""
+    if not re.fullmatch(_GROUP, text):
+        return []
+    if text[-1] not in "]］":
+        raise ValueError("Unclosed numeric citation")
+    if sum(text.count(s) for s in _SEPARATORS) >= _MAX_ITEMS:
+        raise ValueError("Oversized citation cluster")
+    numbers: list[str] = []
+    for part in re.split(rf"[{_SEPARATORS}]", text[1:-1]):
+        match = _PART.fullmatch(part)
+        if not match:
+            raise ValueError("Invalid numeric citation syntax")
+        first = int(match[1])
+        last = int(match[2] or match[1])
+        if not 0 < first <= last <= first + _MAX_SPAN or len(numbers) + last - first + 1 > _MAX_ITEMS:
+            raise ValueError("Invalid or oversized citation range")
+        numbers.extend(map(str, range(first, last + 1)))
+    if len(numbers) != len(set(numbers)):
+        raise ValueError("Duplicate reference numbers in citation")
+    return numbers
+
+
+def rendered_numbers(text: str) -> list[str]:
+    """Read one displayed cluster, including IEEE's separate bracket pairs."""
+    text = text.strip()
+    if not NUMERIC_GROUPS.fullmatch(text):
+        return []
+    if text[-1] not in "]］":
+        raise ValueError("Unclosed numeric citation")
+    text = text.replace("［", "[").replace("］", "]")
+    if text.count("[") > _MAX_ITEMS:
+        raise ValueError("Oversized citation cluster")
+    numbers: list[str] = []
+    for group in _NEXT.split(text):
+        if pair := _PAIR.fullmatch(group):
+            group = f"[{pair[1]}–{pair[2]}]"
+        elif "]" in group[:-1]:
+            raise ValueError("Separate range endpoints must each contain one reference")
+        numbers.extend(numeric_refs(group))
+        if len(numbers) > _MAX_ITEMS:
+            raise ValueError("Oversized citation cluster")
+    if len(numbers) != len(set(numbers)):
+        raise ValueError("Duplicate reference numbers in citation")
+    return numbers

@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from litsearch.engineering import (CONTEXT, audit_report, canonical_url, digest, load_protocol,
+from litsearch.citation_numbers import rendered_numbers
+from litsearch.engineering import (CONTEXT, _citations, audit_report, canonical_url, digest, load_protocol,
                                   main, quantity_hints, search_crossref, text_digest)
 from litsearch.models import Record
 from litsearch.net import NetworkError
@@ -88,6 +89,56 @@ class EngineeringAuditTests(unittest.TestCase):
             self.assertTrue(quantity_hints(text), text)
         self.assertFalse(quantity_hints("DOI 10.1016/j.apsusc.2025.164983 [16]"))
 
+    def test_word_and_preflight_share_compact_and_expanded_numbers(self):
+        cases = {
+            "[1]": "1", "[1]–[3]": "123", "[1], [3]": "13", "[2]—[4]": "234",
+            "[1,2]": "12", "[1, 3–5]": "1345", "[1–3]": "123", "[1，3-5]": "1345",
+            "[1], [3–5]": "1345", "[2-4,7]": "2347", "[1,2,3]": "123", "[1—3]": "123",
+            "[ 1 , ３ – ５ ]": "1345", "[1], [3]–[5]": "1345",
+            "［１、３–５］": "1345", "［1］–［3］": "123", "[1;3；5]": "135",
+        }
+        for display, numbers in cases.items():
+            with self.subTest(display=display):
+                self.assertEqual(rendered_numbers(display), list(numbers))
+                self.assertEqual(_citations(f"Results {display}."), set(numbers))
+        self.assertEqual(_citations("See [1][2] and [1]."), {"1", "2"})
+        self.assertFalse(_citations("See https://example.org/p[4] and [A] at [0.5] [ ] [-]"))
+        self.assertEqual(rendered_numbers("[1]\n–[3]"), [])
+        self.assertFalse(_citations("HTTPS://example.org/a[4] and 10.1234/x[7]"))
+
+    def test_truncated_reference_is_an_issue_not_a_partial_range(self):
+        for partial in ("[1,3", "[1]–[3", "［１"):
+            with self.subTest(partial=partial):
+                errors = []
+                self.assertEqual(_citations("Claim [4] and " + partial, errors, 8), {"4"})
+                self.assertEqual(errors, ["invalid_citation_group:paragraph_8:" + partial])
+
+    def test_wrapped_reference_preserves_balanced_parentheses_in_doi(self):
+        self.source["doi"] = "10.1000/foo(2024)"
+        self.write_catalog()
+        self.doc.write_text("Test [1].\nReferences\n[1] Nanomaterials (https://doi.org/10.1000/foo(2024)).",
+                            encoding="utf8")
+        result = audit_report(self.doc, self.catalog, self.protocol)
+        self.assertEqual(result["references"][0]["source_ids"], ["s1"])
+
+    def test_invalid_clusters_do_not_create_partial_associations(self):
+        for display in ("[0]", "[1,1]", "[1], [1]", "[3]–[1]", "[1–90000]", "[1,3–5,4]", "[1,,4]",
+                        "[1,2]–[4]", "[1]–[2–4]", "[1]–[2]–[4]", "[9999999999]"):
+            with self.subTest(display=display):
+                self.doc.write_text(f"Test {display} and [2]\nReferences\n[1] Test\n[2] More", encoding="utf8")
+                result = audit_report(self.doc, self.catalog, self.protocol)
+                self.assertEqual(result["uncited_reference_numbers"], ["1"])
+                self.assertEqual(result["hard_issues"], ["invalid_citation_group:paragraph_1:" + display])
+
+    def test_missing_interior_number_and_source_binding_are_reported(self):
+        self.paragraph = "Test result 3.7 nm/cycle [1,3–5]."
+        self.doc.write_text(self.paragraph + "\nReferences\n[1] Other\n[3] Nanomaterials "
+                            "https://example.org/source\n[5] Another\n", encoding="utf8")
+        result = audit_report(self.doc, self.catalog, self.protocol, self.ledger())
+        self.assertEqual(result["hard_issues"], ["undefined_citation:4"])
+        self.assertFalse(result["uncited_reference_numbers"])
+        self.assertNotIn("claim_source_not_cited_here", result["quantity_checks"][0]["issues"])
+
     def test_scope_mentions_are_not_certified_as_complete(self):
         a = audit_report(self.doc, self.catalog, self.protocol)
         self.assertFalse(a["scientific_approval"])
@@ -102,6 +153,52 @@ class EngineeringAuditTests(unittest.TestCase):
         a = audit_report(self.doc, self.catalog, self.protocol, self.ledger())
         self.assertEqual(a["quantity_checks"][0]["status"], "mechanical_checks_complete")
         self.assertFalse(a["scientific_approval"])
+
+    def _compare(self, claim, quoted, value, *, snapshot=None, attribution=None):
+        self.paragraph = claim + " [1]"
+        self.doc.write_text(self.paragraph + "\nReferences\n[1] Nanomaterials. https://example.org/source",
+                            encoding="utf8")
+        path = self.ledger()
+        snap = self.root / "source.txt"
+        snap.write_text(snapshot or quoted, encoding="utf8")
+        data = json.loads(path.read_bytes())
+        check, = data["checks"]
+        check.update(quote=quoted, snapshot_sha256=digest(snap))
+        check["context"].update(metric="accuracy", value=value, unit="%")
+        if attribution:
+            check["attribution"] = attribution
+        path.write_text(json.dumps(data), encoding="utf8")
+        row, = audit_report(self.doc, self.catalog, self.protocol, path)["quantity_checks"]
+        return row
+
+    def test_numbers_cannot_be_taken_from_the_wrong_model_or_truncated(self):
+        quote = "Model A accuracy was 82.1% and model B accuracy was 92.1%."
+        cases = [
+            ("Model A accuracy 92.1%.", quote, "92.1", "ambiguous_attribution"),
+            ("Model A accuracy 2.1%.", "Model A accuracy 82.1%.", "82.1", "context_value_or_unit_not_in_claim"),
+            ("Model A accuracy 2.1%.", "Model A accuracy 82.1%.", "2.1", "numeric_hint_not_in_evidence_quote"),
+            ("Model A accuracy 82.1%.", "Model B accuracy 82.1%.", "82.1", "subject_or_condition_mismatch"),
+        ]
+        for text, original, value, issue in cases:
+            with self.subTest(original=original, text=text, value=value):
+                row = self._compare(text, original, value)
+                self.assertEqual(row["status"], "needs_review")
+                self.assertIn(issue, row["issues"])
+        for amount in ("2.1%", "82.1%"):
+            row = self._compare(amount, amount, amount[:-1], snapshot="Raw reading −82.1% ± 1.2%")
+            self.assertIn("quote_or_locator_not_replayable", row["issues"])
+        selected = {"evidence_id": "s1", "subject": "Model A", "excerpt": "Model A accuracy was 82.1%"}
+        row = self._compare("Model A accuracy ８２．１ ％.", quote, "82.1", attribution=selected)
+        self.assertEqual(row["issues"], [])
+        match, = row["matches"]
+        self.assertEqual(quote[match["start"]:match["end"]], "82.1%")
+
+    def test_unsupported_units_and_broken_values_never_disappear(self):
+        for measurement in ("3 mW/cm²", "2.4 e3%", "5 arbitrary units", "1,200 mL"):
+            with self.subTest(measurement=measurement):
+                self.doc.write_text(f"Recorded {measurement} [1]\nReferences\n[1] Entry", encoding="utf8")
+                row, = audit_report(self.doc, self.catalog, self.protocol)["quantity_checks"]
+                self.assertIn("ambiguous_quantity", row["issues"])
 
     def test_audit_hashes_describe_the_text_inputs_that_were_checked(self):
         claims = self.ledger()
