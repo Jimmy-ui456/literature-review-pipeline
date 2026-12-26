@@ -34,13 +34,38 @@ def _signature(item: dict) -> bytes:
     return hashlib.sha256(json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).digest()
 
 
-def _signed_rows(folder: Path, manifest: dict):
+class _RowSignatures:
+    """Keep only immutable signatures of byte-identical files during one catalog load."""
+
+    def __init__(self) -> None:
+        self._files: dict[str, tuple[bytes, ...]] = {}
+        self._remaining = 32_768
+
+    def for_file(self, checksum: str, rows: list[dict]) -> tuple[bytes, ...]:
+        if checksum in self._files:
+            return self._files[checksum]
+        keys = tuple(map(_signature, rows))
+        if keys and len(keys) <= self._remaining and len(self._files) < 128:
+            self._files[checksum] = keys
+            self._remaining -= len(keys)
+        return keys
+
+
+def _signed_rows(folder: Path, manifest: dict, *, reuse: _RowSignatures | None = None):
     """Return the complete saved-row signature already used for the membership check."""
+    def keys(rows: list[dict], name: str):
+        # Only use the file hash after checked_screen_rows has read and verified this copy.
+        if reuse is None:
+            return map(_signature, rows)
+        return reuse.for_file(manifest["record_files_sha256"][name], rows)
+
     positions = defaultdict(deque)
-    for i, row in enumerate(checked_screen_rows(folder, manifest, retained=True), 1):
-        positions[_signature(row)].append(i)
+    retained = checked_screen_rows(folder, manifest, retained=True)
+    for i, key in enumerate(keys(retained, "literature_records.json"), 1):
+        positions[key].append(i)
+    del retained
     total = checked_screen_rows(folder, manifest)
-    signatures = [_signature(item) for item in total]
+    signatures = tuple(keys(total, "all_screened_records.json"))
     available = Counter(signatures)
     if any(available[key] != len(nums) for key, nums in positions.items()):
         raise ValueError("候选清单与筛选总表无法逐条对应，请使用同一份原始运行结果。")
