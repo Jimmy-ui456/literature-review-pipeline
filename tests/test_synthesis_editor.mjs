@@ -46,12 +46,45 @@ function editor(ids, locked = [], choices = [], assigned = []) {
       field.value = value
       get('fields').oninput({ target: field })
     },
-    async download() {
+    async downloadPlan() {
       get('planner').onsubmit({ preventDefault() {} })
-      return JSON.parse(await downloads.at(-1).text()).points
+      return JSON.parse(await downloads.at(-1).text())
     },
+    async download() { return (await this.downloadPlan()).points },
   }
 }
+
+test('retitling lists every affected lock without unlocking or changing any question', async () => {
+  const ids = ['design', 'test-set', 'independent_3']
+  const locked = [ids[0], ids[2]]
+  const e = editor(ids, locked)
+  e.open(ids[0])
+  const initial = await e.downloadPlan()
+  const title = e.get('title'), warning = e.get('title-warning')
+  title.value = '另一篇综述'
+  title.oninput()
+  assert.equal(warning.hidden, false)
+  assert.ok(e.get('title-impact').textContent.includes('2 个'))
+  assert.equal(e.get('title-lock-ids').textContent, locked.join(' '))
+  e.open(ids[2])
+  assert.equal(e.get('fields').disabled, true)
+  assert.deepEqual(await e.downloadPlan(), { ...initial, title: title.value })
+  title.value = '  ' + initial.title + '  '
+  title.oninput()
+  assert.equal(warning.hidden, true)
+  // A pasted byte order mark is kept by the backend even though JS trim() drops it.
+  title.value = '\uFEFF' + initial.title
+  title.oninput()
+  assert.equal(warning.hidden, false)
+})
+
+test('a new title has no lock warning on an unlocked plan', () => {
+  const e = editor(['design'])
+  e.open('design')
+  e.get('title').value = '另一篇综述'
+  e.get('title').oninput()
+  assert.equal(e.get('title-warning').hidden, true)
+})
 
 test('a new question does not inherit a removed question’s revision key', async () => {
   const e = editor(['q1', 'q2', 'q4'])

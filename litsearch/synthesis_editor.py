@@ -28,7 +28,11 @@ _FORM = """
 <div class="spread"><h2 id="editor-label">编辑下一版大纲</h2>
 <button type="button" id="close">返回报告</button></div>
 <p class="hint">改动只写入下载的大纲。下载后在文献库助手中重新生成报告。本页可含已审原句，分享前请检查授权。</p>
-<label>综述题目<input id="title" required maxlength="500"></label>
+<label>综述题目<input id="title" required maxlength="500" aria-describedby="title-impact"></label>
+<div id="title-warning" hidden>
+<p class="wip" id="title-impact" role="status"></p>
+<details><summary>查看受影响的问题编号</summary><code id="title-lock-ids"></code></details>
+</div>
 <div class="spread"><label class="wide">选择问题<select id="point"></select></label>
 <div class="actions"><button type="button" id="up">上移</button><button type="button" id="down">下移</button>
 <button type="button" id="add">新增</button><button type="button" id="remove">移除</button></div></div>
@@ -61,7 +65,9 @@ const lookup = new Map(choices.map(c=>[c.id,c])), points=outline.points;
 const originalIds=new Set(points.map(p=>p.id));
 let nextNumber=points.length+1;
 let current=points[0], dirty=false;
-$('title').value=outline.title;
+const originalTitle=outline.title;
+$('title').value=originalTitle;
+$('title-lock-ids').textContent=locked.join(' ');
 for(const [k,label] of Object.entries(roles)) $('role').add(new Option(label,k));
 function changed(){
   dirty=true;
@@ -150,7 +156,18 @@ function show(point){
   for (const key of ['pdf','quantitative']) $(key).checked=point[key];
   $('filter').value=''; resetChoices();
 }
-$('title').oninput=()=>{outline.title=$('title').value; changed()};
+$('title').oninput=()=>{
+  outline.title=$('title').value;
+  // Match the outline reader's strip() for valid titles. JS trim() also removes U+FEFF.
+  const canonical=outline.title.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,'');
+  const warning=$('title-warning'), hidden=!locked.length || canonical===originalTitle;
+  if(warning.hidden!==hidden){
+    warning.hidden=hidden;
+    $('title-impact').textContent=hidden?'':
+      '改题会影响 '+locked.length+' 个已锁定问题。可恢复原题目，或在继续上一版时逐项核对，将这些编号填入“解锁编号”。';
+  }
+  changed();
+};
 $('fields').oninput=event=>{
   const key=event.target.id, el=$(key);
   current[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):
