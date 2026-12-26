@@ -6,6 +6,8 @@
 python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-dir runs/link-check
 ```
 
+`--run` 指定的文件夹内应直接包含 `run_manifest.json`、`topic_snapshot.json`、`review_ready.json` 和原始筛选快照。请保留完整目录。只有 `synthesis_manifest.json` 的综述编排结果可以提供 `--document` 所需的稿件，无法代替审核目录。如果多批输入中有一批缺文件，提示会按命令行顺序指出是哪一批，补齐后再运行。
+
 正文可写 `Model A accuracy was 82.1% [1].`，在“参考文献”或 `References` 标题后按 `[1]` 列出含 DOI 或 PMID 的条目。也可以在句末直接写 `[10.1234/synthetic-example]` 或 `[PMID: 12345678]`。编号引文中间的每个编号都要能解析。若 Word 含 Zotero 引文域，还需要 `.[citations]` 依赖，并核对正文域与文末数字的对应关系。
 
 先看 `result.json` 的文档问题和句数，再按 `claim_links.csv` 的正文段落和句序回查。段落按去除空行后的正文计数。`claim_id` 只在所引文献与已审表述能唯一对应时填写。改写、混引、无引用的读数、数字冲突或多解均要人工核对，“候选编号”只用于查找，最多展示五个。返回码 0 表示本次识别的句子均匹配，2 表示需复核或没有可匹配句子，1 表示输入或运行失败。

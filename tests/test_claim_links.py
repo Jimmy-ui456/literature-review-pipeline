@@ -341,6 +341,35 @@ class DraftLinkTests(unittest.TestCase):
                     claim_links.run(self.doc, [source], self.out)
                 self.assertFalse(self.out.exists())
 
+    def test_cli_identifies_the_incomplete_review_input_without_creating_a_report(self):
+        self.doc.write_text(CLAIM + " [1]" + BIB, encoding="utf8")
+        writing = self.root / "writing"
+        writing.mkdir()
+        save(writing / "synthesis_manifest.json", {})
+        partial = self.root / "partial"
+        partial.mkdir()
+        for name in ("run_manifest.json", "topic_snapshot.json"):
+            shutil.copyfile(self.source / name, partial / name)
+        for path, reason in ((writing, "综述编排"), (partial, "review_ready.json"),
+                             (self.root / "absent", "目录不存在"),
+                             (self.source / "review_ready.json", "单个文件")):
+            with self.subTest(input=path):
+                args = ["--document", str(self.doc), "--run", str(self.source), "--run", str(path),
+                        "--out-dir", str(self.out)]
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(claim_links.main(args), 1)
+                self.assertIn("第 2 个 --run", error.getvalue())
+                self.assertIn("主管线", error.getvalue())
+                self.assertIn(reason, error.getvalue())
+                self.assertFalse(self.out.exists())
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            code = claim_links.main(["--run", str(self.source), "--document", str(self.root / "absent.docx"),
+                                     "--out-dir", str(self.out)])
+        self.assertEqual(code, 1)
+        self.assertIn("--document", error.getvalue())
+        self.assertNotIn("--run", error.getvalue())
+        self.assertFalse(self.out.exists())
+
     def test_docx_split_runs_and_tracked_changes(self):
         for start in ("", "<w:ins>"):
             stop = "</w:ins>" if start else ""
