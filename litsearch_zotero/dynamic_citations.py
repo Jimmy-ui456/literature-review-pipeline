@@ -194,16 +194,18 @@ def paragraph_text(paragraph) -> str:
 
 
 def scan(path: Path, references: dict | None = None) -> dict:
-    return _scan(path, references, converting=False)
+    inventory, _ = _scan(path, references, converting=False)
+    return inventory
 
 
-def _scan(path: Path, references: dict | None, *, converting: bool) -> dict:
+def _scan(path: Path, references: dict | None, *, converting: bool) -> tuple[dict, int | None]:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
             or not isinstance(d, str) or not norm_doi(d) for n, d in references.items())):
         raise ValueError("References must map positive reference-number strings to complete DOI strings")
     root = document_root(path)
     ordinary = ordinary_field_text_nodes(root) if converting else set()
+    first_overlap = None
     groups, unresolved_numeric = [], []
     used_dois = {}
     in_bibliography = False
@@ -239,11 +241,10 @@ def _scan(path: Path, references: dict | None, *, converting: bool) -> dict:
                             raise ValueError(f"Multiple reference numbers map to one DOI: {used_dois[doi]}, {n}")
                         dois.append(doi)
             if dois:
-                if ordinary and field_mask is None:
+                if ordinary and first_overlap is None and field_mask is None:
                     field_mask = word_field_mask(paragraph, ordinary)
                 if field_mask and field_mask.find(b"\x01", match.start(), match.end()) >= 0:
-                    raise ValueError(f"Citation in paragraph {index + 1} intersects a Word field; "
-                                     "check the field in Word before conversion")
+                    first_overlap = index + 1
                 groups.append({"paragraph": index, "start": match.start(), "end": match.end(),
                                "original": match[0], "dois": dois})
     field_codes = root.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS)
@@ -258,7 +259,14 @@ def _scan(path: Path, references: dict | None, *, converting: bool) -> dict:
             "groups": groups, "dois": list(dict.fromkeys(d for g in groups for d in g["dois"])),
             "existing_fields": field_codes, "unresolved_numeric": unresolved_numeric,
             "references": references,
-            "existing_bibliography": in_bibliography}
+            "existing_bibliography": in_bibliography}, first_overlap
+
+
+def _check_field_overlap(paragraph: int | None) -> None:
+    # Existing citation fields require a different remedy and take precedence.
+    if paragraph is not None:
+        raise ValueError(f"Citation in paragraph {paragraph} intersects a Word field; "
+                         "check the field in Word before conversion")
 
 
 def item_binding(row: dict) -> dict:
@@ -289,7 +297,7 @@ def item_binding(row: dict) -> dict:
 
 def prepare(path: Path, snapshot: list[dict], selections: dict | None = None,
             references: dict | None = None, style: str = DEFAULT_STYLE) -> dict:
-    result = _scan(path, references, converting=True)
+    result, overlap = _scan(path, references, converting=True)
     if not result["groups"]:
         raise ValueError("No explicit DOI citations found; numeric citations require --references JSON")
     if result["unresolved_numeric"]:
@@ -297,6 +305,7 @@ def prepare(path: Path, snapshot: list[dict], selections: dict | None = None,
     codes = "".join(result["existing_fields"])
     if "ZOTERO_" in codes or "EN.CITE" in codes:
         raise ValueError("Document already contains citation fields; use the Word plugin instead of reconverting")
+    _check_field_overlap(overlap)
     if not isinstance(style, str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", style):
         raise ValueError("Style must be a Zotero style identifier URL")
     if not isinstance(snapshot, list) or any(not isinstance(r, dict) or not isinstance(r.get("data"), dict) for r in snapshot):
@@ -439,12 +448,13 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         raise ValueError("Output must be a new file; source is never overwritten")
     if sha256(source) != plan["input_sha256"]:
         raise ValueError("Source changed after planning; prepare again")
-    fresh = _scan(source, plan.get("references"), converting=True)
+    fresh, overlap = _scan(source, plan.get("references"), converting=True)
     if any(plan.get(key) != fresh[key] for key in ("groups", "dois", "input_sha256", "existing_bibliography")):
         raise ValueError("Plan citation inventory no longer matches a fresh scan")
     codes = "".join(fresh["existing_fields"])
     if "ZOTERO_" in codes or "EN.CITE" in codes or fresh["unresolved_numeric"]:
         raise ValueError("Plan cannot bypass existing-field or unresolved-citation checks")
+    _check_field_overlap(overlap)
     if not isinstance(plan.get("style"), str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", plan["style"]):
         raise ValueError("Invalid citation style in plan")
     if not plan["groups"] or not isinstance(plan.get("bindings"), dict) or set(plan["bindings"]) != set(plan["dois"]):

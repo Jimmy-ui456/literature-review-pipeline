@@ -81,3 +81,19 @@ class WordFieldConversionTests(unittest.TestCase):
         self.assertEqual(codes[0].strip(), "PAGE")
         self.assertTrue(codes[1].strip().startswith("ADDIN ZOTERO_ITEM "))
         self.assertEqual(codes[2].strip(), "REF _Ref123")
+
+    def test_existing_citation_takes_precedence_over_ordinary_field_warning(self):
+        self.write([text_run("[1]")])
+        plan = prepare(self.source, [item()], references=self.refs)
+        for code in ("ADDIN EN.CITE synthetic", "ADDIN ZOTERO_ITEM synthetic"):
+            with self.subTest(code=code):
+                self.write([*field_runs("PAGE", "[1]"), *field_runs(code, "[1]")])
+                before = sha256(self.source)
+                inventory = scan(self.source, self.refs)
+                self.assertIn(code, "".join(inventory["existing_fields"]))
+                with self.assertRaisesRegex(ValueError, "already contains citation fields"):
+                    prepare(self.source, [item()], references=self.refs)
+                with self.assertRaisesRegex(ValueError, "existing-field"):
+                    convert({**plan, **inventory}, self.out)
+                self.assertFalse(self.out.exists())
+                self.assertEqual(sha256(self.source), before)
