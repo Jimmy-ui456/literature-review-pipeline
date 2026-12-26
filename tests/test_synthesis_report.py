@@ -12,6 +12,21 @@ from tests.test_synthesis_reading import pointer
 
 
 class ReportTests(unittest.TestCase):
+    def test_shared_doi_warning_names_only_the_question_without_a_matching_search(self):
+        value = outline()
+        for point in value["points"]:
+            point["dois"] = ["10.1234/shared"]
+        value["points"][1]["terms"] = []
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            out = root / "report"
+            result = prepare(out, outline_file=save(root / "plan.json", value))
+            self.assertEqual((result["planned_dois"], result["deferred_dois"], result["network_requests"]), (1, 0, 0))
+            html = (out / "index.html").read_text(encoding="utf-8")
+            self.assertIn("results 未填写检索词", html)
+            self.assertNotIn("design 未填写检索词", html)
+            self.assertNotIn("results 的检索词在其他批次", html)
+
     def test_missing_terms_leave_a_visible_pending_doi_without_a_fake_query(self):
         value = outline()
         for point in value["points"]:

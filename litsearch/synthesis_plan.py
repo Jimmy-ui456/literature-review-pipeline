@@ -260,9 +260,18 @@ def recovery_plans(items: list[Assignment], sources: list[str]) -> list[dict]:
         else:
             seeds[chosen][doi] = owners
     result = []
-    for group, requests in zip(batches, seeds, strict=True):
+    for n, (group, requests) in enumerate(zip(batches, seeds, strict=True)):
         plan = build_plan(keyword_topic(group), [], [{"doi": doi} for doi in requests],
                           Budgets(page_size=20, depth=int(bool(requests))), sources=sources)
+        # A single shared DOI lookup retains all owners, but the screening
+        # vocabulary of this batch does not necessarily cover all of them.
+        review = {}
+        for doi, owners in requests.items():
+            elsewhere = [uid for uid in owners if batches_for[uid] and n not in batches_for[uid]]
+            blank = [uid for uid in owners if not batches_for[uid]]
+            if elsewhere or blank:
+                review[doi] = {"other_batch": elsewhere, "no_terms": blank}
         result.append({"file": f"search/{len(result)+1:03d}/plan.json",
-                       "terms": {word: terms[word] for word in group}, "dois": requests, "plan": plan})
+                       "terms": {word: terms[word] for word in group}, "dois": requests,
+                       "doi_review": review, "plan": plan})
     return result
