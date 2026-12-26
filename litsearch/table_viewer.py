@@ -262,11 +262,11 @@ def _native_viewport(page, width, height):
 
 
 def _page_images(groups, raw, suffix, max_pixels, budget, *, area=None):
+    if suffix in {".htm", ".html"} or suffix in JATS_SUFFIXES or not groups:
+        return
     by_page = defaultdict(list)
     for group in groups:
         by_page[group["page"]].append(group)
-    if suffix in {".htm", ".html"} or suffix in JATS_SUFFIXES or not groups:
-        return
     if suffix != ".pdf":
         from PIL import Image
 
@@ -323,12 +323,14 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
             for cell in group["cells"]:
                 # The grid already defaults to one row and column. Keep only
                 # real spans and omit unused PDF geometry and OCR readings.
-                for field in ("source_box", "second"):
-                    if cell.get(field) is None:
-                        cell.pop(field, None)
-                for field in ("rows", "cols"):
-                    if cell.get(field) == 1:
-                        del cell[field]
+                if cell["source_box"] is None:
+                    del cell["source_box"]
+                if cell["second"] is None:
+                    del cell["second"]
+                if cell.get("rows") == 1:
+                    del cell["rows"]
+                if cell.get("cols") == 1:
+                    del cell["cols"]
                 if not cell["notes"]:
                     del cell["order"]  # Only flagged cells are sorted by review priority.
                 linked |= "footnote_refs" in cell
@@ -347,20 +349,56 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     # untrusted text as markup, CSS, a URL, or a filename in the browser.
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     # XML grids have no image overlays. Include just the active renderer.
-    renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if "jats" in report else _IMAGE_VIEW
-    script = "".join((_SCRIPT_START, renderer, _SCRIPT_END))
-    signature = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
-    html = "".join((_HEADER.replace("@SIGNATURE@", signature).replace("@LOOKUP@", _LOOKUP if "jats" in report else ""),
-                    payload, "</script><script>", script, "</script></body></html>\n")).encode()
+    xml = "jats" in report
+    renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if xml else _IMAGE_VIEW
+    # Hash and embed the very same bytes. Avoid encoding the script twice.
+    script = "".join((_SCRIPT_START, renderer, _SCRIPT_END)).encode()
+    signature = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
+    header = _HEADER.replace("@VIEW_CSS@", _XML_CSS if xml else _IMAGE_CSS)
+    header = header.replace("@SIGNATURE@", signature).replace("@LOOKUP@", _LOOKUP if xml else "")
+    html = b"".join((header.encode(), payload.encode(), b"</script><script>", script, b"</script></body></html>\n"))
     if len(html) > budget:
         raise ValueError("Combined JSON and review HTML exceed max_output_bytes; select fewer pages")
     return html
 
+
 _LOOKUP = """<div class="rail">
-<textarea id="lookup" rows="1" autocomplete="off" spellcheck="false" aria-label="查找非空单元格的完整文字"
- title="按整格内容查找，忽略首尾空白。缺格和空白的提示不参与匹配。"
- placeholder="输入整格读数或文字" style="min-width:0;flex:1 1 10em;max-width:23em;font:inherit;padding:7px 10px;border:1px solid #a7c1bd;border-radius:8px"></textarea>
-<button id="find" type="button">跨表查找</button><small id="found" role="status"></small></div>
+<textarea id="lookup" rows="1" autocomplete="off" spellcheck="false" aria-label="完整单元格文字或原文表格标识"
+ title="回车按整格内容查找，忽略首尾空白。缺格和空白的提示不参与匹配。"
+ placeholder="整格读数、文字或原表标识" style="min-width:0;flex:1 1 10em;max-width:23em;font:inherit;padding:7px 10px;border:1px solid #a7c1bd;border-radius:8px"></textarea>
+<button id="find" type="button">跨表查找</button>
+<button id="findTable" type="button" title="按原文标识定位当前文件中的表，区分大小写">按标识定位</button>
+<small id="found" role="status"></small></div>
+"""
+
+_IMAGE_CSS = """#viewport{margin:16px 0 12px;background:#eaf0ef;border-radius:9px;overflow:auto;max-height:60vh;min-height:140px}
+#canvas{position:relative;margin:auto;width:100%;max-width:100%;background:white}
+#gaps i{position:absolute;pointer-events:none;border:2px dashed #a01b44;background:#b409360d;border-radius:4px}
+#canvas.full{max-width:none;width:max-content}img{display:block;width:100%;height:auto;cursor:crosshair}
+.full img{width:auto}#mark{position:absolute;pointer-events:none;outline:3px solid #c65308;outline-offset:2px;
+ background:rgba(255,188,42,.13);border-radius:2px;box-shadow:0 0 0 5px #fff8}
+#reference{grid-column:1/-1;min-width:0;font-size:14px}
+#reference h3{margin:4px 0;color:#115f56}#reference p{max-height:9em;overflow:auto}
+#refGrid{overflow:auto;max-height:47vh;margin:10px 0;border:1px solid #cadbd6;border-radius:8px}
+#refGrid:focus-visible{outline:3px solid #cb7c16}
+#refGrid table{border-spacing:0;min-width:100%;text-align:left;font-size:14px}
+#refGrid td,#refGrid th{padding:7px 10px;min-width:5em;max-width:26em;
+ border-right:1px solid #d6e3de;border-bottom:1px solid #d6e3de}
+#refGrid th{background:#e6f2ed}#refGrid .caution{background:#fff2d9;color:#783d05}
+@media(min-width:851px){.work.reference{grid-template-columns:repeat(2,minmax(0,1fr))}}
+"""
+
+_XML_CSS = """#xmlPanel{min-width:0}#xmlCaption{max-height:6.5em;overflow:auto}
+#xmlGrid{overflow:auto;max-height:min(54vh,580px);margin:12px 0;border:1px solid #cadbd6;border-radius:9px}
+#xmlGrid table{border-spacing:0;min-width:100%;font-size:14px;line-height:1.45}
+#xmlGrid td,#xmlGrid th{padding:0;border-right:1px solid #d6e3de;border-bottom:1px solid #d6e3de;text-align:left}
+#xmlGrid th{background:#e6f2ed}#xmlGrid td:first-child{background:#f3f8f6}
+#xmlGrid button{font:inherit;display:block;min-width:5em;width:100%;max-width:26em;padding:8px 10px;
+ text-align:inherit;border:0;background:transparent;border-radius:0;white-space:pre-wrap;overflow-wrap:anywhere}
+#xmlGrid button.caution{color:#773704;background:#fff5df}
+#xmlGrid button:hover,#xmlGrid button:focus-visible{outline:2px solid #176f63;outline-offset:-2px}
+#xmlGrid button[aria-current=true]{outline:3px solid #bd530a;outline-offset:-3px;background:#ffe2b8;color:#422101}
+#xmlFoot{font-size:14px;max-height:11em;overflow:auto}
 """
 
 _HEADER = """<!doctype html>
@@ -384,12 +422,6 @@ nav{margin-bottom:14px}.tag{border-radius:24px;background:#deece6;color:#174f44;
 .warn{color:#824409;background:#fff1d8}.panel,details{border-radius:15px;border:1px solid #d3dfdc;background:white}
 .work{display:grid;grid-template-columns:minmax(0,1fr) 326px;gap:16px}
 .panel{padding:20px;min-width:0}.bar{gap:8px}.bar button{min-height:34px;padding:3px 10px;font-size:14px}
-#viewport{margin:16px 0 12px;background:#eaf0ef;border-radius:9px;overflow:auto;max-height:60vh;min-height:140px}
-#canvas{position:relative;margin:auto;width:100%;max-width:100%;background:white}
-#gaps i{position:absolute;pointer-events:none;border:2px dashed #a01b44;background:#b409360d;border-radius:4px}
-#canvas.full{max-width:none;width:max-content}img{display:block;width:100%;height:auto;cursor:crosshair}
-.full img{width:auto}#mark{position:absolute;pointer-events:none;outline:3px solid #c65308;outline-offset:2px;
- background:rgba(255,188,42,.13);border-radius:2px;box-shadow:0 0 0 5px #fff8}
 #warning{padding:24px;color:#613b16}.label{font-size:13px;color:#4c6661;margin-bottom:4px}
 #value,#other{font-size:26px;font-weight:650;line-height:1.38;white-space:pre-wrap}
 #other{font-size:19px}#info{border-top:4px solid #13645b;padding-top:17px}
@@ -408,26 +440,8 @@ nav{margin-bottom:14px}.tag{border-radius:24px;background:#deece6;color:#174f44;
 details{padding:13px 20px;margin-top:16px}summary{cursor:pointer;font-weight:600}
 #pages p{padding:10px 0;border-bottom:1px solid #e6eeeb;overflow-wrap:anywhere}#pages p.issue{color:#86440a}
 footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
-#xmlPanel{min-width:0}#xmlCaption,#articleTitle{max-height:6.5em;overflow:auto}
-#xmlGrid{overflow:auto;max-height:min(54vh,580px);margin:12px 0;border:1px solid #cadbd6;border-radius:9px}
-#xmlGrid table{border-spacing:0;min-width:100%;font-size:14px;line-height:1.45}
-#xmlGrid td,#xmlGrid th{padding:0;border-right:1px solid #d6e3de;border-bottom:1px solid #d6e3de;text-align:left}
-#xmlGrid th{background:#e6f2ed}#xmlGrid td:first-child{background:#f3f8f6}
-#xmlGrid button{font:inherit;display:block;min-width:5em;width:100%;max-width:26em;padding:8px 10px;
- text-align:inherit;border:0;background:transparent;border-radius:0;white-space:pre-wrap;overflow-wrap:anywhere}
-#xmlGrid button.caution{color:#773704;background:#fff5df}
-#xmlGrid button:hover,#xmlGrid button:focus-visible{outline:2px solid #176f63;outline-offset:-2px}
-#xmlGrid button[aria-current=true]{outline:3px solid #bd530a;outline-offset:-3px;background:#ffe2b8;color:#422101}
-#xmlFoot{font-size:14px;max-height:11em;overflow:auto}#articleTitle{margin:0 0 12px;color:#375957}
-#reference{grid-column:1/-1;min-width:0;font-size:14px}
-#reference h3{margin:4px 0;color:#115f56}#reference p{max-height:9em;overflow:auto}
-#refGrid{overflow:auto;max-height:47vh;margin:10px 0;border:1px solid #cadbd6;border-radius:8px}
-#refGrid:focus-visible{outline:3px solid #cb7c16}
-#refGrid table{border-spacing:0;min-width:100%;text-align:left;font-size:14px}
-#refGrid td,#refGrid th{padding:7px 10px;min-width:5em;max-width:26em;
- border-right:1px solid #d6e3de;border-bottom:1px solid #d6e3de}
-#refGrid th{background:#e6f2ed}#refGrid .caution{background:#fff2d9;color:#783d05}
-@media(min-width:851px){.work.reference{grid-template-columns:repeat(2,minmax(0,1fr))}}
+#articleTitle{max-height:6.5em;overflow:auto;margin:0 0 12px;color:#375957}
+@VIEW_CSS@
 [hidden]{display:none!important}
 @media(max-width:850px){.work{grid-template-columns:1fr}main{padding:15px 0;width:94%}
  header{padding-bottom:12px}h1{font-size:23px}.panel,details{padding:14px}
@@ -525,8 +539,6 @@ const doc=JSON.parse(el('data').textContent);
 const tabs={focus:[],flag:[],all:[],extra:[],areas:[],xmlDiff:[],ocrDiff:[]};
 const blank=v=>v==null || String(v).trim()===''?'（空白）':v;
 let sequence, index, group, current, back, headingBox;
-const where=g=>doc.jats?(g.label||'未标表号')+'  ·  '+g.id:
-  '第 '+g.page+' 页  ·  '+(g.label?g.label+'（待核）  ·  ':'')+g.kind+'  ·  '+g.id;
 for (const g of doc.groups){
   if(g.region){
     tabs.areas.push({g,c:null});
@@ -617,7 +629,8 @@ function filter(id, focus=null){
 }
 """
 
-_IMAGE_VIEW = r"""function related(g,c){
+_IMAGE_VIEW = r"""const where=g=>'第 '+g.page+' 页  ·  '+(g.label?g.label+'（待核）  ·  ':'')+g.kind+'  ·  '+g.id;
+function related(g,c){
   const button=el('related');
   button.hidden=true;
   button.onclick=null;
@@ -749,6 +762,8 @@ el('zoom').onclick=()=>{
 """
 
 _XML_VIEW = r"""function marker(){}
+const tableName=g=>(g.label||'未标表号')+'  ·  '+g.id;
+const where=g=>tableName(g)+(g.origin?' · 原文标识 '+g.origin:'');
 if(doc.jats){
   document.title='表格复核 · 本地全文 XML';
   txt('summary','全文 XML  ·  已拆格 '+doc.groups.length+' / '+doc.pages.length+' 张表  ·  '+tabs.all.length+' 个位置');
@@ -794,6 +809,20 @@ lookup.onkeydown=e=>{
   if(e.key==='Enter' && !e.shiftKey && !e.isComposing){e.preventDefault();locate();}
 };
 el('find').onclick=locate;
+el('findTable').onclick=()=>{
+  const id=lookup.value.trim();
+  if(!id || /\s/.test(id)){txt('found','请输入一个原表标识');return;}
+  let hit;
+  for(const g of doc.groups){
+    if(g.origin!==id)continue;
+    if(hit){txt('found','原表标识重复，请回查原件');return;}
+    hit=g;
+  }
+  if(!hit){txt('found','已拆格的表中没有此标识，请核对原件');return;}
+  if(sequence===tabs.all)show(Number(el('groups').options[hit.option].value));
+  else filter('all',hit);
+  txt('found','仅定位当前文件，请核对版本、表题和单位');
+};
 let xmlButtons, xmlSelected;
 function displayGroup(g){
   const holder=el('xmlGrid'), table=document.createElement('table');
@@ -831,7 +860,7 @@ function displayGroup(g){
 }
 function xmlPosition(g,c){
   txt('address','行 '+c.r+'　列 '+c.c+(g.origin?'　原文标识 '+g.origin:''));
-  txt('paper',where(g));
+  txt('paper',tableName(g));
   txt('hint','按全文 XML 排列。点选格子或用左右键切换。脚注、幂和单位请结合表注核对。');
   if(c.value==null)txt('value','（缺格）');
   const seen=new Set(), labels=[];

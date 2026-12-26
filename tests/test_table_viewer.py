@@ -49,6 +49,37 @@ def page_fixture():
 
 
 class OfflineReviewTests(unittest.TestCase):
+    def test_xml_table_lookup_preserves_distinct_source_ids_and_grid_contents(self):
+        from tests.test_jats_tables import article, wrap
+
+        row = "<tr><td>T1</td><td>1.50</td></tr>"
+        ids = ["T10", "T1", "t1", "", "&lt;/script&gt;"]
+        raw = article("".join(wrap(row, name=name, label="Table A") for name in ids))
+        source = DocumentBytes(raw, ".xml")
+        out = io.BytesIO()
+        report = parse_document(source, Options(), html_review=out)
+        self.assertEqual(report, parse_document(source, Options()))
+        html = out.getvalue()
+        data = payload(html)
+        self.assertEqual(data["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual([g["origin"] for g in data["groups"]], ["T10", "T1", "t1", "", "</script>"])
+        self.assertTrue(all(g["label"] == "Table A" for g in data["groups"]))
+        self.assertEqual([[c["value"] for c in g["cells"]] for g in data["groups"]], [["T1", "1.50"]] * 5)
+        self.assertEqual(html.count(b"</script>"), 2)
+        self.assertEqual(html.count(b'id="findTable"'), 1)
+        self.assertEqual(html.count(b'id="find"'), 1)
+        self.assertIn(b"#xmlGrid button", html)
+        self.assertNotIn(b"#refGrid table", html)
+        self.assertNotIn(b"@VIEW_CSS@", html)
+
+    def test_image_review_only_includes_the_image_and_comparison_styles(self):
+        raw, report = page_fixture()
+        html = review_html(report, raw, ".png", 1_000_000, 1_000_000)
+        self.assertIn(b"#canvas.full", html)
+        self.assertIn(b"#refGrid table", html)
+        for absent in (b'id="findTable"', b'id="lookup"', b"#xmlGrid button", b"@VIEW_CSS@"):
+            self.assertNotIn(absent, html)
+
     def test_partial_second_pass_references_use_only_its_own_matrix(self):
         from openpyxl import load_workbook
         from litsearch.document_review import review_workbook
