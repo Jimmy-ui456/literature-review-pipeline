@@ -21,7 +21,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE, bibliography_dois,
                                bibliography_heading, bracket_matches, rendered_numbers, word_text)
-from .claim_checks import ISSUE_TEXT, check_quantities
+from .claim_checks import ISSUE_TEXT, check_quantities, snapshot_contains_quote
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
 from .models import Record
@@ -267,16 +267,8 @@ def quantity_hints(text: str) -> list[str]:
 
 
 def _quote_replays(quote: str, content: str) -> bool:
-    """Reject fragments that cut off signs, significant digits, ranges or units."""
-    excerpt, source = norm_title(quote), norm_title(content)
-    start = source.find(excerpt)
-    if not excerpt or start < 0:
-        return False
-    # Inspect the quote in context, without trusting digits cut from a reading.
-    nearby = source[max(0, start - 128):start + len(excerpt) + 128]
-    left = min(start, 128)
-    right = left + len(excerpt)
-    return not any(r.start < left < r.end or r.start < right < r.end for r in readings(nearby))
+    """Keep the snapshot and claim checks on the same numeric and attribution rules."""
+    return snapshot_contains_quote(norm_title(content), norm_title(quote))
 
 
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
