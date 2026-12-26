@@ -98,7 +98,27 @@ def word_field_mask(paragraph, ordinary: set, *, strip_zero_width: bool = False)
     return bytes(mask)
 
 
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _MD_TICKS = re.compile(r"`+")
+
+
+def markdown_content(lines: list[str], *, skipped: list[str] | None = None) -> tuple[list[str], bool]:
+    """Exclude fenced examples before looking for a bibliography or its labels."""
+    kept = []
+    fence = ""
+    for line in lines:
+        marker = _FENCE.fullmatch(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        else:
+            kept.append(line)
+            continue
+        if skipped is not None:
+            skipped.append(line)
+    return kept, bool(fence)
 
 
 def _citation_label(label: str) -> bool:

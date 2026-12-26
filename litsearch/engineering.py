@@ -22,7 +22,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE,
                                bibliography_dois, bibliography_heading, bracket_matches, markdown_citation_mask,
-                               rendered_numbers, word_text)
+                               markdown_content, rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities, snapshot_contains_quote
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -281,9 +281,14 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     del catalog
     by_id = {s["id"]: s for s in sources}
     paragraphs, document_hash = _document_input(document, fingerprint=True)
+    markdown = document.suffix.lower() == ".md"
+    skipped, unclosed = [], False
+    if markdown:
+        paragraphs, unclosed = markdown_content(paragraphs, skipped=skipped if claims_path else None)
     body, refs, hard = split_document(paragraphs)
     del paragraphs
-    markdown = document.suffix.lower() == ".md"
+    if unclosed:
+        hard.append("unclosed_markdown_fence")
     cited_numbers = [_citations(p, hard, i, markdown=markdown) for i, p in enumerate(body, 1)]
     used = {n for numbers in cited_numbers for n in numbers}
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
@@ -363,8 +368,13 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
                 raise ValueError(invalid_hash)
             claim_checks[key] = c
         occurrences = Counter(map(text_digest, body))
+        # A ledger only identifies a paragraph by hash. Ignoring a fenced
+        # copy must not silently make a previously ambiguous key unique.
         if any(occurrences[key] != 1 for key in claim_checks):
             raise ValueError(invalid_hash)
+        if claim_checks and any(text_digest(line.replace("\u200b", "").strip()) in claim_checks for line in skipped):
+            raise ValueError(invalid_hash)
+    del skipped
     quantities = []
     # Only this report's last eligible text. Reread and verify every snapshot
     # before lookup, even if its path, size and modification time are unchanged.
