@@ -350,11 +350,18 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if "jats" in report else _IMAGE_VIEW
     script = "".join((_SCRIPT_START, renderer, _SCRIPT_END))
     signature = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
-    html = (_HEADER.replace("@SIGNATURE@", signature) + payload + "</script><script>" +
-            script + "</script></body></html>\n").encode()
+    html = "".join((_HEADER.replace("@SIGNATURE@", signature).replace("@LOOKUP@", _LOOKUP if "jats" in report else ""),
+                    payload, "</script><script>", script, "</script></body></html>\n")).encode()
     if len(html) > budget:
         raise ValueError("Combined JSON and review HTML exceed max_output_bytes; select fewer pages")
     return html
+
+_LOOKUP = """<div class="rail">
+<textarea id="lookup" rows="1" autocomplete="off" spellcheck="false" aria-label="查找非空单元格的完整文字"
+ title="按整格内容查找，忽略首尾空白。缺格和空白的提示不参与匹配。"
+ placeholder="输入整格读数或文字" style="min-width:0;flex:1 1 10em;max-width:23em;font:inherit;padding:7px 10px;border:1px solid #a7c1bd;border-radius:8px"></textarea>
+<button id="find" type="button">跨表查找</button><small id="found" role="status"></small></div>
+"""
 
 _HEADER = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -453,7 +460,7 @@ footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
 <button id="extra">复查未对齐<b></b></button><button id="areas" hidden>未拆格原表<b></b></button></div>
 <div class="buttons"><button id="prev">上一格</button><span id="idx" aria-live="polite"></span><button id="next">下一格</button></div></nav>
 <p class="note" id="focusNote" hidden>这里只列出部分提示。核对完请返回“全部提示”，其余读数也需对照原文。</p>
-<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
+@LOOKUP@<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
 <section class="work" id="work"><article class="panel"><div class="bar"><h2 id="paper">原图对照</h2><button id="zoom">查看原尺寸</button></div>
 <div id="xmlPanel" hidden><p class="raw" id="xmlCaption"></p>
 <div id="xmlGrid" role="region" aria-label="全文表格，可滚动和点选" tabindex="0"></div>
@@ -574,21 +581,6 @@ if(doc.partial){
   txt('status','部分结果 · 请核对原页');
   el('status').classList.add('warn');
 }
-if(doc.jats){
-  document.title='表格复核 · 本地全文 XML';
-  txt('summary','全文 XML  ·  已拆格 '+doc.groups.length+' / '+doc.pages.length+' 张表  ·  '+tabs.all.length+' 个位置');
-  if(doc.partial)txt('status','部分结果 · 请查原文');
-  txt('articleTitle',[doc.jats.title,doc.jats.doi,doc.jats.pmcid,'文中标识尚未核验'].filter(Boolean).join(' · '));
-  el('articleTitle').hidden=false;
-  el('groups').setAttribute('aria-label','跳到指定表格');
-  el('all').firstChild.textContent='全部位置';
-  el('flag').title='所有需核对的位置，含缺格与上标';
-  el('more').querySelector('summary').textContent='原表目录与待检查项';
-  el('more').open=doc.partial;
-  txt('empty','全文 XML 中没有可列出的单元格，请参照下方目录回查原表。');
-  el('xmlPanel').hidden=false;
-  el('viewport').hidden=true;
-}
 for(const [name,note,issue] of doc.pages){
   const p=document.createElement('p');
   p.textContent=name+'　'+note;
@@ -623,7 +615,9 @@ function filter(id, focus=null){
   }
   show(focus?sequence.findIndex(it=>it.c===focus || it.g===focus):0);
 }
-function related(g,c){
+"""
+
+_IMAGE_VIEW = r"""function related(g,c){
   const button=el('related');
   button.hidden=true;
   button.onclick=null;
@@ -649,9 +643,7 @@ function position(m, box){
   const [w,h]=group.size,[a,b,c,d]=box;
   Object.assign(m.style,{left:100*a/w+'%',top:100*b/h+'%',width:100*(c-a)/w+'%',height:100*(d-b)/h+'%'});
 }
-"""
-
-_IMAGE_VIEW = r"""function detail(box,panel,crop){
+function detail(box,panel,crop){
   const scan=el('scan');
   panel.hidden=true;
   if(!box || !group.png || !scan.complete || scan.currentSrc!==scan.src)return;
@@ -686,11 +678,124 @@ function marker(){
   v.scrollLeft=canvas.offsetWidth*(a+c)/(2*w)-v.clientWidth/2;
   v.scrollTop=canvas.offsetHeight*(b+d)/(2*h)-v.clientHeight/2;
 }
+function referenceGrid(g){
+  const ref=g.region && g.native && doc.xml_comparison?.region_references.find(
+    item=>item.page===g.page && item.label===g.id);
+  el('reference').hidden=!ref;
+  el('work').classList.toggle('reference',!!ref);
+  const holder=el('refGrid');
+  holder.replaceChildren();
+  if(!ref)return;
+  txt('refTitle','同号 XML 表 · '+ref.source_label);
+  txt('refCaption',ref.caption);
+  txt('refFoot',ref.footnotes?'表注　'+ref.footnotes:'');
+  const table=document.createElement('table');
+  const rows=Array.from({length:ref.rows},()=>table.insertRow());
+  for(const item of ref.cells){
+    const node=document.createElement(item.kind==='th'?'th':'td');
+    node.textContent=blank(item.text);
+    node.className='raw';
+    node.colSpan=item.colspan;
+    node.rowSpan=item.rowspan;
+    const notes=item.flags.map(f=>doc.reference_warnings[f]);
+    if(!item.text.trim())notes.push('空白不能按零处理');
+    if(notes.length)node.classList.add('caution');
+    node.title=['XML 第 '+(item.row+1)+' 行 · 第 '+(item.column+1)+' 列',...notes].join('。');
+    rows[item.row].append(node);
+  }
+  holder.append(table);
+  holder.scrollTop=holder.scrollLeft=0;
+}
+function displayGroup(g){
+  referenceGrid(g);
+  el('gaps').replaceChildren();
+  for(const box of g.gaps || []){
+    const area=document.createElement('i');
+    position(area,box);
+    el('gaps').append(area);
+  }
+  el('canvas').hidden=!g.png;
+  el('zoom').hidden=!g.png;
+  el('warning').hidden=!!g.png;
+  txt('warning',g.warning || '此表没有可显示的原图，请查看原始文件。');
+  el('scan').style.cursor=g.region?'auto':'crosshair';
+  el('scan').alt=g.region?'已定位但未拆格的原表区域':'原表局部，可点选带定位信息的单元格';
+  if(g.png)el('scan').src='data:image/png;base64,'+g.png;
+  else el('scan').removeAttribute('src');
+}
+el('scan').onload=marker;
+el('scan').onclick=e=>{
+  if(group.region)return;
+  const rect=el('scan').getBoundingClientRect();
+  const x=(e.clientX-rect.left)*group.size[0]/rect.width,y=(e.clientY-rect.top)*group.size[1]/rect.height;
+  const hits=group.cells.filter(({box:b})=>b && b[0]<=x && x<b[2] && b[1]<=y && y<b[3]);
+  if(!hits.length && group.gaps?.some(b=>b[0]<=x && x<b[2] && b[1]<=y && y<b[3])){
+    txt('hint','虚线框内有一次或多次识别未读出的印迹。请核对行、列、符号和单位，勿将其视为空白或零。');
+    return;
+  }
+  if(hits.length!==1){
+    txt('hint','这里没有唯一对应的格子，选择保持不变。请点击文字中间或用上一格、下一格。');
+    return;
+  }
+  const cell=hits[0],i=sequence.findIndex(it=>it.c===cell);
+  if(i===-1)filter(group.secondary?'extra':'all',cell);
+  else show(i);
+};
+el('zoom').onclick=()=>{
+  const full=el('canvas').classList.toggle('full');
+  txt('zoom',full?'适应宽度':'查看原尺寸');
+  marker();
+};
 """
 
 _XML_VIEW = r"""function marker(){}
+if(doc.jats){
+  document.title='表格复核 · 本地全文 XML';
+  txt('summary','全文 XML  ·  已拆格 '+doc.groups.length+' / '+doc.pages.length+' 张表  ·  '+tabs.all.length+' 个位置');
+  if(doc.partial)txt('status','部分结果 · 请查原文');
+  txt('articleTitle',[doc.jats.title,doc.jats.doi,doc.jats.pmcid,'文中标识尚未核验'].filter(Boolean).join(' · '));
+  el('articleTitle').hidden=false;
+  el('groups').setAttribute('aria-label','跳到指定表格');
+  el('all').firstChild.textContent='全部位置';
+  el('flag').title='所有需核对的位置，含缺格与上标';
+  el('more').querySelector('summary').textContent='原表目录与待检查项';
+  el('more').open=doc.partial;
+  txt('empty','全文 XML 中没有可列出的单元格，请参照下方目录回查原表。');
+  el('xmlPanel').hidden=false;
+  el('viewport').hidden=true;
+  el('zoom').hidden=true;
+}
+let lastHit=-1;
+const lookup=el('lookup');
+function resetLookup(){
+  lastHit=-1;
+  txt('found','');
+}
+function locate(){
+  const term=lookup.value.trim();
+  if(!term){txt('found','请输入整格文字');return;}
+  // Scan the existing cells on demand without indexing, converting or ranking values.
+  let count=0, first=-1, next=-1, ordinal=1;
+  for(let i=0;i<tabs.all.length;i++){
+    if(tabs.all[i].c.value?.trim()!==term)continue;
+    count++;
+    if(first<0)first=i;
+    if(i>lastHit && next<0){next=i;ordinal=count;}
+  }
+  if(!count){txt('found','非空单元格中未找到，请回查原表。');return;}
+  const hit=next<0?first:next;
+  if(sequence===tabs.all)show(hit);
+  else filter('all',tabs.all[hit].c);
+  lastHit=hit;
+  txt('found',ordinal+' / '+count+(count>1?' 处 · 再查下一处':' 处')+' · 请核对表头和单位');
+}
+lookup.oninput=resetLookup;
+lookup.onkeydown=e=>{
+  if(e.key==='Enter' && !e.shiftKey && !e.isComposing){e.preventDefault();locate();}
+};
+el('find').onclick=locate;
 let xmlButtons, xmlSelected;
-function xmlGrid(g){
+function displayGroup(g){
   const holder=el('xmlGrid'), table=document.createElement('table');
   txt('xmlCaption',g.caption);
   txt('xmlFoot',g.footnotes?'表注　'+g.footnotes:'');
@@ -763,35 +868,7 @@ function xmlPosition(g,c){
 }
 """
 
-_SCRIPT_END = r"""function referenceGrid(g){
-  const ref=g.region && g.native && doc.xml_comparison?.region_references.find(
-    item=>item.page===g.page && item.label===g.id);
-  el('reference').hidden=!ref;
-  el('work').classList.toggle('reference',!!ref);
-  const holder=el('refGrid');
-  holder.replaceChildren();
-  if(!ref)return;
-  txt('refTitle','同号 XML 表 · '+ref.source_label);
-  txt('refCaption',ref.caption);
-  txt('refFoot',ref.footnotes?'表注　'+ref.footnotes:'');
-  const table=document.createElement('table');
-  const rows=Array.from({length:ref.rows},()=>table.insertRow());
-  for(const item of ref.cells){
-    const node=document.createElement(item.kind==='th'?'th':'td');
-    node.textContent=blank(item.text);
-    node.className='raw';
-    node.colSpan=item.colspan;
-    node.rowSpan=item.rowspan;
-    const notes=item.flags.map(f=>doc.reference_warnings[f]);
-    if(!item.text.trim())notes.push('空白不能按零处理');
-    if(notes.length)node.classList.add('caution');
-    node.title=['XML 第 '+(item.row+1)+' 行 · 第 '+(item.column+1)+' 列',...notes].join('。');
-    rows[item.row].append(node);
-  }
-  holder.append(table);
-  holder.scrollTop=holder.scrollLeft=0;
-}
-function show(i){
+_SCRIPT_END = r"""function show(i){
   if(i<0 || i>=sequence.length)return;
   index=i;
   const {g,c}=sequence[i];
@@ -799,22 +876,7 @@ function show(i){
   headingBox=null;
   if(g!==group){
     group=g;
-    if(doc.jats)xmlGrid(g);
-    referenceGrid(g);
-    el('gaps').replaceChildren();
-    for(const box of g.gaps || []){
-      const area=document.createElement('i');
-      position(area,box);
-      el('gaps').append(area);
-    }
-    el('canvas').hidden=!g.png;
-    el('zoom').hidden=!g.png;
-    el('warning').hidden=!!g.png;
-    txt('warning',g.warning || '此表没有可显示的原图，请查看原始文件。');
-    el('scan').style.cursor=g.region?'auto':'crosshair';
-    el('scan').alt=g.region?'已定位但未拆格的原表区域':'原表局部，可点选带定位信息的单元格';
-    if(g.png)el('scan').src='data:image/png;base64,'+g.png;
-    else el('scan').removeAttribute('src');
+    displayGroup(g);
   }
   txt('idx',(i+1)+' / '+sequence.length);
   el('prev').disabled=i===0;
@@ -823,7 +885,8 @@ function show(i){
   txt('prev',g.region?'上一处':'上一格');
   txt('next',g.region?'下一处':'下一格');
   el('literal').hidden=!!g.region;
-  related(g,c);
+  if(doc.jats)resetLookup();
+  else related(g,c);
   if(g.region){
     txt('address','第 '+g.page+' 页　'+g.id);
     txt('paper','未拆格原表');
@@ -878,30 +941,7 @@ function show(i){
   if(doc.jats)xmlPosition(g,c);
   marker();
 }
-el('scan').onload=marker;
-el('scan').onclick=e=>{
-  if(group.region)return;
-  const rect=el('scan').getBoundingClientRect();
-  const x=(e.clientX-rect.left)*group.size[0]/rect.width,y=(e.clientY-rect.top)*group.size[1]/rect.height;
-  const hits=group.cells.filter(({box:b})=>b && b[0]<=x && x<b[2] && b[1]<=y && y<b[3]);
-  if(!hits.length && group.gaps?.some(b=>b[0]<=x && x<b[2] && b[1]<=y && y<b[3])){
-    txt('hint','虚线框内有一次或多次识别未读出的印迹。请核对行、列、符号和单位，勿将其视为空白或零。');
-    return;
-  }
-  if(hits.length!==1){
-    txt('hint','这里没有唯一对应的格子，选择保持不变。请点击文字中间或用上一格、下一格。');
-    return;
-  }
-  const cell=hits[0],i=sequence.findIndex(it=>it.c===cell);
-  if(i===-1)filter(group.secondary?'extra':'all',cell);
-  else show(i);
-};
 el('groups').onchange=e=>show(Number(e.target.value));
-el('zoom').onclick=()=>{
-  const full=el('canvas').classList.toggle('full');
-  txt('zoom',full?'适应宽度':'查看原尺寸');
-  marker();
-};
 el('prev').onclick=()=>show(index-1);
 el('next').onclick=()=>show(index+1);
 if(tabs.all.length || tabs.extra.length || tabs.areas.length){
@@ -909,7 +949,8 @@ if(tabs.all.length || tabs.extra.length || tabs.areas.length){
   filter(tabs.flag.length?'flag':tabs.all.length?'all':tabs.extra.length?'extra':'areas');
   window.addEventListener('resize',marker);
   document.addEventListener('keydown',e=>{
-    if(e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.tagName==='SELECT' || e.target===el('refGrid'))return;
+    if(e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.tagName==='SELECT' ||
+       e.target.tagName==='TEXTAREA' || e.target===el('refGrid'))return;
     if(e.key==='ArrowRight' || e.key==='ArrowLeft'){
       e.preventDefault();
       show(index+(e.key==='ArrowRight'?1:-1));
