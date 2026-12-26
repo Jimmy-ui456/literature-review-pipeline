@@ -44,7 +44,7 @@ _LABEL = re.compile(
     rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
 )
 _CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
-_OWNER_JOIN = r"\s*(?:[，,、&/]|与|及|和|或|(?i:\b(?:and|or|versus)\b))\s*"
+_OWNER_JOIN = r"\s*(?:[，,、&/]|与|及|和|或|\b(?i:and|or|versus)\b)\s*"
 # In "Model A, F1-score ..." the second token names a metric. Similarly,
 # "N = 50" starts a statistic, not a second model or group.
 _SHORT_NAME = r"(?!(?:F1|R[2²])(?!\d)|[NPR]\s*[=<>≤≥])[A-Z]\d{0,3}"
