@@ -116,6 +116,8 @@ python -m litsearch --topic pantothenate --source europepmc --out-dir outputs/pa
 
 人工审核者应阅读证据卡和原文，填写与该课题指纹和记录指纹匹配的审阅 JSON，再以 `--review-decisions` 重新运行。没有人工决定，或身份/PDF/证据条件不满足时，条目不会进入可用于综述的集合。
 
+核对数字时，从 `review_claim_checks.csv` 按结论编号查找证据卡、原句和读数。多个对象出现相同单位的读数时，可指定唯一的原文片段。参见[数值与归属](docs/PIPELINE_GUIDE.md#核对数值和归属)。
+
 ## EndNote、Mendeley、JabRef、NoteExpress 和 Zotero
 
 换库后担心搜不到原来的文献，可在“导回核对”勾选“同时核对摘要和书目关键词”。报告会标出哪些条目缺了内容或发生变化，便于回查原文件。想先看效果，可打开“导入练习”生成的指南，对照勾选前后的两份报告，无需打开个人文献库。

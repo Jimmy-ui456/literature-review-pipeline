@@ -74,6 +74,8 @@ py -m venv .venv
 | evidence_cards.json | 原文句子、来源种类、文本指纹、位置、PDF指纹及数值线索 |
 | review_decisions.template.json 或 review_decisions.part-*.template.json | 需要人填写的相关性和结论审核表，文件清单和各卷条数见 run_manifest.json 的 review_templates |
 | review_ready.json / review_materials.md | 通过身份、人工相关性判断和证据门禁的写作材料 |
+| review_claim_checks.csv | 按结论和证据卡逐条核对，含因数值或归属问题暂缓导出的记录 |
+| review_claims.csv | 已通过的结论，每条一行。用 claim_id 关联证据核对表 |
 | review_references.xml / .ris / .bib | 同一批人工审核通过的书目，分别适用于 EndNote、通用 RIS 软件和 JabRef。未审阅时均无条目 |
 | library_import_issues.csv | 用 `--from-library` 时跳过的书目序号和原因，仅在有问题时生成 |
 | library_sources.csv | 同轮多次使用 `--from-library` 时，各文件独有、与其他文件重叠和筛选保留的篇数 |
@@ -149,6 +151,28 @@ Europe PMC 的关联类型和可确认的关联 PMID 保存在 `identity_checks[
 提取版本 `1.2.1` 还保留了带空格的科学计数法、误差项和百分比写法，例如 `2.4e -3%`、`1.2 mg/L ± 0.2 mg/L` 和 `0.5 wt%`。定量检查也会识别部分统计量。遇到无法可靠分开的数字或单位，先回看原句和表头，再按原单位准确地写清含义。程序不会自动做单位换算，也不会凭相邻数字补出缺失的数值。
 
 人工同意也不能绕过身份冲突、失效证据或撤稿门禁。程序能够检验证据引用存在，不能替人证明一句结论在逻辑上必然由原文推出；专业阅读仍是必要环节。
+
+### 核对数值和归属
+
+在 `review_overview.html` 里打开“逐条核对结论与证据”。同一条结论可引用多张卡，`review_claim_checks.csv` 为每张卡保留一行。用 `claim_id` 查找同一条结论，用 `evidence_id` 回查原句。结论顺序改变不影响编号，修改内容、条件、归属或证据集合会生成新编号。编号和核对结果由程序重算，手填无效。
+
+把主读数分成 `context.value` 与 `context.unit`。例如 `82.1` 和 `%`，有误差时填写 `82.1 ± 0.2` 和 `%`。完整统计量和比例可填 `p < 0.01` 或 `20:1`。明确标注的无量纲指标，如 `F1 = 0.91 ± 0.02`，数值填 `0.91 ± 0.02`。这三种情况单位填 `not_applicable`。程序保留正负号、范围、比较符、单位大小写和原文位置。`matches_json` 的字符范围从原句第 0 个字符算起，不含结束位置。不得从另一张卡拼出研究对象或条件，也不自动换算。遇到不支持的写法，保留待复核状态，回查原文。
+
+对照以下合成示例。原句为 `Model A accuracy was 82.1% and model B accuracy was 92.1%.`，拟写 `Model A accuracy was 82.1%.`。即便读数正确，同一句的两个百分数也需要区分。可在定量结论中加入与 `context` 同级的 `attribution`，明确指出所引卡片中只出现一次的连续片段。下例的编号须换成该结论 `evidence_ids` 中的实际编号。
+
+```json
+{
+  "attribution": {
+    "evidence_id": "替换为证据卡编号",
+    "subject": "Model A",
+    "excerpt": "Model A accuracy was 82.1%"
+  }
+}
+```
+
+对象名须在结论与片段中都能找到。片段必须保留读数和必要条件，不能截断符号、数字或单位。若只写了“分别为”而对象与数据无法用原文片段区分，保留待核对，勿改写证据。可在 `context` 补充 `subject`、`group`、`model`、`dataset`、`split`、`condition`、`metric_name` 等原文字段。这些字段按字面比对，译名、对照是否适当、因果方向和数据可比性仍需逐项阅读。
+
+结论、结构化主读数或原句不对应时，`review_queue.csv` 会提示“核对数值归属”。同篇只要一项存在此类冲突，状态即为 `blocked_quantity`，该篇暂不进入写作材料和正式书目。其他篇仍可通过。修改人工决定副本后在新目录重跑。身份、材料、格式检查仍优先执行，尚未通过这些检查的记录不进入这个数值核对表。
 
 ## 边界与未完成能力
 
