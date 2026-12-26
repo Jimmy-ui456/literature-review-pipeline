@@ -40,8 +40,10 @@ _FORM = """
 <label><input id="quantitative" type="checkbox"> 要求定量论点</label></div>
 </fieldset>
 <div class="spread"><h3 id="selection">关联已审论点</h3>
-<input type="search" id="filter" placeholder="搜索题名、DOI 或论点" aria-label="查找可关联的论点"></div>
-<div id="candidates"></div><div class="spread" style="margin:14px 0 0">
+<input type="search" id="filter" placeholder="搜索题名、DOI、论点或编号" aria-label="查找可关联的论点"></div>
+<div id="candidates"></div>
+<button id="choice-more" type="button" aria-controls="candidates" hidden></button>
+<div class="spread" style="margin:14px 0 0">
 <span role="status" id="notice" class="hint"></span>
 <button class="solid" type="submit">下载下一版大纲</button></div>
 </form></dialog>
@@ -63,6 +65,13 @@ function changed(){
   $('notice').textContent='改动尚未下载。';
   $('edit-open').textContent='继续编辑 · 未下载';
 }
+const batchSize=60;
+let visible=batchSize;
+function resetChoices(){
+  visible=batchSize;
+  redrawChoices();
+  $('candidates').scrollTop=0;
+}
 function redrawChoices(){
   const box=$('candidates'), term=$('filter').value.toLowerCase().trim();
   box.replaceChildren();
@@ -72,11 +81,12 @@ function redrawChoices(){
   const list=choices.filter(c=>!assigned.has(c.id) && allowed(c)
     && [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)));
   list.sort((a,b)=>Number(hints.has(b.id))-Number(hints.has(a.id)));
-  const frozen=locked.includes(current.id);
-  $('selection').textContent='已关联 '+assigned.size+' 项'+(frozen?' · 上一版已锁定':'');
+  const frozen=locked.includes(current.id), full=assigned.size>=500;
+  $('selection').textContent='已关联 '+assigned.size+' 项'+
+    (frozen?' · 上一版已锁定':full?' · 已达上限，请先取消一项':'');
   function row(id){
     const c=lookup.get(id), el=document.createElement('label'), cb=document.createElement('input');
-    cb.type='checkbox'; cb.checked=assigned.has(id); cb.disabled=frozen;
+    cb.type='checkbox'; cb.checked=assigned.has(id); cb.disabled=frozen||(full&&!cb.checked);
     cb.addEventListener('change',()=>{
       const y=box.scrollTop;
       if(cb.checked) current.claims.push(id); else current.claims=current.claims.filter(k=>k!==id);
@@ -90,10 +100,18 @@ function redrawChoices(){
     meta.textContent=c?roles[c.role]+' · 来源 '+c.runs.join(', ')+' · '+c.title+' · '+c.doi+' · '+c.where:'';
     wrap.append(meta); el.append(cb,wrap); box.append(el);
   }
-  assigned.forEach(row); list.slice(0,60).forEach(c=>row(c.id));
+  assigned.forEach(row); list.slice(0,visible).forEach(c=>row(c.id));
   if(!list.length&&!assigned.size) box.textContent=choices.length?'没有符合条件的论点。请更换关键词或核对条件。':'尚无通过人工审核的论点，可以先规划问题和检索词。';
-  if(list.length>60) box.append('仅展示前 60 项，请搜索缩小范围。');
+  const more=$('choice-more');
+  more.hidden=list.length<=visible;
+  if(!more.hidden) more.textContent='再显示 '+Math.min(batchSize,list.length-visible)+' 项 · 已显示 '+visible+' / '+list.length+' 项待选论点';
 }
+$('choice-more').onclick=()=>{
+  const box=$('candidates'), start=box.scrollHeight;
+  visible+=batchSize;
+  redrawChoices();
+  box.scrollTop=start;
+};
 function show(point){
   current=point;
   $('point').replaceChildren();
@@ -107,7 +125,7 @@ function show(point){
   for (const key of ['section','question','min_papers','role']) $(key).value=point[key];
   for (const key of ['terms','dois']) $(key).value=point[key].join('\n');
   for (const key of ['pdf','quantitative']) $(key).checked=point[key];
-  $('filter').value=''; redrawChoices();
+  $('filter').value=''; resetChoices();
 }
 $('title').oninput=()=>{outline.title=$('title').value; changed()};
 $('fields').oninput=event=>{
@@ -115,9 +133,9 @@ $('fields').oninput=event=>{
   current[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):
     el.tagName==='TEXTAREA'?el.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):el.value;
   changed();
-  if(['role','pdf','quantitative'].includes(key)) redrawChoices();
+  if(['role','pdf','quantitative'].includes(key)) resetChoices();
 };
-$('filter').oninput=redrawChoices;
+$('filter').oninput=resetChoices;
 $('point').onchange=()=>show(points.find(p=>p.id===$('point').value));
 $('add').onclick=()=>{
   if(points.length>=500) return;

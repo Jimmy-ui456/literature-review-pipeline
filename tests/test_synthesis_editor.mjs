@@ -7,24 +7,33 @@ import { runInNewContext } from 'node:vm'
 const source = readFileSync(new URL('../litsearch/synthesis_editor.py', import.meta.url), 'utf8')
 const script = /_SCRIPT = r"""([\s\S]*?)"""/.exec(source)[1]
 
-function editor(ids, locked = []) {
+function editor(ids, locked = [], choices = [], assigned = []) {
   const points = ids.map(id => ({
     id, question: '问题 ' + id, section: '验证', role: 'any', min_papers: 1, claims: [], terms: [], dois: [],
   }))
+  points[0].claims = assigned
+  function element() {
+    return {
+      children: [], add() {}, focus() {}, showModal() {}, click() {},
+      addEventListener(name, fn) { this['on' + name] = fn },
+      append(...items) { this.children.push(...items) },
+      replaceChildren() { this.children = [] },
+    }
+  }
   const elements = new Map()
   function get(id) {
-    if (!elements.has(id)) elements.set(id, { id, add() {}, replaceChildren() {}, focus() {}, showModal() {} })
+    if (!elements.has(id)) elements.set(id, { id, ...element() })
     return elements.get(id)
   }
   get('data').textContent = JSON.stringify({
-    outline: { title: '机器学习', points }, choices: [], roles: { any: '不限' }, locked, suggested: {},
+    outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested: {},
   })
   const buttons = ids.map(edit => ({ dataset: { edit } }))
   const downloads = []
   runInNewContext(script, {
     document: {
       getElementById: get, querySelectorAll: () => buttons,
-      createElement: () => ({ click() {} }),
+      createElement: element,
     },
     window: { addEventListener() {} }, Option: class {}, confirm: () => true,
     Blob, URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:download' } }, setTimeout() {},
@@ -78,4 +87,83 @@ test('at 500 questions the user can remove one and add a fresh replacement', asy
   assert.equal(points.length, 500)
   assert.equal(new Set(points.map(p => p.id)).size, 500)
   assert.equal(points.some(p => p.id === 'q500'), false)
+})
+
+function sameTitleChoices(n) {
+  return Array.from({ length: n }, (_, i) => ({
+    id: (i + 1).toString(16).padStart(24, '0'), title: '相同题名', text: '相同表述',
+    doi: '10.1234/example', where: '第 ' + (i + 1) + ' 页', role: 'primary', runs: [1], pdf: i % 2 === 0,
+  }))
+}
+
+test('browse past 60 matching claims without changing links or forgetting the expanded view', async () => {
+  const choices = sameTitleChoices(121)
+  const e = editor(['q1', 'q2'], [], choices)
+  e.open('q1')
+  const box = e.get('candidates'), more = e.get('choice-more')
+  assert.equal(box.children.length, 60)
+  assert.equal(more.hidden, false)
+  more.onclick()
+  assert.equal(box.children.length, 120)
+  more.onclick()
+  assert.equal(box.children.length, 121)
+  assert.equal(more.hidden, true)
+  assert.deepEqual((await e.download())[0].claims, [])
+  const last = box.children.at(-1).children[0]
+  last.checked = true
+  last.onchange()
+  assert.equal(box.children.length, 121)
+  assert.equal(box.children[0].children[0].checked, true)
+  assert.deepEqual((await e.download())[0].claims, [choices.at(-1).id])
+  e.open('q2')
+  assert.equal(box.children.length, 60)
+  more.onclick()
+  const pdf = e.get('pdf')
+  pdf.type = 'checkbox'
+  pdf.checked = true
+  e.get('fields').oninput({ target: pdf })
+  assert.equal(box.children.length, 60)
+  more.onclick()
+  assert.equal(box.children.length, 61)
+  assert.equal(more.hidden, true)
+})
+
+test('new filters reset the window and never expose held choices or unlock a point', () => {
+  const choices = sameTitleChoices(125)
+  choices[0].caution = '需要核对'
+  const e = editor(['q1', 'q2'], ['q1'], choices, [choices[1].id])
+  e.open('q1')
+  const box = e.get('candidates'), more = e.get('choice-more'), filter = e.get('filter')
+  more.onclick()
+  assert.equal(box.children.length, 121)
+  filter.value = '相同题名'
+  filter.oninput()
+  assert.equal(box.children.length, 61)
+  more.onclick()
+  more.onclick()
+  assert.equal(box.children.length, 124)
+  assert.equal(box.children[0].children[0].checked, true)
+  assert.ok(box.children.every(row => row.children[0].disabled))
+  filter.value = choices[124].id
+  filter.oninput()
+  assert.equal(box.children.length, 2)
+  assert.equal(more.hidden, true)
+  assert.ok(box.children.every(row => row.children[0].disabled))
+})
+
+test('at 500 links the user can remove one and select a replacement', async () => {
+  const choices = sameTitleChoices(501)
+  const e = editor(['q1'], [], choices, choices.slice(0, 500).map(c => c.id))
+  e.open('q1')
+  const box = e.get('candidates')
+  assert.equal(box.children[500].children[0].disabled, true)
+  const first = box.children[0].children[0]
+  assert.equal(first.disabled, false)
+  first.checked = false
+  first.onchange()
+  const replacement = box.children.at(-1).children[0]
+  assert.equal(replacement.disabled, false)
+  replacement.checked = true
+  replacement.onchange()
+  assert.deepEqual((await e.download())[0].claims, choices.slice(1).map(c => c.id))
 })
