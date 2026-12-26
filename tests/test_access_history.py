@@ -375,6 +375,39 @@ class HistoryTests(ReadingLists):
             self.assertEqual((matched.state, matched.reason, matched.files), (state, reason, ()))
         self.assertFalse(access_history.skip_existing_pdfs(self.catalog, self.directory).skip)
 
+    def test_contradictory_success_cannot_hide_an_article_or_pdf_notice(self):
+        for place in ("article", "pdf"):
+            folder = self._pdf_variant(place, {"status": "matched_pending_review"}, raw=b"%PDF-ok")
+            path = folder / "paper-0002" / "access.json"
+            index = folder / "summary.json"
+            manifest, data = json.loads(index.read_bytes()), json.loads(path.read_bytes())
+            row = manifest["items"][0]
+            for record in (row, data):
+                target = record if place == "article" else record["pdf"]
+                target["reason"] = "retracted"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            row["receipt_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            index.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.subTest(place=place):
+                status = access_history.inspect(self.catalog, folder)
+                self.assertEqual(status.alerts, {2})
+                self.assertFalse(status.published)
+                self.assertFalse(access_history.skip_existing_pdfs(self.catalog, folder).other_pdf)
+
+    def test_unexpected_doi_spelling_cannot_silently_hide_a_cross_batch_row(self):
+        inventory = json.loads(self.original)
+        inventory["items"][0]["doi"] = "https://doi.org/" + inventory["items"][0]["doi"]
+        self.index.write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            access_history.matching_items({}, self.directory)
+
+    def test_delayed_matching_binds_the_summary_and_rechecks_the_directory(self):
+        index = access_history.reading_list(self.directory)
+        self.assertEqual(index.sha256, hashlib.sha256(self.original).hexdigest())
+        with patch.object(access_history, "_redirected", side_effect=lambda path: path == self.directory):
+            with self.assertRaises(ValueError):
+                access_history.matching_items({}, index)
+
     def test_cross_batch_never_imports_files_into_history_or_follows_links(self):
         past = self._pdf_variant("past", {"status": "matched_pending_review"}, raw=b"%PDF-checked")
         cross = access_history.skip_existing_pdfs(self.catalog, past)
