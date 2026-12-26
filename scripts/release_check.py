@@ -7,7 +7,13 @@ DEFAULT_CONFIG = "release_allowlist.json"
 DSH_FILES = ("package.json", "dsh/host.js", "dsh/client.js", "dsh/cordis.patch.yml",
              "locale/en.json", "locale/zh.json", "dsh/icon.svg", "dsh/guide.md", "dsh/guide.zh.md")
 DSH_SKILLS = ("literature-research", "paper-data-extraction", "word-zotero-citations")
+SYNTHESIS_GUIDE = "skills/literature-research/references/synthesis.md"
+SYNTHESIS_FILES = ("litsearch/synthesis.py", "litsearch/synthesis_plan.py", "litsearch/synthesis_sources.py",
+                   "litsearch/synthesis_coverage.py",
+                   "litsearch/synthesis_draft.py", "litsearch/synthesis_export.py",
+                   "litsearch/synthesis_report.py", "litsearch/synthesis_editor.py")
 DSH_REQUIRED = {*DSH_FILES, "LICENSE", "README.md", "pyproject.toml", "docs/DEEPSEEK_HARNESS.md",
+                *SYNTHESIS_FILES, SYNTHESIS_GUIDE,
                 "scripts/dsh_run.py", "litsearch/__init__.py", "litsearch_zotero/__init__.py",
                 "litsearch/cli.py", "litsearch/document_parse.py", "litsearch/discovery.py",
                 "litsearch/discovery_bridge.py", "litsearch/service_probe.py", "litsearch/engineering.py",
@@ -251,7 +257,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
     for req in ("litsearch/profiles/pantothenate.json","litsearch/profiles/lysine.json","litsearch/profiles/glutathione.json"):
         expected=req if kind=="wheel" else "d_pan_literature_pipeline-3.0.0/"+req
         if expected not in files: findings.append({"path":expected,"rule":"required_member_missing"})
-    required_modules=("litsearch/__init__.py","litsearch/cli.py","litsearch/core.py",
+    required_modules=(*SYNTHESIS_FILES, "litsearch/__init__.py","litsearch/cli.py","litsearch/core.py",
                       "litsearch/document_source.py", "litsearch/evidence_audit.py",
                       "litsearch/engineering.py", "litsearch/legacy.py",
     "litsearch/article_ids.py", "litsearch/source_notices.py", "litsearch/batch_notices.py",
@@ -293,7 +299,8 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         for name in ("scripts/benchmark_tables.py", "scripts/two_column_pages.py", "scripts/chinese_pages.py",
                      "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
                      "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
-                     "docs/REVIEW_QUICKSTART.md", "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
+                     "docs/REVIEW_QUICKSTART.md", "docs/SYNTHESIS.md", SYNTHESIS_GUIDE,
+                     "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
                      "Public-Search.cmd",
                      "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
                      "docs/DEEPSEEK_HARNESS.md", "tests/test_dsh_plugin.mjs", *DSH_FILES):
@@ -320,6 +327,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
         package, constraints=requirement.split(">=",1); expected=(">="+constraints.split(",")[0], "<"+constraints.split(",")[1][1:])
         if not any(dependency_contract(line, package, expected) for line in normalized): findings.append({"path":str(metadata_name),"rule":"required_dependency_constraint_missing","detail":requirement})
     optional = {
+        "writing": {"python-docx": (">=1.1", "<2")},
         "bibtex": {"bibtexparser": (">=2.1", "<3"), "pylatexenc": (">=2.10", "<3")},
         "citations": {"lxml": (">=5", "<7")},
         "tables": {"pdfplumber": (">=0.11", "<0.12")},
@@ -347,6 +355,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
                   if kind == "wheel" else "d_pan_literature_pipeline-3.0.0/d_pan_literature_pipeline.egg-info/entry_points.txt")
     expected_entries = {
         "literature-search": "litsearch.cli:main",
+        "literature-synthesis": "litsearch.synthesis:main",
         "engineering-review": "litsearch.engineering:main",
         "literature-library": "litsearch.library_assistant:main",
         "literature-public-search": "litsearch.search_assistant:main",

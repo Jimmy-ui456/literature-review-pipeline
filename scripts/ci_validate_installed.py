@@ -88,7 +88,7 @@ def main() -> int:
         # Execute the installed launchers themselves. A module import can pass
         # even if pip did not install a command or its entry point is broken.
         scripts = Path(sysconfig.get_path("scripts"))
-        commands = ("literature-search", "engineering-review", "literature-library",
+        commands = ("literature-search", "literature-synthesis", "engineering-review", "literature-library",
                     "literature-public-search", "literature-open-access",
                     "literature-library-check", "literature-service-probe", "literature-discover",
                     "literature-parse", "literature-parse-remote", "literature-evidence-audit",
@@ -118,7 +118,7 @@ def main() -> int:
         print(f"Installed commands passed: {len(commands)}")
 
         for module in ("service_probe", "discovery", "discovery_bridge", "document_parse",
-                       "document_source", "screening_benchmark", "reading_groups", "library_check"):
+                       "document_source", "screening_benchmark", "reading_groups", "library_check", "synthesis"):
             run([sys.executable, "-m", "litsearch." + module, "--help"], cwd=fixture, env=env)
         for module in ("dynamic_citations", "word_plugin"):
             run([sys.executable, "-m", "litsearch_zotero." + module, "--help"], cwd=fixture, env=env)
@@ -206,6 +206,14 @@ def main() -> int:
                 or grouped["check_retained"] != 1):
             raise SystemExit("Installed reading order did not separate notices from unretained hits")
         print("Installed reading groups passed")
+        prepared = fixture / "writing"
+        run([sys.executable, "-m", "litsearch.synthesis", "--run", str(screened),
+             "--out-dir", str(prepared)], cwd=fixture, env=env)
+        report = json.loads((prepared / "synthesis_manifest.json").read_bytes())
+        if (report["summary"]["exported_points"] or not report["search"] or
+                not (prepared / "index.html").is_file() or (prepared / "manuscript.md").exists()):
+            raise SystemExit("Installed synthesis must keep unreviewed candidates out of the draft")
+        print("Installed synthesis passed")
         reference = fixture / "independent.enw"
         reference.write_text("%0 Journal Article\n%T First\n%R 10.1234/ONE\n\n"
                              "%0 Journal Article\n%T Second\n%R 10.1234/other\n\n"

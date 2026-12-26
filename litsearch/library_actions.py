@@ -56,6 +56,21 @@ def _screen_folder(value: str) -> Path:
     raise ValueError("请选择一次已完成的检索或初筛结果文件夹。")
 
 
+def synthesize(results: tuple[str, ...], parent: str, *, title: str = "", outline: str = "",
+               previous: str = "", draft: str = "", lock: str = "", unlock: str = "") -> Result:
+    """Use the same checks as the CLI, including for a blank, planning-only outline."""
+    from .synthesis import prepare
+
+    target = _output_parent(parent) / (datetime.now().strftime("synthesis-%Y%m%d-%H%M%S-") + secrets.token_hex(4))
+    counts = prepare(target, runs=tuple(_screen_folder(p) for p in results),
+                     title="" if outline or previous else title.strip(),
+                     outline_file=Path(outline) if outline else None, previous=Path(previous) if previous else None,
+                     draft=Path(draft) if draft else None, lock=tuple(lock.split()), unlock=tuple(unlock.split()))
+    message = (f'共 {counts["points"]} 个问题，{counts["gaps"]} 个需补证据，'
+               f'{counts["exported_points"]} 个已列入核对稿。打开报告可调整大纲和关联。')
+    return Result(message, target / "index.html", counts["exported_points"] < counts["points"])
+
+
 def group_reading(folder: str, text: str, parent: str) -> Result:
     from .reading_groups import prepare, write_groups
 

@@ -28,10 +28,13 @@
 | 调用 | 示例 |
 | --- | --- |
 | `/literature-research` | 为 photonic crystal fiber 只生成离线检索计划，返回计划文件位置。 |
+| `/literature-research` | 用本地筛选结果规划综述，列出各节可回查的原句、尚待核验的文献和要补查的问题。 |
 | `/paper-data-extraction` | 提取附件第 3 页表格，保留单位、脚注和页码，生成复核表。 |
 | `/word-zotero-citations` | 离线扫描这份 Word 文稿中的 DOI 引用，保留原稿。 |
 
 第一个例子成功时，`discovery.json` 的状态为 `offline_plan`。生成计划不访问文献数据库，Harness 对话本身仍会使用所选模型。
+
+编排用 `litsearch.synthesis`，默认不联网。打开生成的 `index.html`，调整问题并选择已审论点，下载下一版大纲再生成。工作稿改写需作者核对，原审核结果保持不变。生成 Word 核对稿时在所选 Python 环境安装 `python-docx>=1.1,<2`，无需启动 Word 或 Zotero。
 
 ## Python 与可选功能
 
