@@ -34,6 +34,26 @@ class SynthesisTests(unittest.TestCase):
             kwargs.setdefault("outline_file", self.spec)
         return synthesis.prepare(target or self.out, **kwargs)
 
+    def test_tex_doi_breaks_keep_long_identifiers_visible_and_hyphens_literal(self):
+        doi = "10.1234/" + "x" * 15 + "-cohort--a" + "w" * 114
+        run = fixture(self.root / "long", doi=doi)
+        plan = save(self.root / "long.json", outline(*load_catalog([run]).claims))
+        self.make(runs=(run,), outline_file=plan)
+        tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")
+        self.assertIn(r"\raggedright", tex.split(r"\begin{thebibliography}")[1])
+        entry, = [line for line in tex.splitlines() if line.startswith(r"\bibitem{")]
+        self.assertIn(r"\mbox{10.1234/", entry)
+        rendered = entry[entry.index(r"\mbox{10.1234/"):]
+        parts = rendered.split(r"\allowbreak{}")
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(s.startswith(r"\mbox{") and s.endswith("}") for s in parts))
+        chunks = [s.removeprefix(r"\mbox{").removesuffix("}").replace("-{}", "-") for s in parts]
+        self.assertTrue(all(0 < len(c) <= 34 and not c.endswith("-") for c in chunks))
+        self.assertNotIn("--", rendered)
+        self.assertEqual("".join(chunks), doi)
+        self.assertIn(doi, (self.out / "manuscript.md").read_text(encoding="utf-8"))
+        self.assertIn(doi, (self.out / "cited.bib").read_text(encoding="utf-8"))
+
     def test_tex_checks_both_cjk_fonts_and_keeps_the_ctex_fallback(self):
         self.make()
         tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")
@@ -58,6 +78,7 @@ class SynthesisTests(unittest.TestCase):
         tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")
         self.assertEqual(tex.count(r"\cite{"), 2)
         self.assertEqual(tex.count(r"\bibitem{"), 1)
+        self.assertIn(r"\mbox{10.1234/synthetic-validation}", tex)
         self.assertIn(r"82.1\%", tex)
         if summary["word"]:
             from litsearch_zotero.dynamic_citations import scan
