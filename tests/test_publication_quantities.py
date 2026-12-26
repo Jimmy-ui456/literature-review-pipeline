@@ -31,7 +31,7 @@ def make_review(text: str, *, kind: str = "qualitative", context: dict | None = 
         title="Synthetic quantity gate fixture",
         doi="10.1234/synthetic-quantity-fixture",
         identity_status="verified",
-        verified_abstract="Synthetic test evidence only; not a scientific finding.",
+        verified_abstract=f"Synthetic test evidence only — {text}",
     )
     record.relevance_status = "direct_candidate"
     build_evidence_cards(record, topic)

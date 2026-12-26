@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ("word-zotero-citations", "literature-research", "paper-data-extraction")
 MODULES = {
     "word-zotero-citations": ("litsearch_zotero.dynamic_citations", "lxml.etree"),
-    "literature-research": ("litsearch", "litsearch.discovery", "litsearch.discovery_bridge"),
+    "literature-research": ("litsearch", "litsearch.discovery", "litsearch.discovery_bridge", "litsearch.synthesis"),
     "paper-data-extraction": ("litsearch.document_parse",),
 }
 
@@ -89,7 +89,8 @@ def skill_files_for_update(folder: Path) -> list[Path]:
 def install_skills(source: Path, destination: Path, python: Path, *,
                    skills: tuple[str, ...] = SKILLS, update: bool = False) -> list[Path]:
     source = source.resolve()
-    python = python.resolve()
+    # Resolving a venv symlink would bind the skill to the base interpreter.
+    python = python.absolute()
     if not python.is_file():
         raise ValueError("Python interpreter does not exist")
     validate_selection(skills)
@@ -192,7 +193,7 @@ def main(argv=None) -> int:
     parser.add_argument("--update", action="store_true", help="Update unchanged managed skills, retaining backups")
     args = parser.parse_args(argv)
     try:
-        python = args.python.resolve()
+        python = args.python.absolute()
         skills = tuple(args.skill) if args.skill else SKILLS
         check_runtime(python, skills)
         installed = install_skills(ROOT / "skills", args.destination, python, skills=skills, update=args.update)

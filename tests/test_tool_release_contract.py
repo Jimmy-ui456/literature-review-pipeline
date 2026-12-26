@@ -34,6 +34,9 @@ class InstalledExitTests(unittest.TestCase):
 
 
 MODULES = (
+    "litsearch/synthesis.py", "litsearch/synthesis_plan.py", "litsearch/synthesis_sources.py",
+    "litsearch/synthesis_draft.py", "litsearch/synthesis_export.py", "litsearch/synthesis_report.py",
+    "litsearch/synthesis_editor.py",
     "litsearch/__init__.py", "litsearch/cli.py", "litsearch/core.py",
     "litsearch/document_source.py", "litsearch/evidence_audit.py",
     "litsearch/legacy.py", "litsearch/engineering.py",
@@ -52,8 +55,8 @@ MODULES = (
     "litsearch/evidence_diff.py",
     "litsearch/review_overview.py", "litsearch/screening_sheet.py", "litsearch/screening_report.py",
     "litsearch/reading_groups.py",
-    "litsearch/evidence.py",
-    "litsearch/quantities.py", "litsearch/pdf_notation.py",
+    "litsearch/evidence.py", "litsearch/claim_checks.py",
+    "litsearch/quantities.py", "litsearch/citation_numbers.py", "litsearch/pdf_notation.py",
     "litsearch/reference_export.py", "litsearch/library_import.py", "litsearch/library_check.py",
     "litsearch/pubmed_text.py",
     "litsearch/endnote_citations.py", "litsearch/library_assistant.py", "litsearch/library_actions.py",
@@ -71,6 +74,7 @@ MODULES = (
 )
 ENTRIES = """[console_scripts]
 literature-search = litsearch.cli:main
+literature-synthesis = litsearch.synthesis:main
 engineering-review = litsearch.engineering:main
 literature-evidence-audit = litsearch.evidence_audit:main
 literature-library = litsearch.library_assistant:main
@@ -89,6 +93,7 @@ Name: d-pan-literature-pipeline
 Version: 3.0.0
 Requires-Dist: openpyxl<4,>=3.1
 Requires-Dist: pypdf<7,>=5
+Requires-Dist: python-docx<2,>=1.1; extra == "writing"
 Requires-Dist: bibtexparser<3,>=2.1; extra == "bibtex"
 Requires-Dist: pylatexenc<3,>=2.10; extra == "bibtex"
 Requires-Dist: lxml<7,>=5; extra == "citations"
@@ -120,7 +125,8 @@ class ToolReleaseContractTests(unittest.TestCase):
             for item in ("scripts/benchmark_tables.py", "scripts/two_column_pages.py", "scripts/chinese_pages.py",
                          "scripts/benchmark_screening.py", "docs/SCREENING_VALIDATION.md",
                          "scripts/run_reference_demo.py", "docs/REFERENCE_MANAGERS.md",
-                         "docs/REVIEW_QUICKSTART.md", "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
+                         "docs/REVIEW_QUICKSTART.md", "docs/SYNTHESIS.md", "skills/literature-research/references/synthesis.md",
+                         "Sync-DeepSeek.cmd", "Library-Assistant.cmd", "scripts/install_skills.py",
                          "Public-Search.cmd",
                          "scripts/sync_deepseek.py", "scripts/dsh_plugin.py", "scripts/dsh_run.py",
                          "docs/DEEPSEEK_HARNESS.md", "tests/test_dsh_plugin.mjs", *DSH_FILES):
@@ -214,8 +220,20 @@ class ToolReleaseContractTests(unittest.TestCase):
         report = self.inspect(metadata=metadata)
         self.assertIn("optional_dependency_missing", {x["rule"] for x in report["findings"]})
 
+    def test_synthesis_requires_its_imports_skill_guide_and_word_extra(self):
+        for kind, item in (("wheel", "litsearch/synthesis_editor.py"),
+                           ("wheel", "litsearch/synthesis_sources.py"),
+                           ("sdist", "skills/literature-research/references/synthesis.md"),
+                           ("sdist", "docs/SYNTHESIS.md")):
+            with self.subTest(item=item):
+                report = self.inspect(omitted=item, kind=kind)
+                self.assertIn("required_member_missing", {r["rule"] for r in report["findings"]})
+        report = self.inspect(metadata="\n".join(row for row in METADATA.splitlines() if "python-docx" not in row))
+        self.assertIn("optional_dependency_missing", {r["rule"] for r in report["findings"]})
+
     def test_library_check_requires_its_entry_point_and_bibtex_reader(self):
         for entry in ("literature-library-check = litsearch.library_check:main",
+                      "literature-synthesis = litsearch.synthesis:main",
                       "literature-public-search = litsearch.search_assistant:main",
                       "literature-open-access = litsearch.open_access:main",
                       "literature-library = litsearch.library_assistant:main"):

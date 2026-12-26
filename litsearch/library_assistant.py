@@ -10,7 +10,7 @@ from pathlib import Path
 from .document_parse import IMAGE_SUFFIXES
 from .jats_tables import JATS_SUFFIXES
 from .library_actions import (TableSelection, assess, check, coverage, group_reading, practice, preview_table,
-                              review_table, screen)
+                              review_table, screen, synthesize)
 from .library_import import LIBRARY_SUFFIXES
 
 _FILE_TYPES = [("书目文件", " ".join("*" + ext for ext in LIBRARY_SUFFIXES)), ("所有文件", "*")]
@@ -75,6 +75,7 @@ class LibraryWindow:
         known = self._tab(tk, ttk, "检索查漏", padding)
         sampling = self._tab(tk, ttk, "抽样评测", padding)
         groups = self._tab(tk, ttk, "按词分组", padding)
+        writing = self._tab(tk, ttk, "综述编排", padding)
         self.tabs.enable_traversal()
         self._screen_panel(local, tk, ttk)
         self._check_panel(compare, tk, ttk)
@@ -83,6 +84,7 @@ class LibraryWindow:
         self._coverage_panel(known, ttk)
         self._sampling_panel(sampling, tk, ttk)
         self._groups_panel(groups, tk, ttk)
+        self._synthesis_panel(writing, ttk)
 
         footer = ttk.Frame(root, padding=(22, 8, 22, 8 if self.compact else 16))
         footer.pack(side="bottom", fill="x", padx=24, pady=(0, 8 if self.compact else 18))
@@ -246,44 +248,48 @@ class LibraryWindow:
         ttk.Label(panel, text="选择检索或初筛的结果文件夹。只查一次，第二次留空。",
                   style="Hint.TLabel").pack(anchor="w")
 
-    def _sampling_panel(self, panel, tk, ttk):
+    def _result_picker(self, panel, ttk, prompt):
         from tkinter import filedialog
 
-        self.sample_runs = []
+        runs = []
         heading = ttk.Frame(panel)
         heading.pack(fill="x")
-        self.sample_count = ttk.Label(heading, text="添加检索或初筛结果", style="Head.TLabel")
-        self.sample_count.pack(side="left")
+        count = ttk.Label(heading, text=prompt, style="Head.TLabel")
+        count.pack(side="left")
 
         def update(add):
             if add:
                 folder = filedialog.askdirectory(parent=self.root, title="选择一次检索或初筛结果", mustexist=True)
                 if not folder:
                     return
-                self.sample_runs = list(dict.fromkeys([*self.sample_runs, Path(folder)]))
+                runs[:] = list(dict.fromkeys([*runs, Path(folder)]))
             else:
-                selected = set(self.sample_items.selection())
-                self.sample_runs = [p for i, p in enumerate(self.sample_runs) if str(i) not in selected]
-            self.sample_items.delete(*self.sample_items.get_children())
-            for i, path in enumerate(self.sample_runs):
-                self.sample_items.insert("", "end", iid=str(i), values=(path.name, path.parent.name or str(path.parent)))
-            if self.sample_runs:
-                self.sample_items.see(str(len(self.sample_runs) - 1))
-            self.sample_count.configure(text=f"已选 {len(self.sample_runs)} 份结果" if self.sample_runs else "添加检索或初筛结果")
+                selected = set(items.selection())
+                runs[:] = [p for i, p in enumerate(runs) if str(i) not in selected]
+            items.delete(*items.get_children())
+            for i, path in enumerate(runs):
+                items.insert("", "end", iid=str(i), values=(path.name, path.parent.name or str(path.parent)))
+            if runs:
+                items.see(str(len(runs) - 1))
+            count.configure(text=f"已选 {len(runs)} 份结果" if runs else prompt)
             self._reset()
 
         self._button(heading, ttk, "添加结果目录", lambda: update(True)).pack(side="right")
         self._button(heading, ttk, "移除选中", lambda: update(False)).pack(side="right", padx=8)
         files = ttk.Frame(panel)
-        self.sample_items = ttk.Treeview(files, columns=("name", "dir"), show="" if self.compact else "headings",
-                                         height=2 if self.compact else 3)
+        items = ttk.Treeview(files, columns=("name", "dir"), show="" if self.compact else "headings",
+                             height=2 if self.compact else 3)
         for key, label in (("name", "结果文件夹"), ("dir", "所在位置")):
-            self.sample_items.heading(key, text=label, anchor="w")
-            self.sample_items.column(key, width=300, anchor="w")
-        bar = ttk.Scrollbar(files, orient="vertical", command=self.sample_items.yview)
-        self.sample_items.configure(yscrollcommand=bar.set)
+            items.heading(key, text=label, anchor="w")
+            items.column(key, width=300, anchor="w")
+        bar = ttk.Scrollbar(files, orient="vertical", command=items.yview)
+        items.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
-        self.sample_items.pack(side="left", fill="both", expand=True)
+        items.pack(side="left", fill="both", expand=True)
+        return runs, files
+
+    def _sampling_panel(self, panel, tk, ttk):
+        self.sample_runs, files = self._result_picker(panel, ttk, "添加检索或初筛结果")
         settings = ttk.Frame(panel)
         settings.pack(side="bottom", fill="x")
         files.pack(fill="both", expand=True, pady=(5, 6))
@@ -302,6 +308,33 @@ class LibraryWindow:
         if not self.compact:
             ttk.Label(settings, text="首次留空，先生成表格。填好第一列再选表格看结果。",
                       style="Hint.TLabel").pack(anchor="w")
+
+    def _synthesis_panel(self, panel, ttk):
+        self.writing_runs, files = self._result_picker(panel, ttk, "添加审核结果，或先填题目")
+        files.pack(fill="both", expand=True, pady=(4, 6))
+        row = ttk.Frame(panel)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="首次规划题目", width=15, style="Head.TLabel").pack(side="left")
+        self.writing_title = ttk.Entry(row)
+        self.writing_title.pack(side="left", fill="x", expand=True)
+        self.writing_title.bind("<KeyRelease>", lambda event: self._reset())
+        self.controls.append(self.writing_title)
+        self.writing_outline = self._picker(panel, ttk, "编辑后的大纲", filetypes=[("大纲", "*.json")], clear_label="清空")
+        self.writing_previous = self._picker(panel, ttk, "上一版编排目录", folder=True, clear_label="清空")
+        self.writing_draft = self._picker(panel, ttk, "工作稿副本", filetypes=[("工作稿", "*.txt")], clear_label="清空")
+        row = ttk.Frame(panel)
+        row.pack(fill="x")
+        for label, name in (("锁定问题编号", "writing_lock"), ("解锁编号", "writing_unlock")):
+            ttk.Label(row, text=label, style="Head.TLabel").pack(side="left", padx=(0, 6))
+            entry = ttk.Entry(row, width=12)
+            entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            entry.bind("<KeyRelease>", lambda event: self._reset())
+            self.controls.append(entry)
+            setattr(self, name, entry)
+        if not self.compact:
+            ttk.Label(panel, text="首次可只填题目。继续时请重新添加所用审核结果，并选上一版目录。\n"
+                      "人工核对后可锁定未变的问题，多个编号用空格分开。",
+                      style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
 
     def _groups_panel(self, panel, tk, ttk):
         if not self.compact:
@@ -499,8 +532,9 @@ class LibraryWindow:
         self.tracing = index == 4
         self.assessing = index == 5
         self.grouping = index == 6
+        self.writing = index == 7
         self.start.configure(text=("开始初筛", "核对书目", "生成练习文件", "生成复核报告",
-                                   "检查遗漏", "生成盲评表", "生成分组清单")[index])
+                                   "检查遗漏", "生成盲评表", "生成分组清单", "生成编排报告")[index])
         self.open.configure(text="查看指南" if self.practicing else "查看报告")
         self.save_hint.configure(text="报告含原文片段和数据，请选择可信位置。每次新建文件夹。" if self.reviewing
                                  else "每次新建一个结果文件夹，原文件保留。")
@@ -524,6 +558,10 @@ class LibraryWindow:
             hint = "仅比较编号唯一配对的记录，报告不列摘要和标签原文。"
         if self.practicing:
             hint = "只生成示例文件，不读取已选书目。虚构条目请勿引用。"
+        elif self.writing:
+            hint = ("继续时重新选来源，多个锁定或解锁编号用空格分隔。" if self.compact else
+                    "只关联人工审核通过的论点。新大纲和工作稿均可留空，检索计划不会联网。")
+            self.save_hint.configure(text="报告可能含原文和工作稿，请选择可信位置。每次新建文件夹。")
         elif self.grouping:
             hint = "只查已有题名和摘要。保留原候选，另列未保留的线索。"
         elif self.assessing:
@@ -599,6 +637,12 @@ class LibraryWindow:
         if self.practicing:
             self.status.configure(text="正在生成示例和练习报告…")
             self.job = self.worker.submit(practice, parent)
+        elif self.writing:
+            self.status.configure(text="正在检查论点、原句和工作稿…")
+            self.job = self.worker.submit(synthesize, tuple(map(str, self.writing_runs)), parent,
+                                          title=self.writing_title.get(), outline=self.writing_outline.get(),
+                                          previous=self.writing_previous.get(), draft=self.writing_draft.get(),
+                                          lock=self.writing_lock.get(), unlock=self.writing_unlock.get())
         elif self.grouping:
             self.status.configure(text="正在本机核对原候选并按词分组…")
             self.job = self.worker.submit(group_reading, self.groups_folder.get(),
@@ -702,7 +746,7 @@ class LibraryWindow:
 
 
 def main(argv=None) -> int:
-    argparse.ArgumentParser(description="打开文献库助手，在本机初筛、核对书目、练习导入、复核表格、查漏或抽样评测。").parse_args(argv)
+    argparse.ArgumentParser(description="打开文献库助手，在本机初筛、核对书目、练习导入、复核表格、查漏、抽样评测或综述编排。").parse_args(argv)
     try:
         import tkinter as tk
     except ImportError:

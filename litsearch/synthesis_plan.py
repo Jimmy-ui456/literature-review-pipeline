@@ -1,0 +1,268 @@
+"""Question-level requirements, explicit assignments and bounded search plans."""
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from .core import keyword_hits, norm_doi
+from .discovery import Budgets, _KEYWORD_SOURCES, build_plan, validate_seeds
+from .review_queue import _STEPS
+from .synthesis_sources import REVIEW_HOLDS, Catalog, Claim, Lead
+from .topics import keyword_topic, validate_aliases
+
+ROLES = {"any": "不限用途", "primary": "原始研究", "background": "背景", "method": "方法"}
+POINT_ID = r"[a-zA-Z][a-zA-Z0-9_-]{0,39}"
+CLAIM_ID = r"[a-f0-9]{24}"
+
+
+def initial_outline(catalog: Catalog, title: str = "", terms: list[str] | None = None) -> dict:
+    if not catalog.topics and not (title or terms):
+        raise ValueError("请提供检索结果、既有大纲，或填写题目或检索词开始规划")
+    if not terms and catalog.topics:
+        # An engineering profile may include names unsuitable for literal search.
+        terms = []
+        for name in catalog.topics[0].products:
+            try:
+                terms.extend(validate_aliases([name]))
+            except ValueError:
+                continue
+    title = title or (catalog.topics[0].name if catalog.topics else terms[0])
+    points = [
+        ("background", "研究背景", "研究对象和问题如何界定？", "any"),
+        ("methods", "方法与路线", "各项研究采用了哪些方法，适用条件有何差别？", "any"),
+        ("results", "结果与比较", "原始研究提供了哪些直接证据？", "primary"),
+        ("limits", "局限与展望", "哪些条件下证据仍不足，是否有相反结果？", "any"),
+    ]
+    return {"schema_version": 1, "title": title, "points": [
+        {"id": uid, "section": section, "question": question, "terms": terms or [], "role": role}
+        for uid, section, question, role in points]}
+
+
+def _text(value, field_name: str) -> str:
+    if (not isinstance(value, str) or not value.strip() or len(value) > 500
+            or re.search(r"[\x00-\x1f\x7f\u0085\u2028\u2029]", value)):
+        raise ValueError(f"{field_name} 应为 1 至 500 字的单行文字")
+    return value.strip()
+
+
+def normalize_outline(value: dict) -> dict:
+    if (not isinstance(value, dict) or set(value) - {"schema_version", "title", "points", "sources"}
+            or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or not isinstance(value.get("points"), list) or not 1 <= len(value["points"]) <= 500):
+        raise ValueError("请使用第 1 版大纲，包含标题和 1 至 500 个问题")
+    title = _text(value.get("title"), "标题")
+    sources = value.get("sources", ["crossref"])
+    if not isinstance(sources, list) or not sources or any(s not in _KEYWORD_SOURCES for s in sources):
+        raise ValueError("检索源请从以下列表中选择 " + "、".join(_KEYWORD_SOURCES))
+    defaults = {"role": "any", "pdf": False, "quantitative": False, "min_papers": 1,
+                "terms": [], "dois": [], "claims": []}
+    seen, result = set(), []
+    for n, spec in enumerate(value["points"], 1):
+        if not isinstance(spec, dict) or set(spec).difference(defaults, {"id", "section", "question"}):
+            raise ValueError(f"第 {n} 个问题含未知字段")
+        point = {**defaults, **spec}
+        uid = point.get("id")
+        if not isinstance(uid, str) or not re.fullmatch(POINT_ID, uid) or uid in seen:
+            raise ValueError(f"第 {n} 个问题需有唯一的英文编号，以字母开头，可用数字、下划线和连字符")
+        seen.add(uid)
+        for name in ("section", "question"):
+            point[name] = _text(point.get(name), f"{uid} 的 {name}")
+        if (point["role"] not in tuple(ROLES) or type(point["pdf"]) is not bool
+                or type(point["quantitative"]) is not bool or type(point["min_papers"]) is not int
+                or not 1 <= point["min_papers"] <= 500):
+            raise ValueError(f"{uid} 的文献用途、证据类型或篇数无效")
+        claims = point["claims"]
+        if (not isinstance(claims, list) or len(claims) > 500 or
+                any(not isinstance(k, str) or not re.fullmatch(CLAIM_ID, k) for k in claims)
+                or len(claims) != len(set(claims))):
+            raise ValueError(f"{uid} 需填写不重复的已审论点编号")
+        if not isinstance(point["dois"], list):
+            raise ValueError(f"{uid} 的必读 DOI 应为数组")
+        point["dois"] = [seed["doi"] for seed in validate_seeds([{"doi": doi} for doi in point["dois"]])]
+        point["terms"] = validate_aliases(point["terms"])
+        result.append(point)
+    return {"schema_version": 1, "title": title, "sources": list(dict.fromkeys(sources)), "points": result}
+
+
+@dataclass
+class Assignment:
+    spec: dict
+    linked: list[Claim] = field(default_factory=list)
+    rejected: dict[str, str] = field(default_factory=dict)
+    suggestions: list[str] = field(default_factory=list)
+    missing_dois: list[str] = field(default_factory=list)
+    deferred_dois: list[str] = field(default_factory=list)
+    gaps: list[str] = field(default_factory=list)
+    next_steps: Counter = field(default_factory=Counter)
+
+    @property
+    def uid(self) -> str:
+        return self.spec["id"]
+
+    @property
+    def papers(self) -> int:
+        return len({row.key for row in self.linked})
+
+
+def mismatch(spec: dict, row: Claim) -> str:
+    if row.caution:
+        return row.caution
+    if spec["role"] not in ("any", row.paper["role"]):
+        return "文献用途不符，要求" + ROLES[spec["role"]]
+    if spec["pdf"] and not row.pdf:
+        return "仅有摘要，要求已核验 PDF 证据"
+    if spec["quantitative"] and row.data["kind"] != "quantitative":
+        return "要求已审定量论点"
+    return ""
+
+
+def assign(outline: dict, catalog: Catalog) -> list[Assignment]:
+    """Only explicit links count. Literal hits rank choices, never approve them."""
+    result = []
+    by_term, by_doi = defaultdict(set), defaultdict(set)
+    terms = tuple(dict.fromkeys(t for point in outline["points"] for t in point["terms"]))
+    for key, row in catalog.claims.items():
+        if not row.caution:
+            by_doi[norm_doi(row.paper["doi"])].add(key)
+            for term in keyword_hits(terms, row.paper["title"], row.text) if terms else ():
+                by_term[term].add(key)
+    for spec in outline["points"]:
+        item = Assignment(spec)
+        for key in spec["claims"]:
+            row = catalog.claims.get(key)
+            reason = mismatch(spec, row) if row else "论点已变更或未提供对应的审核结果"
+            if reason:
+                item.rejected[key] = reason
+            else:
+                item.linked.append(row)
+        if item.rejected:
+            item.gaps.append(f"{len(item.rejected)} 项关联待修正")
+        if item.papers < spec["min_papers"]:
+            item.gaps.append(f"还差 {spec['min_papers'] - item.papers} 篇")
+        present = {norm_doi(c.paper["doi"]) for c in item.linked}
+        item.missing_dois = [doi for doi in spec["dois"] if doi not in present]
+        if item.missing_dois:
+            item.gaps.append("缺少指定文献 " + "、".join(item.missing_dois))
+        wanted = set().union(*(by_doi[doi] for doi in item.missing_dois))
+        matches = set().union(*(by_term[term] for term in spec["terms"]))
+        choices = (wanted | matches).difference(spec["claims"])
+        item.suggestions = sorted((k for k in choices if not mismatch(spec, catalog.claims[k])),
+                                  key=lambda k: (k not in wanted, k))[:12]
+        result.append(item)
+    return result
+
+
+LEAD_COLUMNS = ["来源组", "总表序号", "候选序号", "涉及问题", "指定 DOI 的问题", "命中词", "原复核清单操作",
+                "按问题核对", "题名", "DOI", "PMID", "复核分组"]
+LEAD_GROUPS = {
+    "hold": "先核对风险", "read": "可回查证据卡", "supply": "需补材料或换原始研究",
+    "verify": "需核验书目", "outside": "未保留或已排除",
+}
+_STEP_ORDER = {name: i for i, name in enumerate(_STEPS)}
+_GROUP_ORDER = {name: i for i, name in enumerate(LEAD_GROUPS.values())}
+
+
+def _lead_group(row: Lead, actions: dict) -> str:
+    if row.caution or row.step in REVIEW_HOLDS:
+        return "hold"
+    if row.step in {"review_abstract", "review_pdf"}:
+        return "read" if _STEPS[row.step][0] in actions else "supply"
+    if row.step in {"pdf_mismatch", "no_evidence"}:
+        return "supply"
+    if row.step in {"screened_out", "excluded"}:
+        return "outside"
+    return "verify"
+
+
+def _advice(row: Lead, spec: dict) -> str:
+    if row.caution:
+        return row.caution
+    if row.step in ("review_abstract", "review_pdf"):
+        if spec["role"] == "primary" and row.background:
+            return "综述仅作背景，查找原始研究"
+        if row.step == "review_abstract" and spec["pdf"]:
+            return "需补全文证据"
+    return _STEPS[row.step][0]
+
+
+def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
+    """Index unresolved questions once. A hit only points to the original review queue."""
+    terms, dois = defaultdict(set), defaultdict(set)
+    positions = {}
+    for index, item in enumerate(items):
+        item.next_steps.clear()
+        if item.gaps:
+            positions[item.uid] = index
+            for word in item.spec["terms"]:
+                terms[word].add(item.uid)
+            for doi in item.missing_dois:
+                dois[doi].add(item.uid)
+    if not terms and not dois:
+        return []
+    words = tuple(terms)
+    results = []
+    for row in catalog.leads:
+        hits = keyword_hits(words, row.title, row.abstract) if words else []
+        targeted = dois.get(row.doi, set())
+        if not (hits or targeted):
+            continue
+        matched = sorted(targeted.union(*(terms[word] for word in hits)), key=positions.get)
+        actions = defaultdict(list)
+        for uid in matched:
+            item = items[positions[uid]]
+            advice = _advice(row, item.spec)
+            item.next_steps[advice] += 1
+            actions[advice].append(uid)
+        groups = " / ".join("、".join(ids) + " · " + what for what, ids in actions.items())
+        group = LEAD_GROUPS[_lead_group(row, actions)]
+        values = dict(zip(LEAD_COLUMNS, (
+            row.run, row.number, row.candidate or "", " ".join(matched),
+            " ".join(uid for uid in matched if uid in targeted), "、".join(hits), _STEPS[row.step][0],
+            groups, row.title, row.doi, row.pmid, group,
+        ), strict=True))
+        # Preserve every row and its real location. A shared keyword is never
+        # a reason to merge similar papers or score their relevance.
+        order = (_GROUP_ORDER[group], _STEP_ORDER[row.step], not targeted, row.run, row.number)
+        results.append((order, values))
+    results.sort(key=lambda pair: pair[0])
+    return [values for _, values in results]
+
+
+def recovery_plans(items: list[Assignment], sources: list[str]) -> list[dict]:
+    """Share literal searches across questions, retaining the many-to-many map."""
+    terms, targets = defaultdict(list), defaultdict(list)
+    for item in items:
+        item.deferred_dois.clear()
+        if item.gaps:
+            for term in item.spec["terms"]:
+                terms[term].append(item.uid)
+            for doi in item.missing_dois:
+                targets[doi].append(item.uid)
+    # A discovery plan is screened with its own keyword topic. Sending a DOI
+    # with an unrelated batch can silently screen the required paper out.
+    words = list(terms)
+    batches = [words[i:i + 6] for i in range(0, len(words), 6)]
+    batches_for = defaultdict(set)
+    for n, group in enumerate(batches):
+        for term in group:
+            for uid in terms[term]:
+                batches_for[uid].add(n)
+    seeds = [{} for _ in batches]
+    by_id = {item.uid: item for item in items}
+    for doi, owners in targets.items():
+        eligible = set().union(*(batches_for[uid] for uid in owners))
+        available = (n for n in eligible if len(seeds[n]) < 100)
+        chosen = min(available, key=lambda n: (len(seeds[n]), n), default=None)
+        if chosen is None:
+            for uid in owners:
+                by_id[uid].deferred_dois.append(doi)
+        else:
+            seeds[chosen][doi] = owners
+    result = []
+    for group, requests in zip(batches, seeds, strict=True):
+        plan = build_plan(keyword_topic(group), [], [{"doi": doi} for doi in requests],
+                          Budgets(page_size=20, depth=int(bool(requests))), sources=sources)
+        result.append({"file": f"search/{len(result)+1:03d}/plan.json",
+                       "terms": {word: terms[word] for word in group}, "dois": requests, "plan": plan})
+    return result

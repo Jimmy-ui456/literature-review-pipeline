@@ -66,3 +66,5 @@ python -m litsearch.discovery_bridge discovery-live/discovery.json --out-dir dis
 discovery：0 表示所请求的计划或预算内工作完成，2 表示 partial，1 表示失败。必须从报告判断是否真实联网，不能把 offline_plan 说成“已检索”。
 
 每次输出提供 literature_candidates.csv/.xlsx、identity_audit.csv 及本次相关的证据卡/人工模板；review_ready.json 可能合理为空。不要为填满最终参考文献清单而降低门禁。
+
+若还要按综述问题安排下一轮阅读和写作，按[综述编排](synthesis.md)将完整主管线结果作为输入。

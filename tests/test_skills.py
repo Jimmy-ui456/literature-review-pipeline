@@ -1,9 +1,11 @@
 """Exercise skill installation and the real offline commands used by the skills."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.install_skills import SKILLS, check_runtime, install_skills
+from scripts.install_skills import SKILLS, check_runtime, install_skills, main as install_main
 from scripts.run_synthetic_demo import network_blocked
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,11 +27,46 @@ class SkillInstallationTests(unittest.TestCase):
             self.assertEqual([p.name for p in installed], list(SKILLS))
             for folder in installed:
                 runtime = json.loads((folder / "runtime.json").read_text(encoding="utf-8"))
-                self.assertEqual(Path(runtime["python"]), Path(sys.executable).resolve())
+                self.assertEqual(Path(runtime["python"]), Path(sys.executable).absolute())
                 for source in (ROOT / "skills" / folder.name).rglob("*"):
                     if source.is_file():
                         self.assertEqual(source.read_bytes(), (folder / source.relative_to(
                             ROOT / "skills" / folder.name)).read_bytes())
+
+    def test_relative_venv_entry_is_probed_and_saved_without_resolving(self):
+        with tempfile.TemporaryDirectory(prefix="venv space ") as temporary:
+            previous = Path.cwd()
+            try:
+                os.chdir(temporary)
+                entry = Path(".venv/bin/python")
+                entry.parent.mkdir(parents=True)
+                base = Path(sys.executable)
+                expected = Path.cwd() / entry
+                try:
+                    entry.symlink_to(base)
+                    links = nullcontext()
+                except (OSError, NotImplementedError):
+                    # Windows may require elevated privileges for symlinks.
+                    entry.touch()
+                    resolve = Path.resolve
+
+                    def simulate_symlink(path, *args, **kwargs):
+                        if path.absolute() == expected:
+                            return base
+                        return resolve(path, *args, **kwargs)
+
+                    links = patch.object(Path, "resolve", simulate_symlink)
+
+                target = Path.cwd() / "skills"
+                with links, patch(
+                        "scripts.install_skills.check_runtime") as probe:
+                    self.assertEqual(install_main(["--python", str(entry), "--destination", str(target),
+                                           "--skill", SKILLS[0]]), 0)
+                probe.assert_called_once_with(expected, (SKILLS[0],))
+                runtime = json.loads((target / SKILLS[0] / "runtime.json").read_text(encoding="utf-8"))
+                self.assertEqual(Path(runtime["python"]), expected)
+            finally:
+                os.chdir(previous)
 
     def test_existing_skill_blocks_entire_install_without_overwriting(self):
         with tempfile.TemporaryDirectory() as temporary:

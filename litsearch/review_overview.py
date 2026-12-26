@@ -475,6 +475,11 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
     ) or "<li>没有进入筛选的记录。请先检查输入文件、来源与导入提示。</li>"
     ready = ("目前没有通过人工审核的记录。候选和摘录都需要复核。"
              if not counts["review_ready"] else "只使用已核对的结论，引用前再次检查原文与更新通知。")
+    check = manifest.get("claim_checks", {})
+    details = (f'<p><a href="review_claim_checks.csv">逐条核对结论与证据</a>。'
+               f'共 {check["claims"]:,} 条结论，其中 {check["flagged_claims"]:,} 条需重核，'
+               f'暂缓导出 {check["withheld_records"]:,} 篇。每行对应一条结论和一张卡。</p>'
+               if check.get("claims") else "")
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -503,6 +508,7 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
 <p>查看<a href="identity_audit.csv">核验明细</a>和<a href="download_coverage.csv">全文获取情况</a>。
 按<a href="evidence_cards.json">证据卡</a>回查摘录与页码。只有摘要时请注明来源。</p>
 <h3>3　记录审核决定</h3>
+{details}
 <p>复制模板，逐条填写理由和证据编号。另存副本后，在新目录重新运行审核。编辑表格不会改变审核状态。</p>
 <details><summary>旧决定需要重核时，怎样查看变化？</summary>
 <p>将下面的 old 和 new 换成两次运行的目录。打开生成的 CSV，先看原句、页码、引用书目和数值提示的变化。</p>

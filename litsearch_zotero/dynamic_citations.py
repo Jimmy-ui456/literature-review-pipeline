@@ -19,12 +19,13 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
+from litsearch.citation_numbers import BRACKETS, REFERENCE_LABEL, numeric_refs as numeric_refs, rendered_numbers
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 CP = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
 VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
 NS = {"w": W}
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s;,，；\]<>]+", re.I)
-BRACKETS = re.compile(r"\[[^\[\]\r\n]+\]")
 SCHEMA = "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
 DEFAULT_STYLE = "http://www.zotero.org/styles/ieee"
 ITEM_URI = re.compile(r"http://zotero\.org/(?:users/(?:local/[A-Za-z0-9]+|\d+)|groups/\d+)/items/[A-Z0-9]{8}")
@@ -172,31 +173,6 @@ def paragraph_text(paragraph) -> str:
     return "".join(paragraph.xpath(".//w:t/text()", namespaces=NS))
 
 
-def numeric_refs(text: str) -> list[str]:
-    if not re.fullmatch(r"\[\s*\d+(?:\s*[-–—]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—]\s*\d+)?)*\s*\]", text):
-        if re.fullmatch(r"\[[\d\s,，–—\-]+\]", text):
-            raise ValueError("Invalid numeric citation syntax")
-        return []
-    result = []
-    for part in re.split(r"[,，]", text[1:-1]):
-        limits = re.split(r"[-–—]", part.strip())
-        a, b = int(limits[0]), int(limits[-1])
-        if not 0 < a <= b <= a + 500:
-            raise ValueError("Invalid or oversized citation range")
-        result.extend(str(n) for n in range(a, b + 1))
-    if len(result) != len(set(result)):
-        raise ValueError("Duplicate reference numbers in citation")
-    return result
-
-
-def rendered_numbers(text: str) -> list[str]:
-    """Read numeric CSL results including IEEE's separate bracket pairs."""
-    text = re.sub(r"\]\s*[-–—]\s*\[", "–", text.strip())
-    if not re.fullmatch(r"\[\d[\d\s,，–—\-]*\](?:\s*[,，]\s*\[\d[\d\s,，–—\-]*\])*", text):
-        return []
-    return [n for part in re.findall(r"\[[^\]]+\]", text) for n in numeric_refs(part)]
-
-
 def scan(path: Path, references: dict | None = None) -> dict:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
@@ -223,11 +199,10 @@ def scan(path: Path, references: dict | None = None) -> dict:
                         raise ValueError("Unexpected text after a DOI may contain another source; use one DOI per semicolon-delimited source")
                     dois.append(norm_doi(matches[0]))
                 dois = list(dict.fromkeys(dois))
-            elif references is None and numeric_refs(match[0]):
-                unresolved_numeric.append(match[0])
-            if not dois and references is not None:
-                ids = numeric_refs(match[0])
-                if ids:
+            elif ids := rendered_numbers(match[0]):
+                if references is None:
+                    unresolved_numeric.append(match[0])
+                else:
                     missing = [n for n in ids if n not in references]
                     if missing:
                         raise ValueError(f"No explicit DOI mapping for reference numbers: {missing}")
@@ -565,7 +540,7 @@ def _main_field_coverage(root) -> dict:
     for index, paragraph in enumerate(paragraphs):
         for match in BRACKETS.finditer("".join(outside.get(paragraph, []))):
             try:
-                numbers = numeric_refs(match[0])
+                numbers = rendered_numbers(match[0])
                 valid = True
             except ValueError:
                 numbers, valid = [], False
@@ -696,7 +671,8 @@ def _verify_root(root) -> dict:
         errors.append("expected_one_bibliography")
     bibliography = bibliographies[0] if len(bibliographies) == 1 else ""
     pending = not bibliography.strip() or "Zotero Refresh" in bibliography
-    entries = re.split(r"\[(\d+)\]", bibliography)
+    entries = REFERENCE_LABEL.split(bibliography)
+    entries[1::2] = [str(int(n)) for n in entries[1::2]]
     bibliography_numbers = entries[1::2]
     used_numbers = {n for refs, _ in numeric_groups for n in refs}
     if bibliography_numbers and set(bibliography_numbers) != used_numbers:
