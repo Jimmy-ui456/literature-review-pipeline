@@ -507,6 +507,7 @@ def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discover
                         page_size=plan["budgets"]["page_size"])
         raw = discovery._read_bytes(directory / "responses.json", discovery.MAX_JSON)
         rows = loads(raw)
+        index_hash = hashlib.sha256(raw).hexdigest()
         initial = list(query.routes())
         pauses = plan.get("paused_sources", {})
         query = replace(query, crossref_window_from=plan.get("crossref_window_from"),
@@ -531,7 +532,8 @@ def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discover
         previous = None
         history = ()
         if advancing or len(rows) > len(initial):
-            previous = discovery.Discovery(plan, None, replay_dir=directory, preserve_failures=True)
+            previous = discovery.Discovery(plan, None, replay_dir=directory, preserve_failures=True,
+                                           expected_index_hash=index_hash)
             previous.run()
             for entry, regenerated in zip(rows, previous.requests, strict=True):
                 if (entry["url"] != regenerated["url"] or entry["route"] != regenerated["route"]
@@ -552,7 +554,7 @@ def _inspect(folder: Path, *, advancing: bool = False) -> tuple[Search, discover
                 p.source == "crossref" and p.number == query.crossref_window_from for p in history):
             raise ValueError
         return replace(query, capture=directory, failures=tuple(failed), failure_codes=tuple(codes), history=history,
-                       index_hash=hashlib.sha256(raw).hexdigest(), local_terms=_saved_terms(directory, query)), previous
+                       index_hash=index_hash, local_terms=_saved_terms(directory, query)), previous
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as exc:
         raise ValueError("请选择公开检索生成的完整结果文件夹，或其中的 capture 文件夹。") from exc
 
@@ -786,9 +788,13 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
     if canonical != query:
         raise ValueError("检索内容有变化，请重新核对。")
     plan = query.plan()
+    # The preflight and the runner must read the same reviewed index, even if
+    # an entire set of otherwise valid responses is replaced between them.
+    expected_index_hash = None
     if query.capture and previous is None:
+        expected_index_hash = query.index_hash
         try:
-            discovery._response_index(query.capture, plan)
+            discovery._response_index(query.capture, plan, expected_index_hash=expected_index_hash)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise ValueError("上次检索的原始响应缺失或已改变，请核对原目录。") from exc
     stop = cancelled or Event()
@@ -800,7 +806,7 @@ def run(query: Search | SpellingSelection | Supplement | SourceExpansion | Retry
     report = discovery.execute(plan, capture, online=online, client=client, request_usage=usage,
                                replay_dir=query.capture if not online else None, preserve_failures=not online,
                                retry_failed_dir=query.capture if online and not query.more else None, extend=previous,
-                               supplement=supplement, retry_only=retry_only)
+                               supplement=supplement, retry_only=retry_only, expected_index_hash=expected_index_hash)
     progress("正在本机去重、初筛并整理待复核清单…")
     counts = _screen(directory, previous_round=query.previous_round(), source_baseline=source_baseline,
                      local_terms=query.local_terms + additions + retained_local, snapshot_scope=scope)

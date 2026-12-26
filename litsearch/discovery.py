@@ -70,8 +70,11 @@ def _read_bytes(path: Path, limit: int, *, too_large: str = "JSON input exceeds 
         return body
 
 
-def _read_json(path: Path) -> Any:
-    return _decode_json(_read_bytes(path, MAX_JSON))
+def _read_json(path: Path, *, expected_hash: str | None = None) -> Any:
+    raw = _read_bytes(path, MAX_JSON)
+    if expected_hash is not None and hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise ValueError("saved JSON input changed after review")
+    return _decode_json(raw)
 
 
 def _doi(value: Any) -> str:
@@ -586,6 +589,7 @@ def failure_hint(row: dict) -> str:
 
 
 def _response_index(directory: Path, plan: dict, *,
+                    expected_index_hash: str | None = None,
                     hints: dict[str, str] | None = None) -> tuple[dict[str, _Snapshot], set[str]]:
     """Check all files before doing any work, retaining just their metadata."""
     if directory.is_symlink():
@@ -594,7 +598,7 @@ def _response_index(directory: Path, plan: dict, *,
     _check_plan_shape(old_plan)
     if old_plan != plan:
         raise ValueError("replay requires exactly the original plan and budgets")
-    index = _read_json(directory / "responses.json")
+    index = _read_json(directory / "responses.json", expected_hash=expected_index_hash)
     if not isinstance(index, list) or len(index) > 500:
         raise ValueError("invalid replay index")
     snapshots, failures, seen = {}, set(), set()
@@ -687,7 +691,7 @@ class CandidateGroups:
 class Discovery:
     def __init__(self, plan: dict, out_dir: Path | None, *, client: Any | None = None,
                  replay_dir: Path | None = None, retry_failed_dir: Path | None = None,
-                 preserve_failures: bool = False) -> None:
+                 preserve_failures: bool = False, expected_index_hash: str | None = None) -> None:
         if out_dir is None and (client is not None or replay_dir is None):
             raise ValueError("in-memory inspection requires an offline replay")
         self.replay_dir = replay_dir
@@ -718,8 +722,11 @@ class Discovery:
         if preserve_failures and (replay_dir is None or client is not None):
             raise ValueError("only offline replays can preserve prior transfer failures")
         saved = replay_dir or retry_failed_dir
+        if saved is None and expected_index_hash is not None:
+            raise ValueError("a reviewed index requires a replay or retry directory")
         if saved is not None:
-            self.replay, failures = _response_index(saved, plan, hints=self.failure_hints)
+            self.replay, failures = _response_index(saved, plan, hints=self.failure_hints,
+                                                   expected_index_hash=expected_index_hash)
             if retry_failed_dir is not None:
                 self.retry_urls = failures
             elif preserve_failures:
@@ -1942,7 +1949,7 @@ def execute(plan: dict, out_dir: Path, *, online: bool = False, client: Any | No
             replay_dir: Path | None = None, retry_failed_dir: Path | None = None,
             request_usage: dict[str, int] | None = None, preserve_failures: bool = False,
             extend: Discovery | None = None, supplement: Discovery | None = None,
-            retry_only: frozenset[str] | None = None) -> dict:
+            retry_only: frozenset[str] | None = None, expected_index_hash: str | None = None) -> dict:
     """Output directory must be absent or empty; create no changes in input areas."""
     if online and replay_dir is not None:
         raise ValueError("online and replay are mutually exclusive")
@@ -1957,7 +1964,8 @@ def execute(plan: dict, out_dir: Path, *, online: bool = False, client: Any | No
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
         raise ValueError("output directory must be fresh and empty")
     runner = Discovery(plan, out_dir, client=client if online else None, replay_dir=replay_dir,
-                       retry_failed_dir=retry_failed_dir, preserve_failures=preserve_failures)
+                       retry_failed_dir=retry_failed_dir, preserve_failures=preserve_failures,
+                       expected_index_hash=expected_index_hash)
     if retry_only is not None:
         if not retry_failed_dir or not retry_only or not retry_only <= runner.retry_urls:
             raise ValueError("retry selection must contain only previously failed requests")
