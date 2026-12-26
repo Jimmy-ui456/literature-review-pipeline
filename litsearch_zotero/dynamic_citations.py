@@ -19,7 +19,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
-from litsearch.citation_numbers import (DOI_RE as BIBLIOGRAPHY_DOI_RE, REFERENCE_LABEL, bibliography_heading,
+from litsearch.citation_numbers import (BIBLIOGRAPHY_TOKEN, REFERENCE_LABEL, bibliography_heading,
                                         bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
                                         ordinary_field_text_nodes, word_field_mask,
                                         rendered_numbers, word_citation_types, word_piece, word_text)
@@ -747,7 +747,7 @@ def _verify_root(root) -> dict:
     bib_map = {}
     for index in range(1, len(entries), 2):
         n, entry = entries[index:index + 2]
-        found = {doi for token in BIBLIOGRAPHY_DOI_RE.findall(entry) for doi in bibliography_dois(token, uris)}
+        found = {doi for token in BIBLIOGRAPHY_TOKEN.findall(entry) for doi in bibliography_dois(token, uris)}
         if found:
             if len(found) != 1 or not found.issubset(uris):
                 errors.append("bibliography_doi_mismatch:" + n)

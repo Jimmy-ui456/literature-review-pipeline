@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from .citation_numbers import (BRACKETS, DOI_RE, URL_RE, bibliography_dois, bracket_matches,
+from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_dois, bracket_matches,
                                rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
@@ -22,7 +22,7 @@ from .synthesis_sources import Catalog, load_catalog
 
 _PMID_LABEL = r"(?<![A-Za-z0-9_])(?ai:PMID)"
 _PMID = re.compile(_PMID_LABEL + r"(?:\s*[:：])?\s*([1-9][0-9]{0,9})(?=$|[\s;；，。！？)\]）】]|[.,](?!\d))")
-_BIB_TOKEN = re.compile(rf"{URL_RE.pattern}|{DOI_RE.pattern}|(?P<pmid>{_PMID_LABEL})(?=\s*[:：\d])")
+_BIB_TOKEN = re.compile(rf"{BIBLIOGRAPHY_TOKEN.pattern}|(?P<pmid>{_PMID_LABEL})(?=\s*[:：\d])")
 _BOUNDARY = re.compile(r"[。！？]|[.!?](?=\s|\[|$)")
 _SPACE = re.compile(r"\s*")
 _TERMINAL = re.compile(r"[。.]$")
@@ -104,15 +104,7 @@ def _identifiers(entry: str, known_dois: set[str]) -> _Reference:
             else:
                 invalid = True
             continue
-        raw = token[0]
-        # A publisher may put the DOI in the path. Query parameters and
-        # fragments can contain unrelated identifiers, including other URLs.
-        if URL_RE.match(raw) and not DOI_RE.fullmatch(raw):
-            match = DOI_RE.search(raw.partition("#")[0].partition("?")[0])
-            if not match:
-                continue
-            raw = match[0]
-        result.update("doi:" + doi for doi in bibliography_dois(raw, known_dois) if doi)
+        result.update("doi:" + doi for doi in bibliography_dois(token[0], known_dois) if doi)
     return _Reference(result, invalid)
 
 
