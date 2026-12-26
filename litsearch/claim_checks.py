@@ -42,13 +42,23 @@ _CONTEXT_FIELDS = (
 # when the label is missing or there are several possible owners.
 _NAME = r"(?:[A-Z0-9][A-Za-z0-9_-]{0,35}|[a-z]|[a-z]{1,18}[-_]?\d{1,6})"
 _LABEL = re.compile(
-    r"(?:(?<![A-Za-z0-9_])(?P<en>(?i:model|group|data[ -]?set|device|sample|sensor|strain|condition))"
+    r"(?:(?<![A-Za-z0-9_])(?P<en>(?i:models?|groups?|data[ -]?sets?|device|sample|sensor|strain|condition))"
     r"(?:\s*[-_:]\s*|\s+)|(?P<zh>模型|数据集|设备|样品|传感器|菌株|条件|组别|组)\s*[-_:]?\s*)"
     rf"(?P<name>{_NAME})(?![A-Za-z0-9_%]|\.\d)"
     rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
 )
 _CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
-_ACTOR = re.compile(r"(?<![A-Za-z0-9_-])([A-Z])\s+(?i:achieved|scored|reached|obtained|yielded)\b")
+_OWNER_JOIN = r"\s*(?:[，,、&/]|与|及|和|或|\b(?i:and|or|versus)\b)\s*"
+# In "Model A, F1-score ..." the second token names a metric. Similarly,
+# "N = 50" starts a statistic, not a second model or group.
+_SHORT_NAME = r"(?!(?:F1|R[2²])(?!\d)|[NPR]\s*[=<>≤≥])[A-Z]\d{0,3}"
+_NEXT_OWNER = re.compile(rf"{_OWNER_JOIN}({_SHORT_NAME})(?![A-Za-z0-9_%])")
+_PREV_OWNER = re.compile(rf"(?<![A-Za-z0-9_])({_SHORT_NAME}){_OWNER_JOIN}$")
+_OWNER = (rf"(?:(?:(?i:models?|groups?)\s+|(?:模型|组别)\s*)?{_SHORT_NAME}(?:组|模型)?"
+          r"|(?i:(?:control|treatment)\s+(?:group|arm))|对照组|处理组|实验组)")
+_JOINT_OWNERS = re.compile(rf"(?<![A-Za-z0-9_°]){_OWNER}(?:{_OWNER_JOIN}{_OWNER})+(?![A-Za-z0-9_])")
+_ACTOR = re.compile(rf"(?<![A-Za-z0-9_-])(?:([A-Z]){_OWNER_JOIN})?"
+                    r"([A-Z])\s+(?i:achieved|scored|reached|obtained|yielded)\b")
 _ARM_TARGET = rf"(?:group\b|arm\b|{'|'.join(SCORE_METRICS.values())})"
 _CHANGE_BEFORE = re.compile(
     r"(?P<negated>\b(?:not|never|no)\s+|并未|没有|未曾|未|不)?"
@@ -59,15 +69,18 @@ _CHANGE_BEFORE = re.compile(
 _CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|decline|drop|reduction|lower)\b", re.I)
 # Limit comparisons to the words immediately before the specified reading.
 # No inference about whether a metric such as loss should go up or down.
+_CONTRACTION = re.compile(r"\b(?:is|are|was|were|do|does|did|has|have|had|could|would)n['’]t\b", re.I)
 _LIMIT = re.compile(
-    r"(?:(?P<negated>\b(?:not|never|did not reach)|不为|不等于|并非|未达到?)"
-    r"|(?P<maximum>\b(?:at most|no more than)|[至最]多为?|不超过|不高于)"
-    r"|(?P<minimum>\b(?:at least|no less than)|[至最]少为?|不低于|不少于)"
-    r"|(?P<less>\b(?:less than|below)|少于|低于|小于)"
-    r"|(?P<more>\b(?:more than|above)|多于|大于|高于|超过)"
+    r"(?:(?P<negated>\b(?:not|never|not reach)|不为|不是|不等于|并非|未达到?)"
+    r"|(?P<maximum>\b(?:at most|up to|(?:no|not) (?:more|higher|greater) than|not above|not over)"
+    r"|[至最]多为?|[不未](?:超过|高于|大于|多于))"
+    r"|(?P<minimum>\b(?:at least|(?:no|not) (?:less|lower|smaller) than|not below|not under)"
+    r"|[至最]少为?|[不未](?:低于|少于|小于))"
+    r"|(?P<less>\b(?:(?:less|lower|smaller) than|below|under|not at least)|少于|低于|小于)"
+    r"|(?P<more>\b(?:(?:more|higher|greater) than|above|over|not at most)|多于|大于|高于|超过)"
     r"|(?P<approximate>\b(?:approximately|about|roughly)|大?约为?))\s*$", re.I
 )
-_IMPROVEMENT = re.compile(r"\b(?:improved by|improvement of)\s*$", re.I)
+_IMPROVEMENT = re.compile(r"\b(?:(not|never|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
@@ -95,8 +108,13 @@ def _labels(text: str) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for match in _LABEL.finditer(text):
         key = (match["en"] or _ZH[match["zh"] or match["suffix"]]).lower().replace(" ", "").replace("-", "")
-        result.setdefault(key, set()).add(match["name"] or match["prefix"])
-    if not result and (actors := set(_ACTOR.findall(text))):
+        names = result.setdefault(key.removesuffix("s"), set())
+        names.add(match["name"] or match["prefix"])
+        if match["name"] and (other := _NEXT_OWNER.match(text, match.end())):
+            names.add(other[1])
+        if match["prefix"] and (other := _PREV_OWNER.search(text, max(0, match.start() - 24), match.start())):
+            names.add(other[1])
+    if not result and (actors := {name for pair in _ACTOR.findall(text) for name in pair if name}):
         result["actor"] = actors
     return result
 
@@ -112,11 +130,12 @@ def _qualifiers(text: str, values: list, primary: tuple[str, str]) -> dict:
 
 def _modifiers(text: str, start: int, end: int) -> dict:
     before = normalize_scientific_text(text[max(0, start - 64):start])
+    before = _CONTRACTION.sub("not", " ".join(before.split()))
     after = normalize_scientific_text(text[end:end + 32])
     if limit := _LIMIT.search(before):
         return {"value_relation": limit.lastgroup}
-    if _IMPROVEMENT.search(before):
-        return {"change_basis": "delta"}
+    if improvement := _IMPROVEMENT.search(before):
+        return {"change_basis": "delta", "change_negation": bool(improvement[1])}
     if marker := _CHANGE_BEFORE.search(before):
         result = {"change_negation": bool(marker["negated"])}
         if marker["delta"] or marker["endpoint"]:
@@ -150,6 +169,10 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
     end = start + len(fragment)
     if ((start and re.fullmatch(r"[A-Za-z0-9_]{2}", quote[start - 1:start + 1]))
             or re.fullmatch(r"[A-Za-z0-9_]{2}", quote[end - 1:end + 1])):
+        return None
+    # "A and B achieved ..." cannot become "B achieved ..." by trimming
+    # a quotation. A separate result between the two owners breaks the list.
+    if any(m.start() < start < m.end() or m.start() < end < m.end() for m in _JOINT_OWNERS.finditer(quote)):
         return None
     if not _contains(text, subject) or not _contains(fragment, subject) or not re.search(r"[^\W\d_]", subject):
         return None

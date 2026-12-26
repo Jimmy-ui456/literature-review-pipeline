@@ -42,6 +42,79 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_negated_comparisons_cannot_be_read_as_the_opposite_bound(self):
+        for upper, lower, more, less in (
+            ("不大于", "不小于", "大于", "小于"),
+            ("未超过", "不低于", "超过", "低于"),
+            ("not more than ", "not less than ", "more than ", "less than "),
+            ("no higher than ", "no lower than ", "higher than ", "lower than "),
+            ("not above ", "not below ", "above ", "below "),
+            ("not\tover ", "not under ", "over ", "under "),
+            ("not   more than ", "not\nbelow ", "more than ", "below "),
+            ("up to ", "at least ", "greater than ", "less than "),
+        ):
+            for known, opposite, equivalent in ((upper, more, "at most "), (lower, less, "at least ")):
+                with self.subTest(known=known):
+                    a, b, same = (term + "82.1%" for term in (known, opposite, equivalent))
+                    self.assertTrue(check(a, b)["issues"])
+                    self.assertTrue(check(b, a)["issues"])
+                    self.assertTrue(check("82.1%", a)["issues"])
+                    self.assertFalse(check(same, a)["issues"])
+                    self.assertFalse(check(a, same)["issues"])
+        for negative in ("准确率并不是82.1%。", "准确率未达到82.1%。",
+                         "Accuracy did not improve by 82.1%.", "Accuracy never improved by 82.1%.",
+                         "Accuracy didn't improve by 82.1%.", "Accuracy wasn’t 82.1%."):
+            with self.subTest(negative=negative):
+                self.assertTrue(check("Accuracy was 82.1%.", negative)["issues"])
+                self.assertTrue(check("Accuracy improved by 82.1%.", negative)["issues"])
+                self.assertFalse(check(negative, negative)["issues"])
+        for statement, opposite in (("increased by", "didn't increase by"),
+                                    ("increased by", "didn’t increase by"),
+                                    ("was at least", "was not at least"),
+                                    ("was at most", "was not at most")):
+            with self.subTest(opposite=opposite):
+                self.assertTrue(check(f"Accuracy {statement} 82.1%.", f"Accuracy {opposite} 82.1%.")["issues"])
+
+    def test_an_abbreviated_pair_of_owners_still_requires_attribution(self):
+        for quote in ("Model A and B achieved accuracy of 82.1%.", "Models A and B scored 82.1%.",
+                      "模型A、B的准确率为82.1%。", "A、B组的准确率为82.1%。", "Groups A & B achieved 82.1%.",
+                      "A and B achieved 82.1%."):
+            with self.subTest(quote=quote):
+                self.assertIn("ambiguous_attribution", check("82.1%", quote)["issues"])
+        for quote in ("Model A and an accuracy of 82.1%.", "模型A的准确率为82.1%。",
+                      "Model A, accuracy 82.1%.", "Model A and dataset B: accuracy 82.1%.",
+                      "Model A, F1-score 82.1%.", "模型A，F1值为82.1%。",
+                      "Model A, N = 100 with accuracy 82.1%.", "Model A, R2 was 82.1%.",
+                      "Model A, R² was 82.1%."):
+            with self.subTest(quote=quote):
+                self.assertFalse(check(quote, quote)["issues"])
+
+    def test_excerpt_cannot_detach_one_owner_from_a_joint_subject(self):
+        for before, excerpt, after, subject in (
+            ("A、", "B组的准确率为82.1%", "。", "B组"),
+            ("A and ", "B achieved 82.1%", ".", "B"),
+            ("Model A and ", "Model B accuracy was 82.1%", ".", "Model B"),
+            ("Control group and ", "treatment group accuracy was 82.1%", ".", "treatment group"),
+            ("", "Accuracy was 82.1% for Model A", " and Model B.", "Model A"),
+            ("", "准确率为82.1%的有对照组", "和处理组。", "对照组"),
+        ):
+            with self.subTest(excerpt=excerpt):
+                card = {"id": "a", "quote": before + excerpt + after}
+                detail = check_quantities(excerpt, {"value": "82.1", "unit": "%"}, [card],
+                                          {"evidence_id": "a", "excerpt": excerpt, "subject": subject})
+                self.assertIn("invalid_attribution", detail["issues"])
+        for before, excerpt, subject in (
+            ("A组的准确率为76.2%，", "B组的准确率为82.1%", "B组"),
+            ("Model A accuracy was 65.0% and ", "Model B accuracy was 82.1%", "Model B"),
+            ("Control group accuracy was 65.0% and ", "treatment group accuracy was 82.1%", "treatment group"),
+        ):
+            with self.subTest(before=before):
+                card = {"id": "a", "quote": before + excerpt}
+                detail = check_quantities(excerpt, {"value": "82.1", "unit": "%"}, [card],
+                                          {"evidence_id": "a", "excerpt": excerpt, "subject": subject})
+                self.assertFalse(detail["issues"])
+                self.assertEqual(detail["matches"][0]["start"], card["quote"].index("82.1%"))
+
     def test_direction_and_change_amount_cannot_be_swapped_with_the_final_reading(self):
         for text, quote, field in (
             ("Accuracy increased by 82.1%.", "Accuracy decreased by 82.1%.", "change_direction"),
@@ -336,6 +409,20 @@ class ReviewLinkTests(unittest.TestCase):
                 self.assertNotEqual(rows[0]["claim_id"], "forged")
                 self.assertEqual([r["review_status"] for r in rows], ["blocked_quantity"] * 2)
                 self.assertEqual(rec.review_notes, "Fixture reviewer: Synthetic software test")
+
+    def test_reversed_bound_holds_the_record_until_a_verified_rerun(self):
+        rec, payload, claim = reviewed(quote=TEXT.replace("was", "was not more than"),
+                                       text=TEXT.replace("was", "was more than"))
+        payload["decisions"][0]["claims"].append(
+            dict(kind="qualitative", text="The model was evaluated.", evidence_ids=claim["evidence_ids"]))
+        checks = []
+        self.assertFalse(apply_review_decisions([rec], TOPIC, payload=payload, checks=checks))
+        self.assertEqual([row["review_status"] for row in checks], ["blocked_quantity"] * 2)
+        self.assertIn("subject_or_condition_mismatch", checks[0]["issues"])
+        claim["text"] = TEXT.replace("was", "was at most")
+        restored, = apply_review_decisions([rec], TOPIC, payload=payload)
+        self.assertEqual(len(restored["claims"]), 2)
+        self.assertEqual(rec.review_status, "approved")
 
     def test_specific_selection_required_for_multiple_arms_and_is_replayable(self):
         rec, payload, claim = reviewed(quote=TWO, text="Model A accuracy was 82.1%.")
