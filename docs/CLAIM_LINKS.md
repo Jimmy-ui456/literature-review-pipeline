@@ -14,6 +14,8 @@ python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-
 
 即使两篇研究的已审句子完全相同，一句同时引用两篇也会提示 `multiple_sources`。例如两个模型都报告 82.1%，仍需分别核对数据集、实验组和条件。同一来源在两轮审核中重复出现，若身份、原句和证据一致，则只计一次。
 
+多批回查时，`claim_links.csv` 的“审核批次”表示已审结论来自哪一批。“核对提示”会指出哪一批发现数值疑点。两列的批次都按 `--run` 的输入顺序从 1 开始计数。例如结论来自第 2 批，但第 1 批有疑点，先查第 1 批的 `review_claim_checks.csv`。如果提示“可能是同一篇”，还需要核对两条记录的论文编号。
+
 如需回到原文，在 `result.json` 里取本句的 `claim_ids`，用其查 `claim_index`。每条结论只存一份定位记录。`review_runs` 按命令行指定的目录从 1 编号。`evidence` 给出每张卡的编号、区段、页码和所在原文的指纹。`start`、`end` 是证据卡在所用原文文本中的字符位置，`readings` 中的同名字段则对应该卡的原句。均从 0 算起，不含结束位置。可在 CSV 的“原句”列对照读数。候选关系不会创建本句的 `claim_ids`。
 
 正文方括号内的 DOI 按字段原值核对，行文句号请放在括号外。文末 DOI 若带句点和不带句点各自对应一篇已知文献，会提示 `ambiguous_reference`，请查原文核实标识符。

@@ -39,7 +39,7 @@ _HINTS = {
     "wording_changed": "本句与所引文献的已审结论不完全相同，核对改写和限定条件",
     "ambiguous_claim": "可能对应多条已审结论，请人工确认",
     "multiple_sources": "同一句对应多篇已审文献，请逐篇确认读数归属和条件是否可比",
-    "withheld_source": "其他审核批次有冲突、排除或出版更新提示",
+    "withheld_source": "本句涉及暂缓使用的文献，请逐篇核对",
     "citation_position": "引文位于句中或句首，请核对其所指范围",
     "word_fields_uncertain": "动态引文、修订或隐藏文字需要在 Word 中核对",
 }
@@ -327,8 +327,12 @@ def _rows(report, catalog):
                 yield base
                 continue
             claim = catalog.claims[uid]
+            hint = base["核对提示"]
+            if claim.caution:
+                reasons = [_HINTS[k] for k in row["issues"] if k != "withheld_source"]
+                hint = "。".join([*reasons, claim.caution])
             for card in claim.data["evidence"]:
-                yield {**base, "claim_id": uid if row["claim_ids"] else "",
+                yield {**base, "核对提示": hint, "claim_id": uid if row["claim_ids"] else "",
                        "候选编号": uid if row["candidate_ids"] else "", "已审结论": claim.text,
                        "doi": claim.paper["doi"], "pmid": claim.paper["pmid"], "evidence_id": card["id"],
                        "审核批次": ",".join(map(str, claim.runs)), "区段": card.get("section", ""),
