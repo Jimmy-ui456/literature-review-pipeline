@@ -168,11 +168,24 @@ class Catalog:
             available.intersection_update(history.missing_pdf - history.other_pdf)
         else:
             available.difference_update(history.skip)
+        if len(picked) == limit or not available:
+            return tuple(picked)
         prefer_open = prefer_open or spread_platforms
-        hints = ({c.number: c.reading_hint(include_pdf or missing_pdf) for c in self.choices} if prefer_open else {})
-        platforms = {n: v.platform for n, v in hints.items()} if spread_platforms else None
-        ranks = {c.number: hints[c.number].rank if prefer_open else 0 for c in self.choices
-                 if c.number in available and not (prefer_open and c.manual)}
+        platforms: dict[int, str] | None = {} if spread_platforms else None
+        ranks: dict[int, int] = {}
+        for c in self.choices:
+            eligible = c.number in available and not (prefer_open and c.manual)
+            # Platform balance counts even hidden manual picks, without ranking them again.
+            if not eligible and not (spread_platforms and c.number in picked):
+                continue
+            if not prefer_open:
+                ranks[c.number] = 0
+                continue
+            hint = c.reading_hint(include_pdf or missing_pdf)
+            if eligible:
+                ranks[c.number] = hint.rank
+            if platforms is not None:
+                platforms[c.number] = hint.platform
         by_term: dict[str, list[tuple[int, ...]]] = {}
         for i, row in enumerate(self.routes):
             if any(n in ranks for n in row):
@@ -186,10 +199,11 @@ class Catalog:
             _fill(self.routes, ranks, picked, limit, platforms)
         if platforms and len(picked) < limit:
             _spread((tuple(ranks),), ranks, platforms, picked, limit)
-        for c in sorted(self.choices, key=lambda c: (ranks.get(c.number, 9), not c.pmcid)):
-            if len(picked) == limit:
-                break
-            if c.number in ranks:
+        if len(picked) < limit:
+            for c in sorted((c for c in self.choices if c.number in ranks),
+                            key=lambda c: (ranks[c.number], not c.pmcid)):
+                if len(picked) == limit:
+                    break
                 picked[c.number] = None
         return tuple(picked)
 

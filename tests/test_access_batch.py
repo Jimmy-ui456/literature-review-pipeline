@@ -88,6 +88,41 @@ class AccessBatchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cat.suggest(1, keep=(2, 3))
 
+    def test_reading_hints_are_limited_to_visible_candidates_and_kept_platforms(self):
+        base = access_batch.catalog(self.run)
+        choices = tuple(replace(base.choices[0], number=n, doi=f"10.1234/{n}",
+                                manual=n == 3) for n in range(1, 18))
+        cat = replace(base, choices=choices)
+        original = access_batch.Choice.reading_hint
+        calls = []
+
+        def counted(choice, include_pdf=False):
+            calls.append(choice.number)
+            return original(choice, include_pdf)
+
+        with patch.object(access_batch.Choice, "reading_hint", counted):
+            cat.suggest(2, visible=(1, 2), prefer_open=True)
+        self.assertEqual(calls, [1, 2])
+
+        def spread_hint(choice, include_pdf=False):
+            calls.append(choice.number)
+            label = "PMC 编号" if choice.number in (1, 3, 17) else "Frontiers"
+            return access_batch.ReadingHint(1, label)
+
+        calls.clear()
+        with patch.object(access_batch.Choice, "reading_hint", spread_hint):
+            self.assertEqual(cat.suggest(4, keep=(3, 17), visible=(1, 2),
+                                         history=access_batch.History(published=frozenset((17,))),
+                                         spread_platforms=True), (3, 17, 2, 1))
+        self.assertEqual(calls, [1, 2, 3, 17])
+
+        calls.clear()
+        with patch.object(access_batch.Choice, "reading_hint", counted):
+            cat.suggest(2, visible=(1, 2))
+            self.assertEqual(cat.suggest(2, keep=(3, 17), spread_platforms=True), (3, 17))
+            self.assertEqual(cat.suggest(2, visible=(), prefer_open=True), ())
+        self.assertEqual(calls, [])
+
     def test_platform_mix_shares_terms_then_balances_distinct_full_text_routes(self):
         cat = access_batch.catalog(self.run)
         choices = []
