@@ -195,7 +195,18 @@ _STEP_ORDER = {name: i for i, name in enumerate(_STEPS)}
 _GROUP_ORDER = {name: i for i, name in enumerate(LEAD_GROUPS.values())}
 
 
-def _lead_group(row: Lead, actions: dict) -> str:
+@dataclass(frozen=True)
+class _ReadingMatch:
+    """Only the fields that determine the question list and reading instructions."""
+
+    hits: tuple[str, ...]
+    target_doi: str | None
+    step: str
+    background: bool
+    caution: str
+
+
+def _lead_group(row: _ReadingMatch, actions: dict) -> str:
     if row.caution or row.step in REVIEW_HOLDS:
         return "hold"
     if row.step in {"review_abstract", "review_pdf"}:
@@ -207,7 +218,7 @@ def _lead_group(row: Lead, actions: dict) -> str:
     return "verify"
 
 
-def _advice(row: Lead, spec: dict) -> str:
+def _advice(row: _ReadingMatch, spec: dict) -> str:
     if row.caution:
         return row.caution
     if row.step in ("review_abstract", "review_pdf"):
@@ -237,34 +248,47 @@ def find_leads(items: list[Assignment], catalog: Catalog) -> list[dict]:
 
     # Identical text can recur in several batches. Cache only literal hits for
     # this outline, bounded by both text pairs and worst-case hit references.
-    @lru_cache(maxsize=min(512, 65536 // max(1, len(words))))
-    def hits_for(title: str, abstract: str) -> list[str]:
-        return lookup(title, abstract)
+    window = min(512, 65536 // max(1, len(words)))
+
+    @lru_cache(maxsize=window)
+    def hits_for(title: str, abstract: str) -> tuple[str, ...]:
+        return tuple(lookup(title, abstract))
+
+    def matches():
+        # Share long question lists within a bounded batch. Keep each source row,
+        # including its original position for ties in the final reading order.
+        size = max(1, window)
+        for start in range(0, len(catalog.leads), size):
+            batch: dict[_ReadingMatch, list[tuple[int, Lead]]] = defaultdict(list)
+            for index, row in enumerate(catalog.leads[start:start + size], start):
+                hits = hits_for(row.title, row.abstract) if words else ()
+                target = row.doi if row.doi in dois else None
+                if hits or target is not None:
+                    key = _ReadingMatch(hits, target, row.step, row.background, row.caution)
+                    batch[key].append((index, row))
+            # First occurrence order also preserves ties in next_steps.most_common().
+            yield from batch.items()
 
     results = []
-    for row in catalog.leads:
-        hits = hits_for(row.title, row.abstract) if words else []
-        targeted = dois.get(row.doi, set())
-        if not (hits or targeted):
-            continue
-        matched = sorted(targeted.union(*(terms[word] for word in hits)), key=positions.get)
+    for match, rows in matches():
+        targeted = dois.get(match.target_doi, set())
+        matched = sorted(targeted.union(*(terms[word] for word in match.hits)), key=positions.get)
         actions = defaultdict(list)
         for uid in matched:
             item = items[positions[uid]]
-            advice = _advice(row, item.spec)
-            item.next_steps[advice] += 1
+            advice = _advice(match, item.spec)
+            item.next_steps[advice] += len(rows)
             actions[advice].append(uid)
         groups = " / ".join("、".join(ids) + " · " + what for what, ids in actions.items())
-        group = LEAD_GROUPS[_lead_group(row, actions)]
-        values = dict(zip(LEAD_COLUMNS, (
-            row.run, row.number, row.candidate or "", " ".join(matched),
-            " ".join(uid for uid in matched if uid in targeted), "、".join(hits), _STEPS[row.step][0],
-            groups, row.title, row.doi, row.pmid, group,
-        ), strict=True))
-        # Preserve every row and its real location. A shared keyword is never
-        # a reason to merge similar papers or score their relevance.
-        order = (_GROUP_ORDER[group], _STEP_ORDER[row.step], not targeted, row.run, row.number)
-        results.append((order, values))
+        group = LEAD_GROUPS[_lead_group(match, actions)]
+        labels = (" ".join(matched), " ".join(uid for uid in matched if uid in targeted),
+                  "、".join(match.hits), _STEPS[match.step][0], groups)
+        for index, row in rows:
+            values = dict(zip(LEAD_COLUMNS, (
+                row.run, row.number, row.candidate or "", *labels, row.title, row.doi, row.pmid, group,
+            ), strict=True))
+            order = (_GROUP_ORDER[group], _STEP_ORDER[row.step], not targeted, row.run, row.number, index)
+            results.append((order, values))
     results.sort(key=lambda pair: pair[0])
     return [values for _, values in results]
 

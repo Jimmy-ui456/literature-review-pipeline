@@ -83,6 +83,55 @@ class ReadingTests(unittest.TestCase):
             self.assertEqual(match.call_count, 6)
             self.assertEqual([(r["总表序号"], r["命中词"]) for r in revised], [(2, ""), (6, "validation")])
 
+    def test_shared_display_text_preserves_individual_rows_counts_and_advice_order(self):
+        source = [pointer(n, "review_abstract", title=f"Machine learning {n}", doi=f"10.1234/{n}")
+                  for n in range(2, 1052)]
+        source[1].step = "review_pdf"
+        source[521].step = "review_pdf"
+        items, rows = self.rows(*source)
+        self.assertEqual(len(rows), len(source))
+        for item in items:
+            self.assertEqual(list(item.next_steps.items()), [("核对摘要", 1048), ("核对正文", 2)])
+        self.assertEqual([r["总表序号"] for r in rows[:2]], [3, 523])
+        for row in rows:
+            original = source[row["总表序号"] - 2]
+            self.assertEqual((row["题名"], row["DOI"], row["候选序号"]),
+                             (original.title, original.doi, original.candidate))
+        # The CSV retains every row. The in-memory table only needs a few copies of these long cells.
+        for column in ("涉及问题", "按问题核对"):
+            self.assertLess(len({id(r[column]) for r in rows}), 20)
+
+    def test_equal_sort_keys_keep_the_original_order_across_batches(self):
+        source = [pointer(2, "verify", title=("Machine learning " if n % 2 else "Validation ") + str(n))
+                  for n in range(513)]
+        items, rows = self.rows(*source)
+        self.assertEqual([row["题名"] for row in rows], [lead.title for lead in source])
+        self.assertEqual([sum(item.next_steps.values()) for item in items], [513, 256])
+
+    def test_equal_keywords_cannot_hide_distinct_targets_holds_or_reading_requirements(self):
+        self.spec["points"][0].update(pdf=True, dois=["10.1234/design"])
+        source = [pointer(n, "review_abstract") for n in range(2, 10)]
+        source[1].background = True
+        source[2].doi = "10.1234/design"
+        source[3].doi = "10.1234/required"
+        source[4].caution = "版本需核对"
+        source[5].caution = "书目信息冲突"
+        source[6].step = "review_pdf"
+        items, rows = self.rows(*source)
+        table = {row["总表序号"]: row for row in rows}
+        self.assertEqual([r["总表序号"] for r in rows], [6, 7, 8, 4, 5, 2, 9, 3])
+        self.assertEqual([table[n]["指定 DOI 的问题"] for n in (2, 4, 5)], ["", "design", "results"])
+        self.assertIn("综述仅作背景", table[3]["按问题核对"])
+        self.assertEqual(table[3]["复核分组"], "需补材料或换原始研究")
+        self.assertEqual(table[6]["按问题核对"], "design、results · 版本需核对")
+        self.assertEqual(table[7]["按问题核对"], "design、results · 书目信息冲突")
+        self.assertEqual(items[0].next_steps["需补全文证据"], 5)
+        self.assertEqual(items[1].next_steps["核对摘要"], 4)
+        source[0].caution = "后续变更"
+        refreshed = find_leads(items, Catalog(leads=source))
+        self.assertEqual(refreshed[0]["按问题核对"], "design、results · 后续变更")
+        self.assertEqual(items[1].next_steps["核对摘要"], 3)
+
     def test_doi_only_match_and_cross_run_hold(self):
         item = pointer(3, "review_pdf", title="Unknown title", doi="10.1234/required")
         item.caution = "同一编号另有更新通知"
