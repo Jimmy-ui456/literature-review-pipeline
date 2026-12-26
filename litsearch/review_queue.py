@@ -383,12 +383,16 @@ _INDEX_HOLDS = {
 }
 
 
+_PLATFORM_IDS = {"openaire": "openaire_product", "doaj": "doaj_article", "openalex": "openalex_work",
+                 "dblp": "dblp_key"}
+
+
 def _raw_text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _reported_year(payload: dict) -> str:
-    if {"openalex_work", "openaire_product", "doaj_article", "dblp_key"}.intersection(payload):
+def _reported_year(payload: dict, platform: bool) -> str:
+    if platform:
         return _raw_text(payload.get("year"))
     if year := _raw_text(payload.get("pubYear")):
         return year
@@ -420,7 +424,7 @@ def write_publication_dates(out: Path, provenance: dict, records: list[Record]) 
     return len(rows)
 
 
-def _reported_citation(payload: dict) -> tuple:
+def _reported_citation(payload: dict, platform: bool) -> tuple:
     """Untrusted display hints. Even a malformed observation must remain in the gap report."""
     def obj(value):
         return value if isinstance(value, dict) else {}
@@ -428,7 +432,7 @@ def _reported_citation(payload: dict) -> tuple:
     def texts(value):
         return " | ".join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ""
 
-    if {"openalex_work", "openaire_product", "doaj_article", "dblp_key"}.intersection(payload):
+    if platform:
         names = payload.get("authors")
         return (len(names) if isinstance(names, list) else "",
                 *(_raw_text(payload.get(k)) for k in ("journal", "volume", "issue", "pages")),
@@ -443,6 +447,35 @@ def _reported_citation(payload: dict) -> tuple:
             _raw_text(info.get("volume")), _raw_text(info.get("issue")),
             _raw_text(payload.get("pageInfo" if indexed else "page")), _raw_text(payload.get("article-number")),
             texts([journal.get("issn"), journal.get("essn")]) if indexed else texts(payload.get("ISSN")))
+
+
+def _reported_fields(payload: dict, route: dict) -> tuple:
+    """Use reference metadata only for display. Never turn it into record metadata."""
+    title = payload.get("title")
+    if isinstance(title, list):
+        title = " ".join(_raw_text(part) for part in title)
+    title = norm_title(_raw_text(title))
+    platform = any(key in payload for key in _PLATFORM_IDS.values())
+    year = _reported_year(payload, platform)
+    authors, journal, *details = _reported_citation(payload, platform)
+    original = title, year, journal
+    if not platform and route.get("kind") == "references" and route.get("direction") == "backward":
+        if route.get("provider") == "crossref" and "source" not in payload:
+            if "title" not in payload:
+                title = norm_title(_raw_text(payload.get("article-title")))
+            if "container-title" not in payload:
+                journal = _raw_text(payload.get("journal-title"))
+            if not {"issued", "published", "pubYear"}.intersection(payload):
+                value = _raw_text(payload.get("year"))
+                if re.fullmatch(r"[1-9][0-9]{3}", value):
+                    year = value
+        elif route.get("provider") == "europepmc" and payload.get("source") == "MED":
+            value = payload.get("pubYear")
+            if not year and type(value) is int and 1000 <= value <= 9999:
+                year = str(value)
+            if "journalInfo" not in payload:
+                journal = _raw_text(payload.get("journalAbbreviation"))
+    return title, year, (authors, journal, *details), original != (title, year, journal)
 
 
 def index_notice_ids(provenance: dict) -> set[str]:
@@ -494,8 +527,6 @@ def write_import_issues(out: Path, provenance: dict) -> dict:
     """Show raw bibliographic hints for the gaps before screening, never mint records or approvals."""
     conflicts = {item["candidate_id"]: " | ".join(sorted(set(item["conflicts"]) | set(item["computed_conflicts"])))
                  for item in provenance["candidates"]}
-    platforms = {"openaire": "openaire_product", "doaj": "doaj_article", "openalex": "openalex_work",
-                 "dblp": "dblp_key"}
     alerts = index_notice_ids(provenance)
     title_hints = _title_difference_hints(provenance)
     issues = Counter()
@@ -510,9 +541,7 @@ def write_import_issues(out: Path, provenance: dict) -> dict:
                 candidate_id = link["candidate_id"] if field == "observations" else ""
                 payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
                 route = item.get("route") if isinstance(item.get("route"), dict) else {}
-                title = payload.get("title")
-                if isinstance(title, list):
-                    title = " ".join(_raw_text(part) for part in title)
+                title, year, citation, from_reference = _reported_fields(payload, route)
                 source = _raw_text(payload.get("source"))
                 provider = _raw_text(route.get("provider"))
                 hold = _raw_text(payload.get(provider + "_hold")) if provider in ("openaire", "doaj", "dblp") else ""
@@ -543,16 +572,18 @@ def write_import_issues(out: Path, provenance: dict) -> dict:
                     issue, advice = "起始标识符", "起始标识符本身不是完整书目，请核对对应的检索结果。"
                 else:
                     issue, advice = "未能导入", "检查原始条目的标识符、题名和字段格式。"
+                if from_reference:
+                    advice += "所列引文信息尚未核实。"
                 related = payload.get(provider + "_doi_hints") if hold else None
                 related = " | ".join(_raw_text(d) for d in related) if isinstance(related, list) else ""
                 issues[issue] += 1
                 yield dict(zip(_IMPORT_HEADERS, (
-                    issue, advice, conflicts.get(candidate_id, ""), norm_title(_raw_text(title)),
-                    _reported_year(payload), _raw_text(payload.get("doi")) or _raw_text(payload.get("DOI")),
+                    issue, advice, conflicts.get(candidate_id, ""), title,
+                    year, _raw_text(payload.get("doi")) or _raw_text(payload.get("DOI")),
                     _raw_text(payload.get("id" if source == "MED" else "pmid")),
                     source or _raw_text(route.get("provider")), candidate_id, f"{field}[{index}]",
-                    *_reported_citation(payload), _raw_text(payload.get("pmcid")),
-                    _raw_text(payload.get(platforms[provider])) if provider in platforms else "", related,
+                    *citation, _raw_text(payload.get("pmcid")),
+                    _raw_text(payload.get(_PLATFORM_IDS[provider])) if provider in _PLATFORM_IDS else "", related,
                 ), strict=True))
 
     path = out / "import_issues.csv"
