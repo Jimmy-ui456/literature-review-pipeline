@@ -302,7 +302,7 @@ def recovery_plans(items: list[Assignment], sources: list[str]) -> list[dict]:
     result = []
     for n, (group, requests) in enumerate(zip(batches, seeds, strict=True)):
         plan = build_plan(keyword_topic(group), [], [{"doi": doi} for doi in requests],
-                          Budgets(page_size=20, depth=int(bool(requests))), sources=sources)
+                          recovery_budgets(has_dois=bool(requests)), sources=sources)
         # A single shared DOI lookup retains all owners, but the screening
         # vocabulary of this batch does not necessarily cover all of them.
         review = {}
@@ -315,3 +315,8 @@ def recovery_plans(items: list[Assignment], sources: list[str]) -> list[dict]:
                        "terms": {word: terms[word] for word in group}, "dois": requests,
                        "doi_review": review, "plan": plan})
     return result
+
+
+def recovery_budgets(*, has_dois: bool) -> Budgets:
+    """Keep the offline preview and the saved keyword plan on the same limits."""
+    return Budgets(page_size=20, depth=int(has_dois))

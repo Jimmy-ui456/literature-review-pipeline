@@ -10,7 +10,7 @@ from .outputs import _write_csv
 from .synthesis_coverage import write_coverage
 from .synthesis_draft import Block
 from .synthesis_editor import editor
-from .synthesis_plan import LEAD_GROUPS, ROLES
+from .synthesis_plan import LEAD_GROUPS, ROLES, recovery_budgets
 from .synthesis_sources import Catalog, Claim
 
 _STYLE = """
@@ -193,6 +193,25 @@ def _reading(leads: list[dict], summary: dict) -> str:
     return "".join(html)
 
 
+def _budget_warning(batch: dict, sources: int) -> str:
+    """Count shared terms and DOI routes once. Further pages depend on the results."""
+    seeds = len(batch["dois"])
+    budget = recovery_budgets(has_dois=bool(seeds))
+    limit = min(budget.requests, budget.pages)
+    first = len(batch["terms"]) * sources + seeds
+    if first > limit:
+        extra = "、每个 DOI 解析一次" if seeds else ""
+        reason = f"每个词在每个来源查一页{extra}，首轮需 {first} 页，已超出预算。"
+    elif budget.depth and first + 2 * seeds > limit:
+        reason = (f"若每个 DOI 再查一页参考文献和一页引用它的文献，连同首轮共需 {first + 2 * seeds} 页，"
+                  "可能超出预算。")
+    else:
+        return ""
+    fields = "coverage 和 seed_routes" if seeds else "coverage"
+    return (f'<p class="wip">预算提示　本批最多 {budget.pages} 页、{budget.requests} 次请求。{reason}'
+            f'执行后请在 discovery.json 中核对 {fields}，区分未查询和零命中。</p>')
+
+
 def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Block], summary: dict,
                  plans: list[dict], leads: list[dict], changes: list[dict] | None = None) -> None:
     title = h(outline["title"])
@@ -257,7 +276,8 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
     if plans:
         html.append('<p>已合并相同检索词。当前只生成离线计划，尚未联网。新结果仍需单独筛选和人工审核。</p>')
         for i, plan in enumerate(plans, 1):
-            html.append(f'<a href="{plan["file"]}">第 {i} 批计划</a> · {h("、".join(outline["sources"]))}<ul>')
+            warning = _budget_warning(plan, len(outline["sources"]))
+            html.append(f'<a href="{plan["file"]}">第 {i} 批计划</a> · {h("、".join(outline["sources"]))}{warning}<ul>')
             for term, ids in plan["terms"].items():
                 html.append(f'<li>{h(term)}　→　{h("、".join(ids))}</li>')
             for doi, ids in plan["dois"].items():
