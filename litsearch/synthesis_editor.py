@@ -5,21 +5,29 @@ import json
 
 from .synthesis_draft import Block
 from .synthesis_plan import ROLES
-from .synthesis_sources import Catalog
+from .synthesis_sources import Catalog, Claim
+
+
+def _choice(c: Claim) -> dict:
+    cards = c.data["evidence"]
+    places = c.locations
+    quotes = [] if c.caution else [{"id": card["id"], "quote": card["quote"]}
+                                   for card in cards if card.get("eligible") is True]
+    if not c.caution and len(quotes) != len(places):
+        places = [loc for card, loc in zip(cards, places, strict=True) if card.get("eligible") is True]
+    return {"id": c.uid, "title": c.paper["title"], "doi": c.paper["doi"] or c.key, "role": c.paper["role"],
+            "text": c.text, "where": " / ".join(places), "pdf": c.pdf, "quantitative": c.data["kind"] == "quantitative",
+            "caution": c.caution, "runs": c.runs, "quotes": quotes}
 
 
 def editor(outline: dict, catalog: Catalog, blocks: list[Block]) -> str:
-    choices = [{"id": c.uid, "title": c.paper["title"], "doi": c.paper["doi"] or c.key, "role": c.paper["role"],
-                "text": c.text, "where": c.location, "pdf": c.pdf, "quantitative": c.data["kind"] == "quantitative",
-                "caution": c.caution, "runs": c.runs,
-                "quotes": [] if c.caution else [{"id": card["id"], "quote": card["quote"]}
-                                                for card in c.data["evidence"] if card.get("eligible") is True]}
-               for c in catalog.claims.values()]
+    choices = [_choice(c) for c in catalog.claims.values()]
     payload = {"outline": outline, "choices": choices, "roles": ROLES,
                "locked": [block.item.uid for block in blocks if block.locked],
                "suggested": {block.item.uid: block.item.suggestions for block in blocks}}
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
-    return _FORM + '<script type="application/json" id="data">' + encoded + '</script><script>' + _SCRIPT + '</script>'
+    return "".join((_FORM, '<script type="application/json" id="data">', encoded,
+                    '</script><script>', _SCRIPT, '</script>'))
 
 
 _FORM = """
@@ -60,6 +68,7 @@ _FORM = """
 _SCRIPT = r"""
 'use strict';
 const $ = id => document.getElementById(id);
+const node = tag => document.createElement(tag);
 const {outline, choices, roles, locked, suggested} = JSON.parse($('data').textContent);
 const lookup = new Map(choices.map(c=>[c.id,c])), points=outline.points;
 // Previous drafts are bound by ID. Never reissue an original or newly allocated ID.
@@ -83,15 +92,16 @@ function resetChoices(){
   $('candidates').scrollTop=0;
 }
 function quotePreview(c){
-  const panel=document.createElement('details'), title=document.createElement('summary');
+  const panel=node('details'), title=node('summary');
   panel.className='hint';
   title.textContent='核对原句 · '+c.quotes.length+' 条';
   panel.append(title);
   panel.addEventListener('toggle',()=>{
-    for(const card of c.quotes){
-      const quote=document.createElement('blockquote'), id=document.createElement('small');
+    const places=c.where.split(' / ');
+    for(const [i,card] of c.quotes.entries()){
+      const quote=node('blockquote'), id=node('small');
       quote.textContent=card.quote;
-      id.textContent=card.id;
+      id.textContent=card.id+(places.length===c.quotes.length?' · '+places[i]:'');
       quote.append(id); panel.append(quote);
     }
   },{once:true});
@@ -110,14 +120,14 @@ function redrawChoices(){
   $('selection').textContent='已关联 '+assigned.size+' 项'+
     (frozen?' · 上一版已锁定':full?' · 已达上限，请先取消一项':'');
   function row(id){
-    const c=lookup.get(id), el=document.createElement('label'), cb=document.createElement('input');
+    const c=lookup.get(id), el=node('label'), cb=node('input');
     cb.type='checkbox'; cb.checked=assigned.has(id); cb.disabled=frozen||(full&&!cb.checked);
     cb.addEventListener('change',()=>{
       const y=box.scrollTop;
       if(cb.checked) current.claims.push(id); else current.claims=current.claims.filter(k=>k!==id);
       changed(); redrawChoices(); box.scrollTop=y;
     });
-    const wrap=document.createElement('span'), meta=document.createElement('small');
+    const wrap=node('span'), meta=node('small');
     if(!c||!allowed(c)) el.className='warning';
     const label=!c?'关联已失效，请取消选择':!allowed(c)?(c.caution||'不满足当前条件，需重新选择'):
       hints.has(id)?'原报告建议':'';
@@ -210,7 +220,7 @@ $('planner').onsubmit=e=>{
     ||p.min_papers<1||p.min_papers>500||p.terms.length>100||p.dois.length>100||p.claims.length>500);
   if(problem){show(problem);$('notice').textContent='请核对章节、问题、篇数和条数限制。';return}
   if(!outline.title.trim()){$('title').focus();return}
-  const link=document.createElement('a');
+  const link=node('a');
   link.href=URL.createObjectURL(new Blob([JSON.stringify(outline,null,2)],{type:'application/json'}));
   link.download='outline.next.json'; link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),5000);
   dirty=false; $('edit-open').textContent='编辑大纲与关联'; $('notice').textContent='请将下载的大纲交给文献库助手重新核对。';

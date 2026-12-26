@@ -102,10 +102,19 @@ def write_tables(folder: Path, blocks: list[Block], catalog: Catalog) -> None:
 
 
 def _claim(row: Claim) -> str:
-    cards = "".join(f'<blockquote>{h(c["quote"])}<small>{h(c["id"])}</small></blockquote>'
-                    for c in row.data["evidence"])
-    return (f'<li>{h(row.text)}<small>{h(row.paper["title"])} · {h(row.key)} · {h(row.location)}</small>'
-            f'<details><summary>原句与证据编号</summary><code>{row.uid}</code>{cards}</details></li>')
+    evidence = row.data["evidence"]
+    places = row.locations
+    multiple = len(evidence) > 1
+    header = row.paper["title"] + " · " + row.key
+    if len(places) == 1:
+        header += " · " + places[0]
+    cards = []
+    for i, card in enumerate(evidence):
+        label = places[i] + "　" + card["id"] if multiple else card["id"]
+        cards.append(f'<blockquote>{h(card["quote"])}<small>{h(label)}</small></blockquote>')
+    # The enclosing question is collapsed. On opening it, keep every location visible.
+    return (f'<li>{h(row.text)}<small>{h(header)}</small><details{" open" if multiple else ""}>'
+            f'<summary>原句与编号</summary><code>{row.uid}</code>{"".join(cards)}</details></li>')
 
 
 def _point(block: Block, n: int) -> str:
