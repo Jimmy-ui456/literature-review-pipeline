@@ -36,6 +36,26 @@ REFERENCE_LABEL = re.compile(rf"(?:\[(?={_LABEL_BODY}\])|［(?={_LABEL_BODY}］)
 _MAX_SPAN = 500
 _MAX_ITEMS = 4096
 
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_WORD_CONTROLS = {_W + "tab": "\t", _W + "ptab": "\t", _W + "br": "\n", _W + "cr": "\n",
+                  _W + "noBreakHyphen": "\u2011"}
+
+
+def word_piece(node) -> str:
+    """Read visible text in document order with either ElementTree or lxml."""
+    if node.tag == _W + "t":
+        return node.text or ""
+    if node.tag == _W + "tab" and (_W + "pos" in node.attrib or _W + "val" in node.attrib):
+        # A paragraph tab-stop definition does not insert a character.
+        return ""
+    # Formatting changes and cached lastRenderedPageBreak markers are invisible.
+    return _WORD_CONTROLS.get(node.tag, "")
+
+
+def word_text(element) -> str:
+    """Use the same coordinate system for scans, replacement and verification."""
+    return "".join(word_piece(node) for node in element.iter())
+
 
 def bracket_matches(text: str):
     """Return original offsets, excluding brackets embedded in URLs or DOI names."""

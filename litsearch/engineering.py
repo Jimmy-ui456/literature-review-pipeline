@@ -20,7 +20,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE, bibliography_dois,
-                               bracket_matches, rendered_numbers)
+                               bracket_matches, rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -179,8 +179,7 @@ def _document_input(path: Path, *, fingerprint: bool,
             raise ValueError("Invalid DOCX XML") from exc
         if inspect_word:
             inspect_word(xml, root)
-        return ["".join(t.text or "" for t in p.findall(".//w:t", NS))
-                for p in root.findall(".//w:body//w:p", NS)], file_hash
+        return [word_text(p) for p in root.findall(".//w:body//w:p", NS)], file_hash
     if path.suffix.lower() not in {".md", ".txt"}:
         raise ValueError("document must be DOCX/Markdown/plain text")
     text, file_hash = _decode_input(path.read_bytes(), fingerprint)
