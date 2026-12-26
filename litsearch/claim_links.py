@@ -37,7 +37,7 @@ _HINTS = {
     "multiple_sources": "同一句对应多篇已审文献，请逐篇确认读数归属和条件是否可比",
     "withheld_source": "其他审核批次有冲突、排除或出版更新提示",
     "citation_position": "引文位于句中或句首，请核对其所指范围",
-    "word_fields_uncertain": "动态引文、修订或隐藏文字需要在 Word 中核对",
+    "word_fields_uncertain": "请在 Word 中核对引文域、页码或交叉引用，以及修订和隐藏文字",
 }
 
 
@@ -235,10 +235,57 @@ def _claim_entry(claim) -> dict:
             "readings": claim.data.get("quantity_check", {}).get("matches", [])}
 
 
+def _ordinary_field_markers(root) -> dict[int, list[int]]:
+    """Locate numeric markers that borrow visible text from non-citation fields."""
+    from .citation_numbers import NUMERIC_GROUPS, word_piece
+
+    w = "{" + NS["w"] + "}"
+    ordinary = set()
+    stack = []
+    for el in root.iter():
+        if el.tag == w + "fldSimple":
+            ordinary.update(el.iter(w + "t"))
+        elif el.tag == w + "fldChar":
+            kind = el.get(w + "fldCharType")
+            if kind == "begin":
+                stack.append("")
+            elif kind == "end" and stack:
+                stack.pop()
+        elif el.tag == w + "instrText" and stack and len(stack[-1]) < 32:
+            # The full payload is checked separately by the Zotero verifier.
+            stack[-1] = (stack[-1] + (el.text or "")).lstrip()[:32]
+        elif el.tag == w + "t" and stack and any(not code.startswith("ADDIN ZOTERO_") for code in stack):
+            ordinary.add(el)
+    if not ordinary:
+        return {}
+
+    affected = {}
+    number = 0
+    for paragraph in root.findall(".//w:body//w:p", NS):
+        # Mirror split_document's trimming and numbering without modifying the
+        # draft, its text, the position of a repeated sentence or its digest.
+        parts = [(piece.replace("\u200b", ""), el in ordinary) for el in paragraph.iter()
+                 if (piece := word_piece(el))]
+        raw = "".join(s for s, _ in parts)
+        if not raw.strip():
+            continue
+        number += 1
+        if not any(flag for _, flag in parts):
+            continue
+        mask = b"".join((b"\x01" if flag else b"\x00") * len(s) for s, flag in parts)
+        leading = len(raw) - len(raw.lstrip())
+        for mark in bracket_matches(raw):
+            if NUMERIC_GROUPS.fullmatch(mark[0]) and mask.find(b"\x01", mark.start(), mark.end()) >= 0:
+                affected.setdefault(number, []).append(mark.start() - leading)
+    return affected
+
+
 def audit(document: Path, catalog: Catalog) -> dict:
     word_issues = []
+    field_markers = {}
 
     def inspect_word(xml, root):
+        field_markers.update(_ordinary_field_markers(root))
         codes = "".join(t.text or "" for t in root.findall(".//w:instrText", NS))
         codes += "".join(t.get("{" + NS["w"] + "}instr", "") for t in root.findall(".//w:fldSimple", NS))
         if any(root.find(".//w:" + name, NS) is not None for name in ("del", "ins", "vanish", "moveFrom")):
@@ -272,8 +319,18 @@ def audit(document: Path, catalog: Catalog) -> dict:
     rows, unassessed = [], 0
     for p, paragraph in enumerate(body, 1):
         fingerprint = None
+        markers = iter(field_markers.get(p, ()))
+        suspect = next(markers, None)
+        cursor = 0
         for n, sentence in enumerate(_sentences(paragraph), 1):
-            result = index.inspect(sentence, references, duplicate, word_issues)
+            local_issues = word_issues
+            if suspect is not None:
+                cursor = paragraph.index(sentence, cursor) + len(sentence)
+                if suspect < cursor:
+                    local_issues = ["ordinary_field_in_citation"]
+                    while suspect is not None and suspect < cursor:
+                        suspect = next(markers, None)
+            result = index.inspect(sentence, references, duplicate, local_issues)
             if result is None:
                 unassessed += 1
                 continue
