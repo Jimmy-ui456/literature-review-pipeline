@@ -2,10 +2,17 @@
 import json
 import unittest
 
-from litsearch.jsonio import loads
+from litsearch.jsonio import _unique_object, loads
 
 
 class StrictJSONTests(unittest.TestCase):
+    def test_standalone_hook_rejects_duplicate_without_echoing_key(self):
+        raw = '{"evidence":[{"diagnostic_probe":1,"diagnostic_probe":2}]}'
+        with self.assertRaisesRegex(ValueError, "duplicate JSON key") as caught:
+            json.loads(raw, object_pairs_hook=_unique_object)
+        self.assertNotIn("diagnostic_probe", str(caught.exception))
+        self.assertNotIn("diagnostic_probe", repr(caught.exception))
+
     def test_unencodable_literal_and_escaped_text_fail_in_keys_and_values(self):
         for bad in ("\ud800", "\udfff", "\ud800\udfff", r"\uD800", r"\udFfF", r"\ud83dA"):
             for source in ('"%s"', '{"%s": [0]}', '[{"key": "%s"}]'):

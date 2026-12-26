@@ -30,6 +30,10 @@ def read_bounded(path: Path, limit: int, too_large: str, *,
 class _DuplicateKey(ValueError):
     """Defer the diagnostic until the caller's permitted field names are known."""
 
+    def __init__(self, key: str):
+        self.key = key
+        super().__init__("JSON 包含重复字段 (duplicate JSON key)")
+
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     result = dict(pairs)
@@ -93,7 +97,7 @@ def loads(source: bytes | str, *, diagnostic_keys: frozenset[str] | None = None)
             _validate_tree(value, check_text)
         return value
     except _DuplicateKey as exc:
-        key = exc.args[0]
+        key = exc.key
         name = f" {key[:80]!r}" if diagnostic_keys is None or key in diagnostic_keys else ""
         raise ValueError(f"JSON 包含重复字段{name} (duplicate JSON key)") from None
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
