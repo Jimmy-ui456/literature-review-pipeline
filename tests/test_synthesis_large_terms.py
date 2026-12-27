@@ -23,6 +23,33 @@ class LargeOutlineTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.assertEqual(index.hits(*fields), core.keyword_hits(terms, *fields))
 
+    def test_sparse_short_phrases_do_not_require_extra_full_text_passes(self):
+        short = ("a", "AI", "i", "δ", "城市", "模型", "i", "a b", "-", "c++")
+        terms = short + tuple(f"{i:04d} method" for i in range(80))
+        index = core.KeywordIndex(terms)
+        fields = [("a-b AI模型 — İ", "0079 method C++"), ("城市", "δ"), ("a", "b"),
+                  ("０000 method", "i ‐ AI"), ("i", "0078 method")]
+        for pair in fields:
+            self.assertEqual(index.hits(*pair), core.keyword_hits(terms, *pair))
+        self.assertEqual(index.widths, {4})
+
+    def test_medium_outline_indexes_distinct_lookups_without_counting_repeated_leads(self):
+        points = [dict(id=f"p{i}", section="验证", question="哪些方法？",
+                       terms=[f"model {i:02d} test {j:02d}" for j in range(100)]) for i in range(21)]
+        outline = normalize_outline(dict(schema_version=1, title="验证", points=points))
+        for distinct in (3, 40):
+            leads = [Lead(1, i+1, i+1, f"study {i % distinct}", "model 20 test 99", "", "", "verify", False)
+                     for i in range(80)]
+            catalog = Catalog(leads=leads)
+            with self.subTest(distinct=distinct), patch.object(
+                    core.KeywordIndex, "_build", autospec=True, side_effect=core.KeywordIndex._build) as build:
+                items = assign(outline, catalog)
+                entries = find_leads(items, catalog)
+                self.assertEqual(len(entries), len(leads))
+                self.assertEqual({e["涉及问题"] for e in entries}, {"p20"})
+                self.assertEqual(sum(items[-1].next_steps.values()), len(leads))
+                self.assertEqual(build.call_count, int(distinct == 40))
+
     def test_large_term_list_reuses_preparation_without_joining_fields(self):
         terms = tuple(f"validation protocol {i:05d}" for i in range(4100))
         rows = [("model " + terms[i], terms[4099-i]) for i in range(9)]

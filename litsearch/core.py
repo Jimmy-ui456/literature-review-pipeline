@@ -338,12 +338,13 @@ def keyword_hits(terms: Iterable[str], *fields: str) -> list[str]:
 class KeywordIndex:
     """Batch the existing phrase prefilter for repeated queries with a large vocabulary."""
 
-    def __init__(self, terms: tuple[str, ...]):
+    def __init__(self, terms: tuple[str, ...], *, direct_scans: int = 2):
         self.terms = tuple(terms)
         self.phrases = tuple(_required_phrase(term) for term in self.terms)
-        self._queries = 0
+        self._direct_scans = direct_scans
         self.buckets: dict[str, list[int]] = defaultdict(list)
         self.widths: set[int] = set()
+        self._literals: tuple[str, ...] = ()
 
     def _build(self) -> None:
         # Group by a small, necessary substring. A difference from the preceding
@@ -356,6 +357,12 @@ class KeywordIndex:
             self.buckets[phrase[max(0, end - 4):end]].append(i)
             previous = phrase
         self.widths = {len(key) for key in self.buckets if key}
+        # A few short terms should not require extra passes over every field.
+        # Keep the single-width scan as is and split only mixed vocabularies.
+        if len(self.widths) > 1:
+            counts = Counter(map(len, self.buckets))
+            self.widths = {n for n, count in counts.items() if count > 64}
+            self._literals = tuple(k for k in self.buckets if k and len(k) not in self.widths)
 
     def hits(self, *fields: str) -> list[str]:
         if len(self.terms) < 12:
@@ -366,13 +373,15 @@ class KeywordIndex:
         key = "\n".join(_phrase_key(text.text) for text in texts)
         # Exact text reuse may turn thousands of leads into one or two queries.
         # Start with the prepared phrases and build buckets only on further use.
-        self._queries += 1
-        if self._queries <= 2:
+        if self._direct_scans > 0:
+            self._direct_scans -= 1
             terms = (term for term, phrase in zip(self.terms, self.phrases) if phrase in key)
             return _match_keyword_fields(terms, texts)
         if not self.buckets:
             self._build()
         found = {""}  # Some punctuation-only terms have an empty prefilter key.
+        if self._literals:
+            found.update(part for part in self._literals if part in key)
         for width in self.widths:
             for start in range(len(key) - width + 1):
                 piece = key[start:start + width]
