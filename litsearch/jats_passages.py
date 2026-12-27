@@ -264,6 +264,19 @@ def _needles(terms: Iterable[str]) -> dict[str, str]:
     return needles
 
 
+def _preview_terms(near_text: str | None, context_terms: list[str] | None) -> dict[str, str] | None:
+    if context_terms is None:
+        return _needles([near_text]) if near_text is not None else None
+    if near_text is not None:
+        raise ValueError("--context-terms 和 --near-text 不能同时使用")
+    if not isinstance(context_terms, list) or not 2 <= len(context_terms) <= 16:
+        raise ValueError("--context-terms 需要 2 至 16 个不同的文字片段")
+    terms = _needles(context_terms)
+    if len(terms) != len(context_terms):
+        raise ValueError("--context-terms 合并空白并忽略大小写后有重复项")
+    return terms
+
+
 def _match(passage: JatsPassage, terms: dict[str, str]) -> tuple[list[str], tuple[int, int] | None]:
     found = set()
     first = None
@@ -372,8 +385,35 @@ def _expand_positions(rows: list[dict]) -> None:
             row["references"] = list(row["references"])
 
 
+def _term_columns(passage: JatsPassage, parts: list[str], terms: list[str],
+                  first: int, end: int, shift: int) -> list[int | None]:
+    """Start column of each first fully visible match in prose, excluding rendered markers."""
+    columns: list[int | None] = [None] * len(terms)
+    words = [term.casefold() for term in terms]
+    cursor = 0
+    for segment, rendered in zip(passage.segments, parts, strict=True):
+        stop = cursor + len(rendered)
+        if stop > first and isinstance(segment, str):
+            start = max(first, cursor)
+            text = segment[start - cursor:end - cursor]
+            folded = text.casefold()
+            # A fold can expand one character into several. Map this bounded
+            # slice once for all terms, without retaining a map of the paragraph.
+            offsets = None
+            if len(folded) != len(text):
+                offsets = [k for k, char in enumerate(text) for _ in char.casefold()]
+            for i, word in enumerate(words):
+                if columns[i] is None and (pos := folded.find(word)) >= 0:
+                    columns[i] = start + shift + 1 + (pos if offsets is None else offsets[pos])
+        if stop >= end:
+            break
+        cursor = stop
+    return columns
+
+
 def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
-             reference_positions: bool = False, tables: _TablePage | None = None) -> dict:
+             reference_positions: bool = False, tables: _TablePage | None = None,
+             context: list[str] | None = None) -> dict:
     refs = []
     parts = []
     cursor = 0
@@ -428,11 +468,16 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
     prefix = "…" if left else ""
     preview = prefix + visible + ("…" if len(text) > right else "")
     complete = len(refs) == count
-    if reference_positions and refs:
+    result = {"preview": preview, "references": refs, "reference_count": count,
+              "references_complete": complete}
+    if (reference_positions and refs) or context is not None:
         first = left + len(window) - len(window.lstrip())
-        refs = _positioned_refs(refs, first, first + len(visible), len(prefix) - first)
-    return {"preview": preview, "references": refs, "reference_count": count,
-            "references_complete": complete}
+        end, shift = first + len(visible), len(prefix) - first
+        if reference_positions and refs:
+            result["references"] = _positioned_refs(refs, first, end, shift)
+        if context is not None:
+            result["term_columns"] = _term_columns(passage, parts, context, first, end, shift) if context else []
+    return result
 
 
 def _source(raw: bytes, doi: str, reading: bytes | None) -> tuple[str, Element, _Alignment | None, str]:
@@ -470,7 +515,8 @@ def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str]
     result = {"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
               "part": passage.part, "id": passage.id, "terms": found,
               "reading_line": aligned.line(passage) if aligned else None,
-              **_details(passage, match, reference_positions=reference_positions, tables=tables)}
+              **_details(passage, match, reference_positions=reference_positions, tables=tables,
+                         context=found if focus and len(focus) > 1 else None)}
     if focus:
         result["focus_matched"] = bool(found)
     if tables is not None and tables.wanted is not None:
@@ -481,7 +527,8 @@ def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str]
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
            source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
            offset: int = 0, limit: int = 20, reference_positions: bool = False,
-           table_mentions: bool = False, near_text: str | None = None, match_rid: str | None = None) -> dict:
+           table_mentions: bool = False, near_text: str | None = None, match_rid: str | None = None,
+           context_terms: list[str] | None = None) -> dict:
     """Find phrases, table markers or a numbered location. No evidence or approval is produced."""
     checksum = _input_digest(raw, reading, offset, limit)
     if source_anchor and xml_path:
@@ -489,6 +536,8 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     position = xml_path or source_anchor
     if near_text is not None and not position:
         raise ValueError("--near-text 只能与正文位置一起使用")
+    if context_terms is not None and not position:
+        raise ValueError("--context-terms 只能与正文位置一起使用")
     if match_rid is not None and (not table_mentions or not isinstance(match_rid, str)
                                   or not 1 <= len(match_rid) <= _MAX_RID or not match_rid.isprintable()
                                   or " " in match_rid):
@@ -507,7 +556,7 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
             raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
         selection = "text"
     needles = _needles(terms) if terms else None
-    focus = _needles([near_text]) if near_text is not None else None
+    focus = _preview_terms(near_text, context_terms)
     article_type, body, aligned, status = _source(raw, doi, reading)
     matches, rows = 0, []
     if table_mentions:
@@ -537,13 +586,15 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     if match_rid is not None:
         result.update(match_rid=match_rid, rid_matches=matches - tables.unresolved,
                       rid_unresolved=tables.unresolved)
+    if context_terms is not None:
+        result["context_terms"] = list(focus.values())
     return result
 
 
 def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | None = None,
                  source_anchors: list[str] | None = None, xml_paths: list[str] | None = None,
                  offset: int = 0, limit: int | None = None, reference_positions: bool = False,
-                 near_text: str | None = None) -> dict:
+                 near_text: str | None = None, context_terms: list[str] | None = None) -> dict:
     """Replay distinct positions of one numbering system in one traversal, in caller order."""
     if (xml_paths is None) == (source_anchors is None):
         raise ValueError("请只选一种正文位置，不能混用远程编号和 XML 路径")
@@ -564,7 +615,7 @@ def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | N
         groups[position] = None
 
     # Validate positions first, but keep result buffers out of the XML parsing peak.
-    focus = _needles([near_text]) if near_text is not None else None
+    focus = _preview_terms(near_text, context_terms)
     article_type, body, aligned, status = _source(raw, doi, reading)
     for position in groups:
         groups[position] = {"requested": position, "matches": 0, "locations": []}
@@ -580,10 +631,13 @@ def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | N
             _expand_positions(group["locations"])
         group["status"] = "pending_review" if group["matches"] else "no_matching_passages"
         group["more"] = group["matches"] > offset + limit
-    return {"science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
-            "source_bytes": len(raw), "scope": "body_prose", "selection": "xml_path" if local else "source_anchor",
-            "source_sha256": checksum, "reading_status": status,
-            "offset": offset, "limit": limit, "results": list(groups.values())}
+    result = {"science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
+              "source_bytes": len(raw), "scope": "body_prose", "selection": "xml_path" if local else "source_anchor",
+              "source_sha256": checksum, "reading_status": status,
+              "offset": offset, "limit": limit, "results": list(groups.values())}
+    if context_terms is not None:
+        result["context_terms"] = list(focus.values())
+    return result
 
 
 def _read(path: Path) -> bytes:
@@ -622,13 +676,18 @@ def main(argv: list[str] | None = None) -> int:
                         help="配合 --table-mentions 只保留涉及指定表格标识或无法判定的片段")
     parser.add_argument("--near-text", action=_SingleSourceValue, metavar="TEXT",
                         help="在指定位置的每个返回片段内预览首处匹配。未找到时保留原预览，输出紧凑 JSON")
+    parser.add_argument("--context-terms", action=_SingleSourceValue, nargs="+", metavar="TEXT",
+                        help="在指定段落核对 2 至 16 个不同的文字片段，列出命中词及其预览列号")
     parser.add_argument("--preview-columns", action="store_true", help="标注交叉引用所在标记在预览中的列号，输出紧凑 JSON")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
     parser.add_argument("--limit", type=int, help="默认最多 20 条，批量时按位置分别分页，总上限 100 条")
     args = parser.parse_args(argv)
     batch = args.batch_xml_paths is not None or args.batch_source_anchors is not None
-    if args.near_text is not None and not (batch or args.source_anchor or args.xml_path):
+    bound = batch or args.source_anchor or args.xml_path
+    if args.near_text is not None and not bound:
         parser.error("--near-text 只能与正文位置一起使用")
+    if args.context_terms is not None and (args.near_text is not None or not bound):
+        parser.error("--context-terms 只能与正文位置一起使用，不能同时使用 --near-text")
     if args.match_rid is not None and not args.table_mentions:
         parser.error("--match-rid 只能与 --table-mentions 一起使用")
     try:
@@ -638,18 +697,22 @@ def main(argv: list[str] | None = None) -> int:
             data = locate_batch(raw, args.doi, source_sha256=args.source_sha256 or "", reading=reading,
                                 source_anchors=args.batch_source_anchors, xml_paths=args.batch_xml_paths,
                                 offset=args.offset, limit=args.limit, reference_positions=args.preview_columns,
-                                near_text=args.near_text)
+                                near_text=args.near_text, context_terms=args.context_terms)
         else:
             data = locate(raw, args.doi, args.find, offset=args.offset, limit=20 if args.limit is None else args.limit,
                           source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
                           xml_path=args.xml_path or "", reading=reading, reference_positions=args.preview_columns,
                           table_mentions=args.table_mentions, near_text=args.near_text,
-                          match_rid=args.match_rid)
+                          match_rid=args.match_rid, context_terms=args.context_terms)
         del raw, reading
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
         return 1
-    if args.preview_columns or args.near_text is not None or args.match_rid is not None:
+    if args.context_terms is not None:
+        # A dense page can include 100 parts and 16 matches per part.
+        json.dump(data, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+        print()
+    elif args.preview_columns or args.near_text is not None or args.match_rid is not None:
         print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     else:
         print(json.dumps(data, ensure_ascii=False, indent=1 if batch else 2))

@@ -120,6 +120,88 @@ def article(body, *, doi=DOI, extra=""):
 
 
 class LocationTests(unittest.TestCase):
+    def test_context_terms_track_visible_body_words_and_report_hidden_hits(self):
+        raw = article('<sec><title>Intro</title><p>' + 'ß ' * 350 +
+                      'Read <italic>Straße</italic> 0.938 <xref ref-type="bibr" rid="r1">42</xref> tail. ' +
+                      'u' * 620 + ' late 42</p><p>Another condition.</p></sec>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), source_anchor="body/sec[1]/p[2]",
+                    reference_positions=True)
+        words = ["late", "42", "0.9", " READ   STRASSE ", "Another", "尾", "tail"]
+        result = locate(raw, DOI, [], context_terms=words, **args)
+        row, = result["locations"]
+        self.assertEqual((result["matches"], result["science_approval"]), (1, "none"))
+        self.assertEqual(result["context_terms"], ["late", "42", "0.9", "READ STRASSE", "Another", "尾", "tail"])
+        self.assertEqual(row["terms"], ["late", "42", "0.9", "READ STRASSE", "tail"])
+        self.assertTrue(row["focus_matched"])
+        self.assertEqual(row["term_columns"][:2], [None, None])
+        self.assertIn("〔引用 42〕", row["preview"])
+        for col, literal in zip(row["term_columns"][2:], ["0.9", "Read Straße", "tail"], strict=True):
+            self.assertEqual(row["preview"][col - 1:col - 1 + len(literal)], literal)
+        self.assertEqual(row["references"], locate(raw, DOI, [], near_text="Read", **args)["locations"][0]["references"])
+        self.assertIn("0.938", row["preview"])
+
+    def test_context_columns_exclude_a_partial_word_at_the_preview_boundary(self):
+        raw = article('<p>start <xref ref-type="bibr" rid="a">34</xref> 34 ' + 'x' * 530 + ' MatchTargetAfter</p>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), xml_path="body/p[1]")
+        row, = locate(raw, DOI, [], context_terms=["MatchTargetAfter", "start", "34"], **args)["locations"]
+        self.assertTrue(row["preview"].endswith("…"))
+        self.assertIn(" Match", row["preview"])
+        self.assertNotIn("MatchTargetAfter", row["preview"])
+        self.assertIsNone(row["term_columns"][0])
+        self.assertEqual(row["term_columns"][1], 1)
+        number = row["preview"].rindex("34") + 1
+        self.assertEqual(row["term_columns"][2], number)
+
+    def test_context_terms_preserve_unmatched_parts_and_do_not_search_across_markers(self):
+        raw = article('<p>AB<sup>1</sup>CD<table-wrap><caption>inside</caption></table-wrap>题目🙂 Aß</p>'
+                      '<p>No hit.</p>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), xml_paths=["body/p[2]", "body/p[1]", "body/p[8]"],
+                    context_terms=["ABCD", "inside", "1", "🙂", "SS"], limit=1)
+        initial = jats_passages.locate_batch(raw, DOI, **args)
+        self.assertEqual(initial["context_terms"], args["context_terms"])
+        other, split, absent = initial["results"]
+        self.assertEqual((other["matches"], split["matches"], split["more"]), (1, 2, True))
+        self.assertEqual(absent["status"], "no_matching_passages")
+        for group in (other, split):
+            row, = group["locations"]
+            self.assertEqual((row["focus_matched"], row["terms"], row["term_columns"]), (False, [], []))
+        second = jats_passages.locate_batch(raw, DOI, offset=1, **args)["results"][1]["locations"][0]
+        self.assertEqual((second["part"], second["terms"], second["term_columns"]),
+                         (2, ["🙂", "SS"], [3, 6]))
+
+    def test_context_terms_reject_ambiguous_unbound_or_oversized_inputs(self):
+        raw = article("<p>value</p>")
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), xml_path="body/p[1]")
+        for invalid in ("ab", [], ["one"], ["x", " "], ["Xy", " xy "], ["Straße", "STRASSE"],
+                        ["A", "b" * 201], ["a", 1], [str(i) for i in range(17)]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                locate(raw, DOI, [], context_terms=invalid, **args)
+        for options in ({}, {**args, "near_text": "value"}, {**args, "source_sha256": "a" * 64}):
+            with self.assertRaises(ValueError):
+                locate(raw, DOI, [], context_terms=["value", "other"], **options)
+        with self.assertRaises(ValueError):
+            jats_passages.locate_batch(raw, DOI, source_sha256=args["source_sha256"],
+                                       source_anchors=["body/p[1]", "body/p[2]"],
+                                       near_text="value", context_terms=["value", "other"])
+
+    def test_context_cli_reads_once_and_keeps_explicit_locations(self):
+        raw = article("<p>First.</p><p>Second.</p>")
+        args = ["input.xml", "--doi", DOI, "--source-sha256", hashlib.sha256(raw).hexdigest()]
+        anchors = ["--batch-source-anchors", "body/p[2]", "body/p[1]"]
+        terms = ["--context-terms", "First", "Other"]
+        with patch.object(jats_passages, "_read", return_value=raw) as read:
+            for mode in (["--find", "First"], ["--table-mentions"], [*anchors, "--near-text", "First"],
+                         [*anchors, *terms]):
+                with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(args + mode + terms)
+            read.assert_not_called()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + anchors + terms), 0)
+            read.assert_called_once()
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
+            groups = json.loads(out.getvalue())["results"]
+            self.assertEqual([g["locations"][0]["term_columns"] for g in groups], [[], [1]])
+
     def test_near_text_moves_only_the_bound_preview_and_recomputes_columns(self):
         raw = article('<sec><title>Title</title><p id="chosen">' + "ß " * 400
                       + 'Test <italic>score</italic> 0.93 <xref ref-type="bibr" rid="r1">1</xref>.</p>'

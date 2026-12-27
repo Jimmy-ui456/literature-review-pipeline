@@ -125,6 +125,16 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --xml-path "
 
 这是文字匹配。`0.93` 也会命中 `0.938`，请比对完整读数、单位、条件和对应结论。其他段落中的命中不会移到这里。
 
+一张卡有多个待核对的读数或条件时，用 `--context-terms` 一次给出 2 至 16 个不同的短语，配合一个位置或一组同类位置使用。每项仍限 200 个字符，忽略大小写并合并空白。只给一项时用 `--near-text`，两个选项不能同用。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha256 "<原报告的完整校验值>" --batch-xml-paths "body/sec[1]/p[2]" "body/sec[3]/p[1]" --context-terms "validation set" "0.93" "0.87"
+```
+
+紧凑 JSON 的 `context_terms` 保留本次查询的全部短语。每个返回片段中的 `terms` 按输入顺序列出该片段内的命中词。`term_columns` 与 `terms` 逐项对应，给出预览中首个完整可见匹配的起始列，按字符从 1 开始，省略号也占一列。若为 `null`，该词在片段内命中，但预览未完整显示它，可用 `--near-text` 单独复查。请检查 `more`，未显示的后页也可能有命中。
+
+预览围绕最早命中处展开。没有命中时仍保留原位置和预览，`terms` 和 `term_columns` 都为空。短语同处一段也可能描述不同条件。核对原件后再判断能否引用。
+
 从表格回查正文时，用原报告的文件校验值按页列出带表格引用标记的片段，无须先知道表名和段落路径。
 
 ```powershell
