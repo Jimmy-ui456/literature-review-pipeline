@@ -651,7 +651,25 @@ def extract_text_from_pdf(path: Path | bytes, max_pages: int = 80, *, for_identi
     except ImportError:
         return ""
     try:
-        reader = PdfReader(io.BytesIO(data))
+        stream = io.BytesIO(data)
+    except (MemoryError, TypeError, ValueError, OverflowError):
+        return ""
+    # Pages read lazily. Reader cycles can otherwise keep this entire snapshot
+    # alive after the text has been returned or a page has been rejected.
+    with stream:
+        try:
+            reader = PdfReader(stream)
+        except Exception:
+            return ""
+        try:
+            return _extract_pdf_pages(reader, max_pages, for_identity, expected_record)
+        finally:
+            if close := getattr(reader, "close", None):
+                close()
+
+
+def _extract_pdf_pages(reader, max_pages: int, for_identity: bool, expected_record: Record | None) -> str:
+    try:
         pages = reader.pages[:max_pages]
     except Exception:
         return ""
@@ -777,6 +795,16 @@ def _candidate_pdf_paths(record: Record, root: Path, index: PdfIndex, events: li
             yield resolved
 
 
+def _read_for_enrichment(record: Record, path: Path, max_pages: int,
+                         text_cache: PdfTextCache | None) -> tuple[str, str, str]:
+    # Hash the bytes we parsed and release them before opening another candidate.
+    data = _read_pdf_snapshot(path)
+    text = _identity_text(record, data, max_pages, text_cache) if data else ""
+    issue = pdf_identity_issue(record, text) if text else ""
+    digest = hashlib.sha256(data).hexdigest() if text and not issue else ""
+    return text, issue, digest
+
+
 def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
                      offline_pdf_dir: Path | None = None,
                      text_cache: PdfTextCache | None = None) -> list[AuditEvent]:
@@ -797,10 +825,8 @@ def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
             paths = iter([Path(record.pdf_file)] if record.pdf_file else [])
         failure_warning = ""
         for attempt, path in enumerate(paths):
-            data = _read_pdf_snapshot(path)
             try:
-                text = _identity_text(record, data, max_pages, text_cache) if data else ""
-                issue = pdf_identity_issue(record, text) if text else ""
+                text, issue, digest = _read_for_enrichment(record, path, max_pages, text_cache)
             except PdfIdentityHold as exc:
                 text, issue = "", str(exc)
             except PageMarkerConflict as exc:
@@ -811,7 +837,7 @@ def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
             if text and not issue:
                 _clear_pdf_issues(record)
                 record.pdf_identity_status = "matched"
-                record.pdf_sha256 = hashlib.sha256(data).hexdigest()
+                record.pdf_sha256 = digest
                 if offline_root is not None:
                     record.pdf_file = str(path)
                     events.append(AuditEvent("pdf_identity", "success", "已解析并匹配库内PDF",
