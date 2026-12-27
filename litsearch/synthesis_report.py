@@ -191,26 +191,45 @@ def _lead_preview(row: dict) -> str:
     return f'<small>{h(advice)}</small><small>{anchors}</small>'
 
 
-def _reading(leads: list[dict], summary: dict) -> str:
+def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -> str:
     """Show a bounded set from each group. Frequent verification gaps mustn't bury readable cards."""
     if not leads:
         return ""
+    preview_limit, reference_limit = 5, 8
+    # An original review hold alone is not an additional source caution.
+    cautions = set()
+    if catalog is not None and summary["lead_groups"]["hold"] > preview_limit:
+        cautions = {(row.run, row.number) for row in catalog.leads if row.caution}
     sample = defaultdict(list)
-    for row in leads:
+    hidden, references = 0, []
+    for ordinal, row in enumerate(leads, 1):
         group = row["复核分组"]
-        if len(sample[group]) < 5:
+        if len(sample[group]) < preview_limit:
             sample[group].append(row)
+        elif group == LEAD_GROUPS["hold"] and (row["来源组"], row["总表序号"]) in cautions:
+            hidden += 1
+            if len(references) < reference_limit:
+                references.append(f"L{ordinal}")
     html = ['<section class="box" id="reading"><div class="spread"><h2>先看手头有哪些材料</h2>',
             '<a href="reading_leads.csv">下载完整线索表</a></div>',
             f'<p>{len(leads):,} 条原记录对应 {summary["lead_matches"]:,} 次问题匹配。'
             '同一来源的同一行只列一次。命中词或 DOI 只用于安排阅读，尚未计入证据。</p>',
-            '<p class="hint">按来源组和总表序号回查原检索结果。每组最多预览 5 条，点击问题编号可跳转。</p>']
+            f'<p class="hint">按来源组和总表序号回查原检索结果。每组最多预览 {preview_limit} 条，点击问题编号可跳转。</p>']
     if summary.get("repeat_rows"):
         html.append(f'<p><a href="reading_checks.csv">跨批核对索引 · {summary["check_rows"]:,} 行</a>　'
                     f'有 {summary["repeat_groups"]:,} 组待核书目在不同批次完全相同，'
                     f'并排列出后少翻 {summary["repeat_rows"]:,} 行。'
                     '<small>索引只用于回查。L1 是完整线索表的第一条数据，表头不计。'
                     '请保留各批次的独立核验和审核记录。</small></p>')
+    if hidden:
+        html.append(f'<p class="wip">预览外有 {hidden:,} 条线索带额外风险提示。'
+                    '<a href="reading_leads.csv">打开完整线索表</a>，'
+                    f'按原顺序查看 {"、".join(references)} 的“按问题核对”列。')
+        if hidden > reference_limit:
+            html.append(f'这里只列出前 {reference_limit} 条，请在“先核对风险”分组查看其余提示。')
+        if not summary.get("repeat_rows"):
+            html.append('<small>L1 是完整线索表的第一条数据，表头不计。</small>')
+        html.append('</p>')
     for key, group in LEAD_GROUPS.items():
         count = summary["lead_groups"][key]
         if not count:
@@ -292,7 +311,7 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
             note = f'　{h(row["核对事项"])}' if row["核对事项"] else ''
             html.append(f'<p>{label} · {state}{note}</p>')
         html.append('<a href="changes.csv">查看全部变更与论点编号</a></details>')
-    html.extend([_reading(leads, summary), '<section class="box"><h2>各节已配齐的问题</h2>'])
+    html.extend([_reading(leads, summary, catalog), '<section class="box"><h2>各节已配齐的问题</h2>'])
     groups = defaultdict(list)
     for block in blocks:
         groups[block.item.spec["section"]].append(block.item)
