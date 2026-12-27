@@ -301,6 +301,34 @@ class LocationTests(unittest.TestCase):
                     read.assert_not_called()
                     self.assertEqual(out.getvalue(), "")
 
+    def test_single_position_skips_other_text_but_still_checks_the_entire_reading(self):
+        raw = article('<sec><title>Results</title><p>Before.</p><p>Chosen.</p><p>After.</p></sec>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), source_anchor="body/sec[1]/p[3]")
+        reading = b"Before.\n\nChosen.\n\nAfter."
+        with patch.object(jats_passages, "_segments", wraps=jats_passages._segments) as normalize:
+            result = locate(raw, DOI, [], reading=reading, **args)
+        self.assertEqual(result["reading_status"], "verified")
+        row, = result["locations"]
+        self.assertEqual((row["preview"], row["reading_line"]), ("Chosen.", 3))
+        self.assertEqual(normalize.call_count, 1)
+        changed = locate(raw, DOI, [], reading=reading.replace(b"After.", b"Other."), **args)
+        self.assertEqual(changed["reading_status"], "different_text")
+        self.assertIsNone(changed["locations"][0]["reading_line"])
+
+    def test_bound_batch_reaches_nested_paragraphs_through_unrequested_runs(self):
+        raw = article('<p>Before <italic><list><list-item><p>Target<table-wrap/>after</p>'
+                      '</list-item></list>outside</italic> tail</p><p>Other</p><p>Last</p>')
+        paths = ["body/p[3]", "body/p[1]/italic[1]/list[1]/list-item[1]/p[1]", "body/p[99]"]
+        with patch.object(jats_passages, "_segments", wraps=jats_passages._segments) as normalize:
+            result = jats_passages.locate_batch(raw, DOI, source_sha256=hashlib.sha256(raw).hexdigest(),
+                                                xml_paths=paths, near_text="after")
+        last, inner, missing = result["results"]
+        self.assertEqual(last["locations"][0]["preview"], "Last")
+        self.assertEqual([(r["part"], r["preview"], r["focus_matched"]) for r in inner["locations"]],
+                         [(1, "Target", False), (2, "after", True)])
+        self.assertEqual(missing["matches"], 0)
+        self.assertEqual(normalize.call_count, 3)
+
     def test_batch_replays_the_requested_system_in_order_including_a_missing_position(self):
         raw = article('<sec><title>Results</title><p id="a">Same.</p><p id="b">Same.</p></sec>')
         digest = hashlib.sha256(raw).hexdigest()
@@ -557,6 +585,20 @@ class LocationTests(unittest.TestCase):
         for ref, label in zip(long["references"], ("〔引用 1〕", "〔引用 2〕"), strict=True):
             first, last = ref["preview_columns"]
             self.assertEqual(long["preview"][first - 1:last], label)
+
+    def test_single_exact_position_does_not_match_its_prefix_or_renumber_table_mentions(self):
+        body = ET.fromstring('<body><p><xref ref-type="table" rid="outer"/>'
+                             '<list><list-item><p>One<fig/>Two<xref ref-type="table" rid="inner"/></p>'
+                             '</list-item></list></p></body>')
+        inner = "body/p[1]/list[1]/list-item[1]/p[1]"
+        anchor = "body/p[1]/list[2]/list-item[1]/p[1]"
+        all_parts = list(iter_jats_passages(body))
+        selected, = iter_jats_passages(body, positions=anchor, table_mentions=True)
+        self.assertEqual(selected, all_parts[-1])
+        self.assertEqual((selected.xml_path, selected.part), (inner, 2))
+        self.assertEqual(list(iter_jats_passages(body, positions=inner, local_paths=True)), all_parts[1:])
+        self.assertEqual(list(iter_jats_passages(body, positions=inner)), [])
+        self.assertEqual(list(iter_jats_passages(body, positions=[])), [])
 
     def test_table_filter_skips_formatting_but_preserves_unfiltered_part_numbers(self):
         body = ET.fromstring(
