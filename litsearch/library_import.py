@@ -22,6 +22,7 @@ from .reference_export import read_escaped_text, split_page_range
 from .reference_types import BY_TYPE, MASTER, PHD, REFERENCE_TYPES, THESIS, thesis_degrees
 from .search_fields import SearchFields
 from .source_notices import RELATED_WORK
+from .xml_events import iter_xml_events
 
 MAX_LIBRARY_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 100_000
@@ -303,7 +304,7 @@ def _endnote(text: str, number_checks: list[tuple[str, str]] | None = None, *,
     stack = []
     library = {}
     try:
-        for event, node in ET.iterparse(io.StringIO(text), events=("start", "end")):
+        for event, node in iter_xml_events(text, events=("start", "end")):
             if event == "start":
                 stack.append(node)
                 depth = len(stack)

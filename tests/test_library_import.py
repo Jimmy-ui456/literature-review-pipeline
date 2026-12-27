@@ -399,6 +399,31 @@ class LibraryImport(unittest.TestCase):
             if f.is_file():
                 self.assertNotIn(b"PRIVATE_TAG", f.read_bytes(), f.name)
 
+    def test_endnote_xml_blocks_preserve_rich_text_and_private_field_boundaries(self):
+        from litsearch import xml_events
+
+        first = '<xml><records><record><rec-number>1</rec-number><ref-type name="Journal Article">17</ref-type>'
+        last = ('<titles><title>图😀 &amp; H<sub>2</sub>O</title></titles><notes>PRIVATE_NOTE</notes>'
+                '</record></records></xml>')
+        raw = first + " " * (16 * 1024 - len(first) - 4) + last
+        path = self.source("xml", raw, "utf-16")
+        for chunk in (7, 16 * 1024):
+            with self.subTest(chunk=chunk), patch.object(xml_events, "_CHUNK", chunk), \
+                    patch("io.StringIO", side_effect=AssertionError("whole XML input copied")):
+                numbers = []
+                rows, info, issues = read_library(path, endnote_numbers=numbers)
+                self.assertEqual((numbers, issues), (["1"], []))
+                self.assertEqual(rows[0].title, "图😀 & H₂O")
+                self.assertNotIn("PRIVATE_NOTE", repr((rows, info, issues)))
+
+    def test_endnote_bad_tail_must_not_release_partial_citation_numbers(self):
+        text = ("<xml><records>\n<record><rec-number>1</rec-number><titles><title>A</title></titles>"
+                "</record>\r\n" + " " * 16384 + "<record></wrong></records></xml>")
+        numbers = []
+        with self.assertRaisesRegex(ValueError, "EndNote XML 结构异常，请检查第 3 行"):
+            read_library(self.source("xml", text), endnote_numbers=numbers)
+        self.assertEqual(numbers, [])
+
     def test_nested_endnote_notes_do_not_become_metadata_keywords_or_citations(self):
         records = [
             "<titles><title>First<style><notes>PRIVATE_NOTE</notes></style></title></titles>",
