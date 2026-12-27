@@ -319,25 +319,22 @@ def _page_images(groups, raw, suffix, max_pixels, budget, *, area=None):
                 page.close()
 
 
-def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: int) -> bytes:
-    """Use only the exact source checked by extraction, never a path from a report."""
-    if hashlib.sha256(raw).hexdigest() != report["source"]["sha256"]:
-        raise ValueError("Source changed before rendering the review")
+def _review_payload(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: int, *,
+                    compact_cells: bool) -> tuple[bytes, bool]:
+    """Release the temporary cells and page images before assembling the HTML."""
     groups = sorted(_groups(report), key=lambda g: g["page"])
     try:
-        _page_images(groups, raw, suffix.lower(), max_pixels, budget,
+        _page_images(groups, raw, suffix, max_pixels, budget,
                      area=report.get("options", {}).get("table_area"))
     except ImportError as exc:
         raise ValueError("Install the parsing dependencies for --review-html") from exc
     data = {"groups": groups, "pages": list(_page_overview(report)), "page_count": len(report["pages"]),
             "comparison": comparison_outcome(report),
             "sha256": report["source"]["sha256"], "partial": report["status"] == "partial"}
-    xml = "jats" in report
-    markup = not xml and suffix.lower() in {".html", ".htm"}
     linked = False
-    if xml:
+    if "jats" in report:
         data["jats"] = report["jats"]
-    if xml or markup:
+    if compact_cells:
         for group in groups:
             for cell in group["cells"]:
                 # The view already defaults to one row and column. Keep only
@@ -364,9 +361,20 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
         data["pages"].append(["XML 文件 SHA-256", check["sha256"], False])
     if selection := _selection_description(report):
         data["selection"] = selection
+    return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode(), linked
+
+
+def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: int) -> bytes:
+    """Use only the exact source checked by extraction, never a path from a report."""
+    if hashlib.sha256(raw).hexdigest() != report["source"]["sha256"]:
+        raise ValueError("Source changed before rendering the review")
+    suffix = suffix.lower()
+    xml = "jats" in report
+    markup = not xml and suffix in {".html", ".htm"}
+    payload, linked = _review_payload(report, raw, suffix, max_pixels, budget, compact_cells=xml or markup)
     # Less-than must not terminate the inert script element. Do not interpret any
     # untrusted text as markup, CSS, a URL, or a filename in the browser.
-    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
+    payload = payload.replace(b"<", b"\\u003c")
     # Include only the active renderer. HTML has no page image or XML metadata.
     if markup:
         renderer, index, selection = _HTML_VIEW, _HTML_INDEX, _HTML_SELECTION
@@ -375,13 +383,14 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
         index, selection = _GRID_INDEX, _GRID_SELECTION
     # Hash and embed the very same bytes. Avoid encoding the script twice.
     script = "".join((_SCRIPT_START, index, _TABS, renderer, _SHOW, selection, _SCRIPT_END)).encode()
-    signature = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
-    header = _HEADER.replace("@VIEW_CSS@", _XML_CSS if xml else _IMAGE_CSS)
-    header = header.replace("@SIGNATURE@", signature).replace("@LOOKUP@", _LOOKUP if xml else "")
-    html = b"".join((header.encode(), payload.encode(), b"</script><script>", script, b"</script></body></html>\n"))
-    if len(html) > budget:
+    signature = base64.b64encode(hashlib.sha256(script).digest())
+    # Keep the fixed parts in UTF-8 and check the exact byte cost before joining.
+    pieces = (_BEFORE_SIGNATURE, signature, _BEFORE_VIEW_CSS, _XML_CSS if xml else _IMAGE_CSS,
+              _BEFORE_LOOKUP, _LOOKUP if xml else b"", _BEFORE_DATA, payload,
+              b"</script><script>", script, b"</script></body></html>\n")
+    if sum(map(len, pieces)) > budget:
         raise ValueError("Combined JSON and review HTML exceed max_output_bytes; select fewer pages")
-    return html
+    return b"".join(pieces)
 
 
 _LOOKUP = """<div class="rail">
@@ -391,7 +400,7 @@ _LOOKUP = """<div class="rail">
 <button id="find" type="button">跨表查找</button>
 <button id="findTable" type="button" title="按原文标识定位当前文件中的表，区分大小写">按标识定位</button>
 <small id="found" role="status"></small></div>
-"""
+""".encode()
 
 _IMAGE_CSS = """#viewport{margin:16px 0 12px;background:#eaf0ef;border-radius:9px;overflow:auto;max-height:60vh;min-height:140px}
 #canvas{position:relative;margin:auto;width:100%;max-width:100%;background:white}
@@ -408,7 +417,7 @@ _IMAGE_CSS = """#viewport{margin:16px 0 12px;background:#eaf0ef;border-radius:9p
  border-right:1px solid #d6e3de;border-bottom:1px solid #d6e3de}
 #refGrid th{background:#e6f2ed}#refGrid .caution{background:#fff2d9;color:#783d05}
 @media(min-width:851px){.work.reference{grid-template-columns:repeat(2,minmax(0,1fr))}}
-"""
+""".encode()
 
 _XML_CSS = """#xmlPanel{min-width:0}#xmlCaption{max-height:6.5em;overflow:auto}
 #xmlGrid{overflow:auto;max-height:min(54vh,580px);margin:12px 0;border:1px solid #cadbd6;border-radius:9px}
@@ -421,9 +430,9 @@ _XML_CSS = """#xmlPanel{min-width:0}#xmlCaption{max-height:6.5em;overflow:auto}
 #xmlGrid button:hover,#xmlGrid button:focus-visible{outline:2px solid #176f63;outline-offset:-2px}
 #xmlGrid button[aria-current=true]{outline:3px solid #bd530a;outline-offset:-3px;background:#ffe2b8;color:#422101}
 #xmlFoot{font-size:14px;max-height:11em;overflow:auto}
-"""
+""".encode()
 
-_HEADER = """<!doctype html>
+_BEFORE_SIGNATURE, _BEFORE_VIEW_CSS = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-@SIGNATURE@'">
 <title>表格复核 · 本地原图对照</title>
@@ -463,7 +472,9 @@ details{padding:13px 20px;margin-top:16px}summary{cursor:pointer;font-weight:600
 #pages p{padding:10px 0;border-bottom:1px solid #e6eeeb;overflow-wrap:anywhere}#pages p.issue{color:#86440a}
 footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
 #articleTitle{max-height:6.5em;overflow:auto;margin:0 0 12px;color:#375957}
-@VIEW_CSS@
+""".encode().split(b"@SIGNATURE@")
+
+_BEFORE_LOOKUP = """
 [hidden]{display:none!important}
 @media(max-width:850px){.work{grid-template-columns:1fr}main{padding:15px 0;width:94%}
  header{padding-bottom:12px}h1{font-size:23px}.panel,details{padding:14px}
@@ -496,7 +507,9 @@ footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
 <button id="extra">复查未对齐<b></b></button><button id="areas" hidden>未拆格原表<b></b></button></div>
 <div class="buttons"><button id="prev">上一格</button><span id="idx" aria-live="polite"></span><button id="next">下一格</button></div></nav>
 <p class="note" id="focusNote" hidden>这里只列出部分提示。核对完请返回“全部提示”，其余读数也需对照原文。</p>
-@LOOKUP@<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
+""".encode()
+
+_BEFORE_DATA = """<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
 <section class="work" id="work"><article class="panel"><div class="bar"><h2 id="paper">原图对照</h2><button id="zoom">查看原尺寸</button></div>
 <div id="xmlPanel" hidden><p class="raw" id="xmlCaption"></p>
 <div id="xmlGrid" role="region" aria-label="全文表格，可滚动和点选" tabindex="0"></div>
@@ -521,7 +534,7 @@ footer{padding:14px 3px;overflow-wrap:anywhere}#empty{padding:24px}
 <details id="more"><summary>逐页说明与待检查项</summary><div id="pages"></div></details>
 <footer>仅供本地核对。此页含原文片段，分享前请检查权限。选择格子不会改值或通过审核。<br>
 原文件 SHA-256　<span id="hash"></span></footer></main>
-<script type="application/json" id="data">"""
+<script type="application/json" id="data">""".encode()
 
 _XML_NOTES = r"""  const linked=[], shown=new Set();
   let lines;

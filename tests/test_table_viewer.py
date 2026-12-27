@@ -454,6 +454,19 @@ class OfflineReviewTests(unittest.TestCase):
             self.assertIsNone(doc["human_review"])
             self.assertEqual(doc["science_approval"], "none")
 
+    def test_budget_counts_escaped_markup_and_multibyte_text_exactly(self):
+        raw = '<table><tr><td>浓度 🧪 α&lt;3 &lt;/script&gt; \\u003c</td></tr></table>'.encode()
+        report = parse_document(DocumentBytes(raw, ".html"))
+        original = copy.deepcopy(report)
+        html = review_html(report, raw, ".HTML", 1_000_000, 1_000_000)
+        self.assertEqual(payload(html)["groups"][0]["cells"][0]["value"], "浓度 🧪 α<3 </script> \\u003c")
+        self.assertIn("α\\u003c3 \\u003c/script>".encode(), html)
+        self.assertEqual(html.count(b"</script>"), 2)
+        self.assertEqual(review_html(report, raw, ".html", 1_000_000, len(html)), html)
+        with self.assertRaisesRegex(ValueError, "max_output_bytes"):
+            review_html(report, raw, ".html", 1_000_000, len(html) - 1)
+        self.assertEqual(report, original)
+
     def test_budget_covers_the_entire_output_before_publication(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "simple.html"
