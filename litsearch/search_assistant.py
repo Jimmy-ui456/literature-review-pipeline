@@ -150,6 +150,29 @@ def _identifier_group(text: str, choices: tuple[access_batch.Choice | selected_c
     return numbers
 
 
+def _queue_choice(text: str, choices: tuple[access_batch.Choice | selected_checks.Choice, ...]
+                  ) -> access_batch.Choice | selected_checks.Choice | None:
+    """Resolve one explicit queue key before applying visibility filters. Never pick it."""
+    value = text.strip(" \r\n")
+    if value.startswith("doi:10."):
+        key = norm_doi(value[4:])
+    elif value.startswith("pmid:") and valid_pmid(value[5:]):
+        key = value[5:]
+    else:
+        return None
+    if not key:
+        return None
+    match = None
+    for choice in choices:
+        if choice.doi == key or choice.pmid == key:
+            if match is not None:
+                raise ValueError("编号对应多条记录，请单独核对。")
+            match = choice
+    if match is None:
+        raise ValueError("编号在这批记录中没有匹配项。")
+    return match
+
+
 def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, last_reading=None
           ) -> selected_checks.Selection | access_batch.Selection | access_shelf.Request | None:
     """Filter locally and keep checked rows selected across different filters."""
@@ -397,15 +420,19 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
 
     entry.configure(validate="key", validatecommand=(dialog.register(validate_edit), "%P"))
 
+    shown = None
+
     def show(_=None):
+        nonlocal shown
         current = listing.curselection()
         c = visible[current[0]] if current else None
-        if c:
+        # Toggling a pick leaves the frozen choice and its detail text unchanged.
+        if c is None:
+            describe(group_error or "没有符合条件的记录，请更换查找词或切换列表。", error=bool(group_error))
+        elif c is not shown:
             note = f"{c.origin_note}\n" if reading and c.origins else ""
-            text = f"{c.identifiers}\n{note}{c.title}"
-        else:
-            text = group_error or "没有符合条件的记录，请更换查找词或切换列表。"
-        describe(text, error=bool(group_error))
+            describe(f"{c.identifiers}\n{note}{c.title}")
+        shown = c
         if group:
             switch.configure(text=f"选中这 {len(group)} 条", state="normal" if c and not loading else "disabled")
         else:
@@ -427,8 +454,9 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             if not loading and not group and len(chosen) < int(goal.get()):
                 prioritize = prefer.get()
                 available = {c.number for c in visible if c.number not in chosen and not (prioritize and c.manual)}
-            suggest.configure(state="normal" if available - history.skip else "disabled")
-            supplement.configure(state="normal" if available & (history.missing_pdf - history.other_pdf) else "disabled")
+            suggest.configure(state="disabled" if available.issubset(history.skip) else "normal")
+            can_fill = not available.isdisjoint(history.missing_pdf - history.other_pdf)
+            supplement.configure(state="normal" if can_fill else "disabled")
             shelf.configure(state="normal" if histories and not loading else "disabled")
 
     def refresh(*_, position=0, edited=False, switched=False):
@@ -453,31 +481,35 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         group_error = ""
         try:
             group = _identifier_group(text, catalog.choices, maximum)
+            single = None if group else _queue_choice(text, catalog.choices)
         except ValueError as exc:
-            group, group_error = None, str(exc)
+            group, single, group_error = None, None, str(exc)
         if group and len(chosen | group) > maximum:
             group_error = f"连同已选超过 {maximum} 条。请减少编号或先移出部分已选项。"
         if not group_error:
-            needle = "" if group else normalize_search_text(text).strip().casefold()
-            visible[:] = [c for c, label in index if (c.number in group if group else needle in label)
+            rows = ((single, ""),) if single else index
+            needle = "" if group or single else normalize_search_text(text).strip().casefold()
+            visible[:] = [c for c, label in rows if (c.number in group if group else needle in label)
                           and (c.number in subset if subset is not None else c.abstract_gap == show_gaps)]
-            if group and len(visible) != len(group):
+            if (group and len(visible) != len(group)) or (single and not visible):
                 group_error = "有编号不在当前列表，请核对筛选条件或分批选取。"
         if group_error:
             group = None
             group_error += " 已保留原选择。"
             visible.clear()
         listing.delete(0, "end")
+        if reading:
+            include_pdf, prioritize = pdf.get(), prefer.get()
         for c in visible:
             flag = "已选" if c.number in chosen else "　　"
             kind = "未保留 · 缺摘要 · " if c.abstract_gap else "" if c.retained else "撤回待查 · "
             if reading:
-                hint = labels[c.number, pdf.get()].label
+                hint = labels[c.number, include_pdf].label
                 if c.number in suggested:
                     flag = "已选·推荐"
-                kind = "需手选 · " if prefer.get() and c.manual else f"{hint}线索 · " if hint else ""
+                kind = "需手选 · " if prioritize and c.manual else f"{hint}线索 · " if hint else ""
                 if label := history.label(c.number):
-                    kind = label + " · " + ("需手选 · " if unfinished.get() and prefer.get() and c.manual else "")
+                    kind = label + " · " + ("需手选 · " if unfinished.get() and prioritize and c.manual else "")
             listing.insert("end", f"{flag}  {c.number}　{c.year or '—'}  {kind}{c.title}")
         if visible:
             pos = min(position, len(visible) - 1)
