@@ -24,6 +24,13 @@ from litsearch.verification import _metadata_conflicts
 
 
 class NormalizationTests(unittest.TestCase):
+    def test_title_spacing_preserves_scientific_symbols_and_invisible_non_whitespace(self):
+        self.assertEqual(norm_title("\u2003 X\u200bY\x1c β\n\t>=   10<sup>2</sup>\r\nmm²\u3000"),
+                         "X\u200bY β >= 10² mm²")
+        self.assertEqual(norm_title("\x85α\x1c\x1fβ &lt; 2\x85"), "α β < 2")
+        self.assertEqual(norm_title("\x1c\x1d\x1e\x1f"), "")
+        self.assertEqual(norm_title(None), "")
+
     def test_scientific_symbols_are_part_of_the_article_identity(self):
         for x, y in (("50%", "50"), ("50‰", "50%"), ("30 °C", "30 C"), ("45°", "45"),
                      ("2:1", "2 1"), ("5×6", "5 6"), ("2/3", "2 3"), ("3–7", "3 7"),
