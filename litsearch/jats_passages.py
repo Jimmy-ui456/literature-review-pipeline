@@ -411,6 +411,11 @@ def _term_columns(passage: JatsPassage, parts: list[str], terms: list[str],
     return columns
 
 
+def _check_passage_id(passage: JatsPassage) -> None:
+    if len(passage.id or "") > 1024:
+        raise ValueError("段落标识过长，请查阅原件")
+
+
 def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
              reference_positions: bool = False, tables: _TablePage | None = None,
              context: list[str] | None = None) -> dict:
@@ -422,8 +427,7 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
     target_end = 0
     last_reference = 0
     count = 0
-    if len(passage.id or "") > 1024:
-        raise ValueError("段落标识过长，请查阅原件")
+    _check_passage_id(passage)
     for i, item in enumerate(passage.segments):
         if isinstance(item, str):
             if match and i == match[0]:
@@ -578,16 +582,27 @@ def _caption_label(obj: Element) -> str | None:
     return (text.strip() or None) if len(text) <= 128 else None
 
 
-def _check_caption_ids(article: Element, rows: list[dict]) -> None:
+def _duplicate_ids(article: Element, identifiers: Iterable[str | None]) -> set[str]:
     # Count just the displayed identifiers, including collisions outside this page.
-    counts = {row["object_id"]: 0 for row in rows if row["object_id"]}
+    counts = {key: 0 for key in identifiers if key}
     if counts:
         for node in article.iter():
             if (key := node.get("id")) in counts:
                 counts[key] += 1
-        for row in rows:
-            if counts.get(row["object_id"], 0) > 1:
-                row.update(object_id=None, object_id_ambiguous=True)
+    return {key for key, count in counts.items() if count > 1}
+
+
+def _check_object_id(obj: Element) -> None:
+    if len(obj.get("id", "")) > _MAX_RID:
+        raise ValueError("图表标识过长，请查阅原件")
+
+
+def _caption_location(obj: Element, path: str, label: str | None, passage: JatsPassage, found: list[str],
+                      match: tuple[int, int] | None, reference_positions: bool) -> dict:
+    return {"kind": obj.tag, "object_path": path, "object_id": obj.get("id") or None,
+            "label": label, "xml_path": passage.xml_path, "terms": found,
+            **_details(passage, match, reference_positions=reference_positions,
+                       context=found if reference_positions else None)}
 
 
 def locate_captions(raw: bytes, doi: str, terms: list[str], *, source_sha256: str = "",
@@ -611,15 +626,14 @@ def locate_captions(raw: bytes, doi: str, terms: list[str], *, source_sha256: st
         if not offset < matches <= offset + limit:
             continue
         if obj is not last_object:
-            if len(obj.get("id", "")) > _MAX_RID:
-                raise ValueError("图表标识过长，请查阅原件")
+            _check_object_id(obj)
             label = _caption_label(obj)
             last_object = obj
-        rows.append({"kind": obj.tag, "object_path": path, "object_id": obj.get("id") or None,
-                     "label": label, "xml_path": field.xml_path, "terms": found,
-                     **_details(field, match, reference_positions=reference_positions,
-                                context=found if reference_positions else None)})
-    _check_caption_ids(article, rows)
+        rows.append(_caption_location(obj, path, label, field, found, match, reference_positions))
+    duplicates = _duplicate_ids(article, (row["object_id"] for row in rows))
+    for row in rows:
+        if row["object_id"] in duplicates:
+            row.update(object_id=None, object_id_ambiguous=True)
     if reference_positions:
         del article, last_object
         _expand_positions(rows)
@@ -628,6 +642,136 @@ def locate_captions(raw: bytes, doi: str, terms: list[str], *, source_sha256: st
             "doi": norm_doi(doi), "article_type": article_type,
             "source_sha256": checksum, "source_bytes": len(raw),
             "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+
+
+def _joint_fields(body: Element, captions: bool) -> Iterator[tuple[Element | None, str, JatsPassage]]:
+    if captions:
+        yield from _caption_fields(body, "body")
+    else:
+        for passage in iter_jats_passages(body):
+            yield None, "", passage
+
+
+def _count_terms(passage: JatsPassage, counts: dict[str, int]) -> bool:
+    """Count a term at most once in this field. Only displayed rows need the first match position."""
+    found = set()
+    for segment in passage.segments:
+        if isinstance(segment, str):
+            folded = segment.casefold()
+            for term in counts:
+                if term in folded:
+                    found.add(term)
+            if len(found) == len(counts):
+                break
+    for term in found:
+        counts[term] += 1
+    return bool(found)
+
+
+def _joint_page(body: Element, needles: dict[str, str], offset: int, limit: int, *,
+                object_ids: set[str] | None = None) -> tuple[dict, list[int]]:
+    # Validate the whole displayed page before printing anything. Keep ordinals only,
+    # not normalized paragraphs, marker trees or two pages of rendered previews.
+    counts = dict.fromkeys(needles, 0)
+    matches = 0
+    selected = []
+    for i, (obj, _, passage) in enumerate(_joint_fields(body, object_ids is not None)):
+        if not _count_terms(passage, counts):
+            continue
+        matches += 1
+        if offset < matches <= offset + limit:
+            _check_passage_id(passage)
+            if obj is not None and object_ids is not None:
+                _check_object_id(obj)
+                if key := obj.get("id"):
+                    object_ids.add(key)
+            selected.append(i)
+    return {"matches": matches, "more": matches > offset + limit, "term_counts": list(counts.values())}, selected
+
+
+def _joint_rows(body: Element, needles: dict[str, str], selected: list[int], reference_positions: bool,
+                duplicates: set[str] | None = None) -> Iterator[dict]:
+    # Revisit only through the last requested item in the same, unchanged tree.
+    if not selected:
+        return
+    indices = iter(selected)
+    wanted = next(indices)
+    last_object = label = None
+    for i, (obj, path, passage) in enumerate(_joint_fields(body, duplicates is not None)):
+        if i != wanted:
+            continue
+        found, match = _match(passage, needles)
+        if obj is None:
+            row = _location(passage, None, found, match, reference_positions=reference_positions)
+        else:
+            if obj is not last_object:
+                label = _caption_label(obj)
+                last_object = obj
+            row = _caption_location(obj, path, label, passage, found, match, reference_positions)
+            if duplicates and row["object_id"] in duplicates:
+                row.update(object_id=None, object_id_ambiguous=True)
+        if reference_positions:
+            _expand_positions([row])
+        yield row
+        del row
+        wanted = next(indices, None)
+        if wanted is None:
+            return
+
+
+def locate_both(raw: bytes, doi: str, terms: list[str], *, source_sha256: str = "",
+                offset: int = 0, limit: int = 20,
+                reference_positions: bool = False) -> tuple[dict, Iterator[dict], Iterator[dict]]:
+    """Return a checked summary and two independent preview streams. Counts follow input term order."""
+    checksum = _input_digest(raw, None, offset, limit)
+    if source_sha256 not in ("", checksum):
+        raise ValueError("请提供与本地原件一致的 source_sha256")
+    if limit > 50:
+        raise ValueError("合查时正文和说明各返回最多 50 条，请调小 --limit")
+    if not isinstance(terms, list) or not 1 <= len(terms) <= 16:
+        raise ValueError("请提供 1 至 16 个合查检索词")
+    needles = _needles(terms)
+    if len(needles) != len(terms):
+        raise ValueError("合查检索词合并空白并忽略大小写后有重复项")
+
+    article = _checked_article(raw, doi)
+    article_type = article.get("article-type")
+    body = article.find("body")
+    object_ids: set[str] = set()
+    captions, fields = _joint_page(body, needles, offset, limit, object_ids=object_ids)
+    duplicates = _duplicate_ids(article, object_ids)
+    del article
+    prose, parts = _joint_page(body, needles, offset, limit)
+    summary = {"status": "pending_review" if prose["matches"] or captions["matches"] else "no_matching_text",
+               "science_approval": "none", "visual_check_required": True,
+               "doi": norm_doi(doi), "article_type": article_type, "source_sha256": checksum,
+               "source_bytes": len(raw), "offset": offset, "prose": prose, "captions": captions}
+    return (summary, _joint_rows(body, needles, parts, reference_positions),
+            _joint_rows(body, needles, fields, reference_positions, duplicates))
+
+
+def _write_joint(summary: dict, prose: Iterator[dict], captions: Iterator[dict]) -> None:
+    """Encode one bounded preview at a time. No user or article text enters JSON unescaped."""
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+    write = sys.stdout.write
+    write('{"body_search":')
+    write(encoder.encode(summary))
+    for name, items in (("prose", prose), ("captions", captions)):
+        write(',"' + name + '":[')
+        separator = ""
+        for row in items:
+            write(separator)
+            # A short preview can still have 64 independently long target strings.
+            # Stream large reference payloads instead of joining them into a second copy.
+            if sum(len(ref["target"]) for ref in row["references"]) > _MAX_RID:
+                for chunk in encoder.iterencode(row):
+                    write(chunk)
+            else:
+                write(encoder.encode(row))
+            del row
+            separator = ","
+        write("]")
+    write("}\n")
 
 
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
@@ -770,6 +914,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
     mode.add_argument("--caption", action="append", help="查图表说明的标题和段落，可重复。读数须回原图表核对")
+    mode.add_argument("--both", action="append", help="同时查正文和图表说明，可重复。分开计数和分页")
     mode.add_argument("--table-mentions", action="store_true", help="列出正文中带表格引用标记的片段，需提供原件校验值")
     mode.add_argument("--source-anchor", action=_SingleSourceValue, help="literature-parse-remote 输出的正文段落 anchor")
     mode.add_argument("--xml-path", action=_SingleSourceValue, help="正文段落的 xml_path，同名元素从 1 开始计数")
@@ -787,7 +932,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="在指定段落核对 2 至 16 个不同的文字片段，列出命中词及其预览列号")
     parser.add_argument("--preview-columns", action="store_true", help="标注交叉引用所在标记在预览中的列号，输出紧凑 JSON")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
-    parser.add_argument("--limit", type=int, help="默认最多 20 条，批量时按位置分别分页，总上限 100 条")
+    parser.add_argument("--limit", type=int, help="默认最多 20 条，批量按位置分页，合查每类最多 50 条，总上限 100 条")
     args = parser.parse_args(argv)
     batch = args.batch_xml_paths is not None or args.batch_source_anchors is not None
     bound = batch or args.source_anchor or args.xml_path
@@ -797,15 +942,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--context-terms 只能与正文位置一起使用，不能同时使用 --near-text")
     if args.match_rid is not None and not args.table_mentions:
         parser.error("--match-rid 只能与 --table-mentions 一起使用")
-    if args.caption and args.reading:
+    if (args.caption or args.both) and args.reading:
         parser.error("图表说明不对应 reading.txt 行号，请去掉 --reading")
     try:
         raw = _read(args.article)
         reading = _read(args.reading) if args.reading else None
-        if args.caption:
-            data = locate_captions(raw, args.doi, args.caption, source_sha256=args.source_sha256 or "",
-                                   offset=args.offset, limit=20 if args.limit is None else args.limit,
-                                   reference_positions=args.preview_columns)
+        if args.both or args.caption:
+            lookup = locate_both if args.both else locate_captions
+            data = lookup(raw, args.doi, args.both or args.caption, source_sha256=args.source_sha256 or "",
+                          offset=args.offset, limit=20 if args.limit is None else args.limit,
+                          reference_positions=args.preview_columns)
         elif batch:
             data = locate_batch(raw, args.doi, source_sha256=args.source_sha256 or "", reading=reading,
                                 source_anchors=args.batch_source_anchors, xml_paths=args.batch_xml_paths,
@@ -819,10 +965,12 @@ def main(argv: list[str] | None = None) -> int:
                           match_rid=args.match_rid, context_terms=args.context_terms)
         del raw, reading
     except (OSError, ValueError) as exc:
-        task = "图表说明" if args.caption else "正文"
+        task = "正文和图表说明" if args.both else "图表说明" if args.caption else "正文"
         print(f"无法定位{task}。{exc}", file=sys.stderr)
         return 1
-    if args.context_terms is not None or args.caption:
+    if args.both:
+        _write_joint(*data)
+    elif args.context_terms is not None or args.caption:
         # A dense page can include 100 parts and 16 matches per part.
         json.dump(data, sys.stdout, ensure_ascii=False, separators=(",", ":"))
         print()

@@ -178,6 +178,23 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --caption "t
 - 每次 1 至 16 个片段，每个最多 200 个字符。忽略大小写，合并连续空白。不会跨标题、段落、公式、引用和上下标拼词。`--preview-columns` 可查看词在预览中的列号，空值表示未完整显示。
 - 不读取图像、表格单元格、脚注或补充材料。请回到原图表核对图例、对象、条件、误差范围、完整读数和单位。没有命中也要留意换行断词和正文之外的图表。结果只用于定位，仍需人工复核。
 
+### 不确定短语在正文还是图表说明里
+
+用 `--both` 在同一份 XML 中查两处。每个短语写一次，可以给出 1 至 16 个不同短语。合并空白并忽略大小写后相同的词只需保留一个。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --both "test set" --both "shaded area" --preview-columns
+```
+
+先核对 DOI 和 `source_sha256`。再次查询或翻页时可加 `--source-sha256` 和上次的完整校验值，文件不同会停止。合查不使用 `--reading`。
+
+- 在 `body_search.prose.term_counts` 看每个短语匹配的正文片段数，在 `body_search.captions.term_counts` 看说明字段数。两行数字都按 `--both` 的输入顺序排列，包含零次和未显示的页。例如上面的命令若得到 `[2,0]` 和 `[1,3]`，表示 “test set” 命中两处正文、一处说明，“shaded area” 只命中三处说明。
+- 同一片段内重复出现只算一次。一个段落可能被图表分成多段，同一幅图的标题和说明段落也可能各命中一次。
+- 在 `prose` 按 `xml_path` 和 `part` 回查正文，在 `captions` 按 `object_path` 和 `xml_path` 回查图表说明。每类的 `matches` 按命中任意词的位置计数。同一处出现多个词时，逐词计数之和可能更大。
+- 两类各显示前 20 项，`--limit` 可设 1 至 50。任一类的 `more` 为真，就保持查询条件不变，把 `--offset` 增加本次的 `--limit`。已翻完的一类可能显示空列表。
+
+两个位置都命中时要分别核对语境。两边都是零也要查断词、表格单元格、图像和附录。命中次数不能用作独立证据条数。
+
 ## 另查 arXiv 作者稿
 
 没有正式版 DOI 时，可以先查作者稿。输入 `federated learning`，点击窗口上方的“查 arXiv”。按题名检索时只向 [arXiv 官方接口](https://info.arxiv.org/help/api/user-manual.html) 发送题名短语。每词查一页，每页 20 或 50 条。查询结果保存在单独的 `arxiv-…` 文件夹中。
