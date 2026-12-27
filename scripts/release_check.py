@@ -271,7 +271,7 @@ def inspect_archive(archive: Path, config: dict) -> dict:
                       "litsearch/ocr_layout.py", "litsearch/ocr_rules.py", "litsearch/ocr_skew.py", "litsearch/ocr_symbols.py",
                       "litsearch/pdf_regions.py", "litsearch/pdf_ruling.py", "litsearch/pdf_forms.py",
                       "litsearch/jats_tables.py", "litsearch/jats_passages.py",
-                      "litsearch/jsonio.py",
+                      "litsearch/jsonio.py", "litsearch/xml_events.py",
                       "litsearch/query_coverage.py", "litsearch/keyword_gaps.py", "litsearch/review_queue.py",
                       "litsearch/review_overview.py",
                       "litsearch/screening_benchmark.py", "litsearch/screening_sheet.py", "litsearch/candidate_diff.py",

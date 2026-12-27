@@ -1,9 +1,10 @@
 """Read local JATS article tables without resolving DTDs, fetching resources or loading a library."""
 from __future__ import annotations
 
-import io
 import re
 from xml.etree import ElementTree as ET
+
+from .xml_events import iter_xml_events
 
 JATS_SUFFIXES = frozenset({".xml", ".nxml"})
 MAX_JATS_BYTES = 12_000_000
@@ -34,16 +35,16 @@ def _article(raw: bytes, *, normalize_xhtml: bool = True) -> ET.Element:
             or re.match(r"""<\?xml\s[^?>]*encoding\s*=\s*['"](?!utf-?8['"])""", xml, re.I)):
         raise ValueError("JATS requires UTF-8 without entity declarations or internal subsets")
     depth = count = 0
+    root = None
     try:
-        events = ET.iterparse(io.StringIO(xml), events=("start", "end", "start-ns"))
-        # The stream owns its input. Release the decoded copy before building the tree.
-        del xml
-        for event, node in events:
+        for event, node in iter_xml_events(xml, events=("start", "end", "start-ns")):
             if event == "start-ns":
                 if len(node[1]) > 512:
                     raise ValueError("JATS namespace exceeds limits")
                 continue
             if event == "start":
+                if root is None:
+                    root = node
                 count += 1
                 depth += 1
                 if depth > 96 or count > 200_000 or len(node.attrib) > 128:
@@ -57,10 +58,10 @@ def _article(raw: bytes, *, normalize_xhtml: bool = True) -> ET.Element:
                     raise ValueError("Unsupported JATS namespace on article or table")
             else:
                 depth -= 1
-        root = events.root
     except ET.ParseError as exc:
         raise ValueError("Invalid JATS XML") from exc
-    if root.tag != "article" or len(root.findall("front/article-meta")) != 1 or root.find(".//article") is not None:
+    if (root is None or root.tag != "article" or len(root.findall("front/article-meta")) != 1
+            or root.find(".//article") is not None):
         raise ValueError("Expected a JATS article, not a bibliography")
     return root
 
