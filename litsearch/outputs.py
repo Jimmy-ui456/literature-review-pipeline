@@ -58,9 +58,10 @@ def excel_safe(value: Any) -> Any:
 
 
 @contextmanager
-def _atomic_text_writer(path: Path, *, encoding: str = "utf-8", newline: str | None = None) -> Iterator[TextIO]:
+def _atomic_text_writer(path: Path, *, encoding: str = "utf-8", newline: str | None = None,
+                        buffering: int = -1) -> Iterator[TextIO]:
     temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.part")
-    handle = temporary.open("x", encoding=encoding, newline=newline)
+    handle = temporary.open("x", encoding=encoding, newline=newline, buffering=buffering)
     try:
         with handle:
             yield handle

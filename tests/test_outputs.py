@@ -177,6 +177,12 @@ class OutputSafetyTests(unittest.TestCase):
             for card in packets[1]["cards"]:
                 self.assertEqual(list(card)[:5], ["id", "source_kind", "eligible", "warning", "quote"])
                 self.assertLess(list(card).index("quantity_candidates"), list(card).index("source_text_sha256"))
+            text = (out / "evidence_cards.json").read_text(encoding="utf-8")
+            self.assertIn('"source_kind": "verified_abstract", "eligible": true', text)
+            self.assertIn('"source_kind": "pdf_results", "eligible": false', text)
+            self.assertIn('"section": "Results (heuristic)", "page_hint": 2, "pages": [', text)
+            for card in packets[1]["cards"]:
+                self.assertIn(f'"start": {card["start"]}, "end": {card["end"]}', text)
             self.assertEqual(loads((out / "review_ready.json").read_bytes()), [])
 
     def test_card_reader_preserves_extensions_and_rejects_nonfinite_values_atomically(self):
