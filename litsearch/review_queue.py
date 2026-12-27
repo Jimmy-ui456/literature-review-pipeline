@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -63,6 +64,41 @@ _FAILURES = {
 _MISSING_SNAPSHOTS = {source: f"{_CHECKS[source]}（{_FAILURES['cache_miss']}）"
                       for source in ("crossref", "crossref_updates", "europepmc")}
 _SNAPSHOT_FIELDS = {"source", "status", "reason", "failure_category", "notice_fields_complete", "checked_doi"}
+_MISSING_ADVICE = "缺可用快照。核对本地缓存，或获准后联网查编号。"
+
+
+@dataclass(slots=True)
+class _SnapshotRange:
+    first: int
+    last: int
+    sources: frozenset[str]
+
+
+class SnapshotRanges:
+    """Keep only the first eight runs of three or more rows, in this queue's display order."""
+
+    def __init__(self) -> None:
+        self.shown: list[_SnapshotRange] = []
+        self._current: _SnapshotRange | None = None
+        self.total = 0
+
+    def clear(self) -> None:
+        self.shown.clear()
+        self._current = None
+        self.total = 0
+
+    def add(self, rank: int, rec: Record) -> None:
+        # A DOI and PMID can trigger separate checks against the same source.
+        sources = frozenset(c["source"] for c in rec.identity_checks)
+        span = self._current
+        if span is None or rank != span.last + 1 or span.sources != sources:
+            self._current = _SnapshotRange(rank, rank, sources)
+            return
+        span.last = rank
+        if rank == span.first + 2:
+            self.total += 1
+            if len(self.shown) < 8:
+                self.shown.append(span)
 
 
 def _check_details(rec: Record) -> tuple[str, str | None]:
@@ -127,7 +163,7 @@ def _check_details(rec: Record) -> tuple[str, str | None]:
         elif outside:
             advice = "请另选包含这些查询的核验批次，再离线重查。"
         else:
-            advice = "缺可用快照。核对本地缓存，或获准后联网查编号。"
+            advice = _MISSING_ADVICE
     return " / ".join(dict.fromkeys(issues)), advice
 
 
@@ -337,8 +373,11 @@ def _step(rec: Record, retained: bool, cards: Counter) -> str:
 
 def write_review_queue(out: Path, records: list[Record], candidates: list[Record], *,
                        versions: dict[str, set[str]] | None = None,
-                       library_groups: dict[int, LibraryGroup] | None = None) -> dict:
+                       library_groups: dict[int, LibraryGroup] | None = None,
+                       snapshot_ranges: SnapshotRanges | None = None) -> dict:
     """Link to the current decision template without copying quotes or reviewer notes."""
+    if snapshot_ranges is not None:
+        snapshot_ranges.clear()
     selected = {id(rec) for rec in candidates}
     groups = defaultdict(list)
     sources = Counter()
@@ -371,6 +410,7 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
                     rec.review_status, key_for(rec), record_fingerprint(rec), *_notice_columns(rec),
                     " | ".join(rec.publication_types), _version_note(rec, versions), _SOURCE_GROUPS[category], issues,
                 ), strict=True))
+                group = None
                 if library_groups is not None:
                     group = library_groups[id(rec)]
                     size = len(rec.source_ids)
@@ -382,6 +422,10 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
                         if group.priority_reason:
                             note = f"优先{note}，{group.priority_reason}"
                         row["核验待查项"] = " / ".join(filter(None, (row["核验待查项"], note)))
+                if (snapshot_ranges is not None and code == "verify" and next_step == _MISSING_ADVICE
+                        and rec.review_status == "pending" and not row["版本提示"]
+                        and (group is None or not (group.missing_ids or group.priority_reason))):
+                    snapshot_ranges.add(rank, rec)
                 yield row
 
     path = out / "review_queue.csv"
