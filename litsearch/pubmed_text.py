@@ -10,6 +10,7 @@ import io
 import re
 from collections import defaultdict
 from collections.abc import Iterator
+from itertools import chain
 
 from .article_ids import valid_pmcid, valid_pmid
 from .core import norm_doi
@@ -71,12 +72,39 @@ def _related_doi(value: str) -> str:
     return norm_doi(match[1])
 
 
+def _line_blocks(text: str) -> Iterator[list[str]]:
+    # Look only in the current window even if a single field spans many
+    # windows. Keep CRLF pairs together. Other Unicode separators are data.
+    size = 16 * 1024
+    start = 0
+    for stop in range(size, len(text) + size, size):
+        if stop < len(text):
+            last = max(text.rfind("\r", stop - size, stop), text.rfind("\n", stop - size, stop))
+            if last < start:
+                continue
+            stop = last + (2 if text.startswith("\r\n", last) else 1)
+        lines = text[start:stop].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if not lines[-1]:
+            lines.pop()
+        yield lines
+        del lines  # Release this list before splitting the next block.
+        start = stop
+
+
+def tagged_lines(text: str) -> Iterator[str]:
+    """RIS, ENW and NBIB accept only CR/LF line breaks. Callers strip terminators."""
+    # For short exports a single buffer can be smaller than a list of short lines.
+    if len(text) < 256 * 1024:
+        return io.StringIO(text, newline=None)
+    return chain.from_iterable(_line_blocks(text))
+
+
 def _entries(text: str, keywords: bool) -> Iterator[list[tuple[str, str]]]:
     entry = []
     tag = ""
     fragments = []
     save = False
-    for number, line in enumerate(io.StringIO(text, newline=None), 1):
+    for number, line in enumerate(tagged_lines(text), 1):
         line = line.rstrip("\n")
         if line.startswith("      ") and line.strip():
             if not tag or _misplaced(line.lstrip()):
