@@ -257,7 +257,7 @@ class DocumentParseTests(unittest.TestCase):
         target.mkdir()
         marker = target / "keep"
         marker.write_text("keep", encoding="utf-8")
-        with patch("litsearch.document_parse.parse_bounded") as extract:
+        with patch("litsearch.document_parse._bounded_result") as extract:
             self.assertEqual(main([str(self.html("text")), "--out-dir", str(target)]), 2)
             extract.assert_not_called()
         self.assertEqual(marker.read_text(), "keep")
@@ -291,6 +291,7 @@ class DocumentParseTests(unittest.TestCase):
         self.assertEqual(main([str(source), "--out-dir", str(target), "--review-xlsx"]), 0)
         self.assertEqual({p.name for p in target.iterdir()}, {"document.json", "table_review.xlsx"})
         report = json.loads((target / "document.json").read_bytes())
+        self.assertEqual(report, parse_document(source))
         self.assertIsNone(report["human_review"])
         self.assertEqual(report["science_approval"], "none")
         book = load_workbook(target / "table_review.xlsx")
@@ -414,6 +415,35 @@ class DocumentParseTests(unittest.TestCase):
             _report_bytes(report, size - 1)
         with self.assertRaisesRegex(ParseError, "invalid JSON"):
             _report_bytes({"x": float("nan")}, 2000)
+
+    def test_export_reuses_worker_measurement_at_combined_byte_limit(self):
+        from litsearch import document_parse as dp
+
+        source = self.html('<table><tr><td>汉字 "😀" &amp; \\</td></tr></table>')
+        limit = 90_000
+        opts = Options(max_output_bytes=limit)
+        html = io.BytesIO()
+        expected = parse_document(source, opts, html_review=html)
+        compact = (json.dumps(expected, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        # Keep the workbook size deterministic despite ZIP timestamps.
+        remaining = limit - len(compact) - len(html.getvalue())
+        self.assertGreater(remaining, 0)
+        book = b"x" * remaining
+        exact = self.root / "exact-combined"
+        small = self.root / "over-combined"
+        with patch("litsearch.document_review.review_workbook", side_effect=lambda _: io.BytesIO(book)), \
+                patch.object(dp, "_report_bytes", wraps=dp._report_bytes) as remeasure:
+            report, _ = dp.export_document(source, opts, exact, review_html=True, review_xlsx=True)
+            # Both limits have the same digit count in the report.
+            with self.assertRaisesRegex(ParseError, "Combined JSON and review workbook/HTML"):
+                dp.export_document(source, Options(max_output_bytes=limit - 1), small,
+                                   review_html=True, review_xlsx=True)
+        self.assertEqual(report, expected)
+        self.assertEqual((exact / "document.json").read_bytes(), compact)
+        self.assertEqual((exact / "table_review.html").read_bytes(), html.getvalue())
+        self.assertEqual((exact / "table_review.xlsx").read_bytes(), book)
+        self.assertFalse(small.exists())
+        remeasure.assert_not_called()
 
     def test_multi_page_input_stops_before_decoding_unaffordable_pages(self):
         fake = Mock(n_frames=12)

@@ -2593,7 +2593,13 @@ def _compare_article(report, raw, opts, deadline):
 def parse_document(path: Path | str | DocumentBytes, options: Options | None = None, *,
                    html_review: io.BytesIO | None = None) -> dict:
     """Extract a file or in-memory source. Use parse_bounded for untrusted input."""
-    opts = options or Options()
+    report, _ = _parse_measured(path, options or Options(), html_review)
+    return report
+
+
+def _parse_measured(path: Path | str | DocumentBytes, opts: Options,
+                    html_review: io.BytesIO | None) -> tuple[dict, int]:
+    """Keep the final UTF-8 count with the exact report used for export."""
     opts.validate()
     if opts.max_seconds < time.get_clock_info("monotonic").resolution:
         raise ParseError("max_seconds is below the platform monotonic clock resolution")
@@ -2916,7 +2922,7 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
         _check(deadline)
         html_review.write(rendered)
     _check(deadline)
-    return report
+    return report, json_size
 
 
 def _worker(connection, path: str | DocumentBytes, opts: Options, with_html: bool,
@@ -2933,8 +2939,8 @@ def _worker(connection, path: str | DocumentBytes, opts: Options, with_html: boo
             result = render_preview(raw, suffix, int(opts.pages), opts.max_pixels)
         else:
             preview = io.BytesIO() if with_html else None
-            report = parse_document(path, opts, html_review=preview)
-            result = (report, preview.getvalue() if preview is not None else None)
+            report, json_size = _parse_measured(path, opts, preview)
+            result = (report, preview.getvalue() if preview is not None else None, json_size)
     except Exception as exc:
         result = str(exc)
     try:
@@ -2988,7 +2994,7 @@ def preview_page(path: Path | str | DocumentBytes, number: int) -> PagePreview:
 def parse_bounded(path: Path | str | DocumentBytes, options: Options | None = None, *,
                   html_review: io.BytesIO | None = None) -> dict:
     """Extract in a separate process with a hard wall-clock deadline."""
-    report, rendered = _bounded_result(path, options or Options(), with_html=html_review is not None)
+    report, rendered, _ = _bounded_result(path, options or Options(), with_html=html_review is not None)
     if html_review is not None:
         html_review.write(rendered)
     return report
@@ -2999,15 +3005,14 @@ def export_document(source: Path, opts: Options, out_dir: Path, *, review_html: 
     """Use the same bounded extraction, output budget and fresh directory for CLI and desktop."""
     out_dir = Path(os.path.abspath(out_dir))
     _fresh_output(out_dir)
-    preview = io.BytesIO() if review_html else None
-    report = parse_bounded(source, opts, html_review=preview)
+    report, preview, json_size = _bounded_result(source, opts, with_html=review_html)
     workbook = None
     if review_xlsx:
         from .document_review import review_workbook
 
+        # Review renderers must leave the measured report unchanged.
         workbook = review_workbook(report)
-        json_size = _report_bytes(report, opts.max_output_bytes)
-        visual_size = preview.getbuffer().nbytes if preview is not None else 0
+        visual_size = len(preview) if preview is not None else 0
         if json_size + workbook.getbuffer().nbytes + visual_size > opts.max_output_bytes:
             raise ParseError("Combined JSON and review workbook/HTML exceed max_output_bytes")
     _fresh_output(out_dir)
@@ -3036,9 +3041,8 @@ def export_document(source: Path, opts: Options, out_dir: Path, *, review_html: 
         summary["review_workbook"] = str(path)
     if preview is not None:
         path = out_dir / "table_review.html"
-        with preview, path.open("xb") as output:
-            preview.seek(0)
-            shutil.copyfileobj(preview, output)
+        with path.open("xb") as output:
+            output.write(preview)
         summary["review_html"] = str(path)
     return report, summary
 
