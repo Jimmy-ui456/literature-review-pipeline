@@ -541,7 +541,7 @@ def run(document: Path, runs: list[Path], out: Path) -> dict:
     destination = None if out.exists() or out.is_symlink() else out.resolve()
     if destination is None or any(destination.is_relative_to(p.resolve()) for p in runs):
         raise ValueError("请在输入目录外使用尚不存在的新输出目录")
-    catalog = load_catalog(runs)
+    catalog = load_catalog(runs, reading_details=False)
     report = audit(document, catalog)
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent, prefix=".links-") as temp:

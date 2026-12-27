@@ -250,20 +250,24 @@ def _check_approvals(rows: list[Record], items: list[dict], topic: Topic, *, bat
             raise ValueError("已审论点、引用材料或证据原句与筛选快照不一致，请重新核对")
 
 
-def _copy_key(row: Record, signature: bytes) -> tuple[bytes, str] | None:
+def _copy_key(row: Record, signature: bytes | None) -> tuple[bytes, str] | None:
     """Only unverified, unflagged candidate copies may share a lookup in the optional index."""
     if (row.identity_status != "unverified" or row.review_status != "pending"
             or row.source_notices or row.processing_warnings
             or not (row.doi or row.pmid) or (row.doi and not norm_doi(row.doi))
             or (row.pmid and not valid_pmid(row.pmid))):
         return None
-    # A canonical match must not hide a third input's conflicting original fields.
+    # Check the same registry fields even when a draft needs no reading index.
     reference = _reference_fields(row)
+    if signature is None:
+        return None
+    # A canonical match must not hide a third input's conflicting original fields.
     original = {k: getattr(row, k) for k in reference if hasattr(row, k)}
     return signature, digest([reference, original, row.abstract, row.verified_abstract, row.pmcid])
 
 
-def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, compare_copies: bool) -> list[dict]:
+def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *,
+              multiple: bool, reading_details: bool) -> list[dict]:
     manifest = read_json(folder / "run_manifest.json")
     topic = _parse_topic(read_json(folder / "topic_snapshot.json"))
     if (not isinstance(manifest, dict) or manifest.get("schema_version") != 3
@@ -294,21 +298,23 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, 
     # Check exact membership of the retained list, not just its DOI values.
     # Capture next steps before replay resets the in-memory review status.
     rows = []
-    reuse = checks.signatures if compare_copies else None
+    reuse = checks.signatures if multiple else None
     for number, candidate, row, signature in _signed_rows(folder, manifest, reuse=reuse):
         cards = Counter(c.get("source_kind") for c in row.evidence
                         if c.get("eligible") is True and row.identity_status == "verified")
         step = _step(row, candidate is not None, cards)
         if row.relevance_score <= 0 and has_retraction_label(row):
             step = "retraction_label"
-        checks.observe(row, step, run=n if compare_copies else None)
+        checks.observe(row, step, run=n if multiple else None)
         if step != "approved":
             if row.review_status == "approved":
                 raise ValueError("审核记录仍有身份、候选资格或通知问题")
-            catalog.leads.append(Lead(n, number, candidate, row.title, screening_abstract(row), norm_doi(row.doi),
-                                      row.pmid, step, row.relevance_status == "background_review"))
-            if compare_copies and step == "verify" and candidate is not None:
-                catalog.leads[-1].copy_key = _copy_key(row, signature)
+            title, abstract = (row.title, screening_abstract(row)) if reading_details else ("", "")
+            lead = Lead(n, number, candidate, title, abstract, norm_doi(row.doi), row.pmid, step,
+                        row.relevance_status == "background_review")
+            if multiple and step == "verify" and candidate is not None:
+                lead.copy_key = _copy_key(row, signature if reading_details else None)
+            catalog.leads.append(lead)
         if items or row.review_status == "approved":
             rows.append(row)
     _check_approvals(rows, items, topic, batch=n)
@@ -328,14 +334,15 @@ def _identifiers(doi: str, pmid: str) -> set[str]:
     return {p + v for p, v in (("doi:", norm_doi(doi)), ("pmid:", pmid)) if v}
 
 
-def load_catalog(folders: list[Path]) -> Catalog:
+def load_catalog(folders: list[Path], *, reading_details: bool = True) -> Catalog:
+    """Replay every review. Draft checks only need lead identifiers, locations and holds."""
     catalog = Catalog()
     checks = _SourceChecks()
     if len(set(p.resolve() for p in folders)) != len(folders):
         raise ValueError("同一结果目录请只选一次")
     for n, folder in enumerate(folders, 1):
         try:
-            items = _read_run(folder, n, catalog, checks, compare_copies=len(folders) > 1)
+            items = _read_run(folder, n, catalog, checks, multiple=len(folders) > 1, reading_details=reading_details)
         except ValueError as exc:
             # Numerical replay already identifies the batch and individual papers.
             if len(folders) == 1 or str(exc).startswith(f"第 {n} 批"):
