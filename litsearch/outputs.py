@@ -39,6 +39,7 @@ TABLE_HEADERS = [
 _KEYWORD_LABELS = {"方法策略与对应成果": "证据核对提示", "产品": "检索主题",
                    "产量核对状态（非自动结论）": "数值核对状态"}
 KEYWORD_TABLE_HEADERS = [_KEYWORD_LABELS.get(label, label) for label in TABLE_HEADERS]
+_CELL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 
 
 def excel_safe(value: Any) -> Any:
@@ -46,7 +47,10 @@ def excel_safe(value: Any) -> Any:
 
     if not isinstance(value, str):
         return value
-    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", value)
+    # Printable strings cannot contain these controls. Bound the precheck
+    # so a hidden character at the end of a long note never costs a second scan.
+    if type(value) is not str or len(value) > 128 or not value.isprintable():
+        value = _CELL_CONTROL.sub("", value)
     stripped = value.lstrip()
     if stripped.startswith(("=", "+", "-", "@")):
         return "'" + value
