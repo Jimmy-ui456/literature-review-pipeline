@@ -105,14 +105,22 @@ def _identifier_group(text: str, choices: tuple[access_batch.Choice | selected_c
         return None
     if len(text) > _GROUP_LENGTH:
         raise ValueError(_GROUP_TOO_LONG)
-    rows = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    lines = [(i, s.strip(" ")) for i, s in enumerate(rows, 1) if s.strip(" ")]
-    if len(lines) < 2 or not any(s.startswith("10.") or s[:5].lower() == "pmid:" for _, s in lines):
+    # Keep blank lines for diagnostics. Strip only the DOI prefix produced by
+    # record_key, so pasted links and unrelated metadata keys stay invalid.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for index in range(len(lines)):
+        value = lines[index].strip(" ")
+        lines[index] = value[4:] if value.startswith("doi:10.") else value
+    count = len(lines) - lines.count("")
+    if count < 2 or not any(s.startswith("10.") or s[:5].lower() == "pmid:" for s in lines):
         return None
-    if len(lines) > maximum:
+    if count > maximum:
         raise ValueError(f"每次最多选 {maximum} 条，请分批粘贴。")
     requested = {}
-    for line, value in lines:
+    for line in range(1, len(lines) + 1):
+        value = lines[line - 1]
+        if not value:
+            continue
         if value.startswith("10."):
             key = norm_doi(value)
         else:
@@ -125,6 +133,8 @@ def _identifier_group(text: str, choices: tuple[access_batch.Choice | selected_c
         requested[key] = line
     matches = {}
     for choice in choices:
+        if choice.doi not in requested and choice.pmid not in requested:
+            continue
         for key in (choice.doi, choice.pmid):
             if key in requested:
                 if key in matches:
@@ -171,14 +181,21 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     gaps = sum(c.abstract_gap for c in catalog.choices)
     purpose = "获取开放全文" if reading else "核对书目、撤稿和更正"
     ttk.Label(body, text=f"选 1 至 {maximum} 条，{purpose}", style="Head.TLabel").pack(anchor="w")
-    fields_hint = "题名、年份、编号或平台" if reading else "题名、年份、DOI 或 PMID"
-    ttk.Label(body, text=f"查{fields_hint}，双击或空格选取。可粘贴一列 DOI 或 PMID:数字。",
+    fields_hint = "题名、年份、编号或平台" if reading else "题名、年份或编号"
+    ttk.Label(body, text=f"查{fields_hint}，双击或空格选。可贴 DOI、PMID:数字或 record_key 列。",
               style="Hint.TLabel").pack(anchor="w", pady=(3, 8))
     fields = ttk.Frame(body)
     fields.pack(fill="x")
     term, only = tk.StringVar(dialog), tk.BooleanVar(dialog)
-    entry = ttk.Entry(fields, textvariable=term)
-    entry.pack(side="left", fill="x", expand=True)
+    # On Windows the themed entry repeatedly lays out long pasted columns
+    # while scrolling to the caret. Keep Tk's standard paste and key bindings.
+    if sys.platform == "win32":
+        entry = tk.Entry(fields, textvariable=term, relief="flat", highlightthickness=1,
+                         highlightcolor=_GREEN, highlightbackground="#989e9f", bg="white", fg=_INK)
+        entry.pack(side="left", fill="x", expand=True, ipady=4)
+    else:
+        entry = ttk.Entry(fields, textvariable=term)
+        entry.pack(side="left", fill="x", expand=True)
     ttk.Checkbutton(fields, text="只看已选", variable=only).pack(side="right", padx=(12, 0))
     missing = tk.BooleanVar(dialog, value=gaps == len(index))
     gap_filter = ttk.Checkbutton(fields, text=f"补查缺摘要 ({gaps})", variable=missing)
