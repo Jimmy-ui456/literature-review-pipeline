@@ -1,0 +1,130 @@
+"""A lead can point to a review queue, never supply evidence for a claim."""
+import contextlib
+import csv
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from litsearch import claim_links
+from litsearch.synthesis_sources import load_catalog
+from tests.synthesis_fixture import Record, fixture, read
+from tests.test_claim_links import CLAIM, DOI
+
+
+class SourceGuidanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name)
+        cls.held = fixture(cls.root / "held", misstate_value=True)
+        cls.excluded = fixture(cls.root / "excluded", approved=False)
+        cls.approved = fixture(cls.root / "approved")
+        cls.other = fixture(cls.root / "other", doi="10.1234/other", title="Other machine learning test")
+
+        def both(**fields):
+            if fields["doi"] == DOI:
+                fields["pmid"] = "12345678"
+            return Record(**fields)
+
+        with patch("tests.synthesis_fixture.Record", side_effect=both):
+            cls.pair = fixture(cls.root / "both", misstate_value=True)
+
+    def run_check(self, runs, text):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc, out = Path(tmp) / "draft.md", Path(tmp) / "report"
+            doc.write_text(text, encoding="utf8")
+            args = ["--document", str(doc), "--out-dir", str(out)]
+            for folder in runs:
+                args += ["--run", str(folder)]
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = claim_links.main(args)
+            report = read(out / "result.json")
+            self.assertEqual(code, 2)
+            self.assertEqual(json.loads(stdout.getvalue()), {
+                **report["counts"], "status": "needs_review", "scientific_approval": False,
+                "report": str((out / "claim_links.csv").resolve())})
+            with (out / "claim_links.csv").open(encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            return report, rows, stderr.getvalue()
+
+    def test_no_approved_papers_explains_the_input_without_creating_a_candidate(self):
+        draft = CLAIM + " [1]\nReferences\n[1] " + DOI
+        for run, held in ((self.held, True), (self.excluded, False)):
+            with self.subTest(held=held):
+                result, (row,), notice = self.run_check([run], draft)
+                self.assertIn("没有通过审核的文献", notice)
+                self.assertIn("review_ready.json", notice)
+                self.assertIn("review_queue.csv", notice)
+                self.assertEqual(result["sentences"][0]["issues"], ["unapproved_source"])
+                self.assertFalse(result["claim_index"])
+                self.assertFalse(any(row[k] for k in ("claim_id", "候选编号", "审核批次", "原句")))
+                self.assertEqual("review_claim_checks.csv" in row["核对提示"], held)
+                self.assertEqual("第 1 批" in row["核对提示"], held)
+                self.assertEqual("未在当前" in row["核对提示"], not held)
+
+    def test_only_the_cited_paper_gets_the_hold_when_another_has_the_same_wording(self):
+        text = f"{CLAIM} [1]\n{CLAIM} [2]\nReferences\n[1] {DOI}\n[2] 10.1234/other"
+        for runs, label in (([self.held, self.other], "第 1 批"), ([self.other, self.held], "第 2 批")):
+            report, (unknown, matched), notice = self.run_check(runs, text)
+            self.assertEqual(notice, "")
+            self.assertIn(label, unknown["核对提示"])
+            self.assertIn("review_claim_checks.csv", unknown["核对提示"])
+            self.assertIn("审核批次来自候选文献", unknown["核对提示"])
+            self.assertFalse(unknown["claim_id"])
+            self.assertEqual(unknown["候选编号"], matched["claim_id"])
+            self.assertEqual(unknown["doi"], "10.1234/other")
+            self.assertEqual(matched["核对提示"], "")
+            self.assertEqual(list(report["claim_index"]), [matched["claim_id"]])
+
+    def test_caution_on_a_text_candidate_does_not_explain_the_missing_source(self):
+        draft = f"{CLAIM} [1]\nReferences\n[1] 10.1234/unknown"
+        report, (row,), _ = self.run_check([self.approved, self.held], draft)
+        self.assertIn("候选文献", row["核对提示"])
+        self.assertNotIn("所引编号", row["核对提示"])
+        self.assertIn("第 2 批", row["核对提示"])
+        self.assertFalse(report["claim_index"])
+
+    def test_a_second_identifier_must_be_present_on_the_same_held_record(self):
+        catalog = load_catalog([self.pair])
+        doc = self.root / "source.md"
+        for entry, held in ((DOI, True), ("PMID: 12345678", True), (DOI + " PMID: 12345678", True),
+                            (DOI + " PMID: 87654321", False), ("10.1234/different PMID: 12345678", False),
+                            (DOI + " PMID: 12345678X", False), (DOI + " 10.1234/different", False)):
+            with self.subTest(entry=entry):
+                doc.write_text(f"{CLAIM} [1]\nReferences\n[1] {entry}", encoding="utf8")
+                result = claim_links.audit(doc, catalog)
+                row, = claim_links._rows(result, catalog)
+                self.assertEqual("review_claim_checks.csv" in row["核对提示"], held)
+                self.assertFalse(result["claim_index"])
+
+    def test_the_same_doi_in_other_batches_does_not_supply_a_missing_pmid(self):
+        draft = f"{CLAIM} [1]\nReferences\n[1] {DOI} PMID: 12345678"
+        runs = [self.held, self.pair, self.excluded]
+        report, (row,), _ = self.run_check(runs, draft)
+        self.assertIn("第 2 批", row["核对提示"])
+        self.assertFalse(report["claim_index"])
+        _, (row,), _ = self.run_check(runs, draft.replace(" PMID: 12345678", ""))
+        self.assertIn("第 1、2 批", row["核对提示"])
+        self.assertNotIn("第 3 批", row["核对提示"])
+
+    def test_no_approved_papers_is_visible_even_without_a_report_row(self):
+        report, rows, notice = self.run_check([self.excluded], "An overview of model selection.")
+        self.assertEqual(rows, [])
+        self.assertIn("review_ready.json", notice)
+        self.assertEqual(report["counts"], {"matched": 0, "needs_review": 0, "unassessed": 1})
+
+    def test_ambiguous_and_multiple_references_do_not_name_a_single_suspect(self):
+        catalog = load_catalog([self.held])
+        doc = self.root / "mixed.md"
+        for refs, marker in ((DOI + "\n[2] " + DOI, "[1]"), (DOI + "\n[2] 10.1234/other", "[1,2]"),
+                             (DOI, "[1,3]"), (DOI, "[1] [PMID: 12345678]")):
+            doc.write_text(f"{CLAIM} {marker}\nReferences\n[1] {refs}", encoding="utf8")
+            result = claim_links.audit(doc, catalog)
+            row, = claim_links._rows(result, catalog)
+            self.assertNotIn("review_claim_checks.csv", row["核对提示"])
+            self.assertFalse(result["claim_index"])
