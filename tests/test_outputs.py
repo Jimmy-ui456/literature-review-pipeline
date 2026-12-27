@@ -384,6 +384,35 @@ class OutputSafetyTests(unittest.TestCase):
                 self.assertTrue(str(excel_safe(value)).startswith("'"))
         self.assertEqual(excel_safe("ordinary title"), "ordinary title")
 
+    def test_cell_cleanup_preserves_text_and_checks_formula_prefix_after_removal(self) -> None:
+        for code in (*range(9), 11, 12, *range(14, 32), 0xFFFE, 0xFFFF):
+            bad = chr(code)
+            with self.subTest(code=code):
+                self.assertEqual(excel_safe(f"模型{bad}A{bad}"), "模型A")
+                for prefix in "=+-@":
+                    self.assertEqual(excel_safe(f"{bad}\t \u3000{bad}{prefix}1"), f"'\t \u3000{prefix}1")
+        for text in ("", "Model A · 1.5%", "表格 📄", "a\tb\r\nc", "A\u00a0B\u200b", "\x7f", "'=1"):
+            self.assertEqual(excel_safe(text), text)
+        for text in ("=1", "  +1", "\u00a0-1", "\r\n@1"):
+            self.assertEqual(excel_safe(text), "'" + text)
+        for length in (127, 128, 129, 4096):
+            text = "=" + "文" * (length - 1)
+            self.assertEqual(excel_safe(text), "'" + text)
+            self.assertEqual(excel_safe(text[:-1] + "\x01"), "'" + text[:-1])
+
+    def test_cell_cleanup_does_not_inspect_subclass_shortcuts_or_cast_other_values(self) -> None:
+        class Label(str):
+            def isprintable(self):
+                raise AssertionError("unexpected string hook")
+
+            def __len__(self):
+                raise AssertionError("unexpected string hook")
+
+        self.assertEqual(excel_safe(Label("\x00=1")), "'=1")
+        self.assertEqual(excel_safe(Label("Plain")), "Plain")
+        for item in (None, False, 1.5, b"=raw", ["same object"]):
+            self.assertIs(excel_safe(item), item)
+
     def test_csv_and_xlsx_do_not_create_formula_cells(self) -> None:
         record = Record(
             title="=HYPERLINK(\"https://evil.invalid\")",
