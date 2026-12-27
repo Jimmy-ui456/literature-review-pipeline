@@ -13,9 +13,10 @@ _MAX_SOURCES = 200
 _LOCATORS = {"来源组", "总表序号", "候选序号"}
 
 
-def _blocked(catalog: Catalog) -> set[str]:
-    """A later warning, review or incompatible reference takes precedence in every input order."""
+def _restrictions(catalog: Catalog) -> tuple[set[str], set[str]]:
+    """Keep warnings and reviews separate from differences in the saved references."""
     blocked: set[str] = set()
+    different: set[str] = set()
     for claim in catalog.claims.values():
         blocked.update(_identifiers(claim.paper["doi"], claim.paper["pmid"]))
     seen: dict[str, str] = {}
@@ -27,8 +28,8 @@ def _blocked(catalog: Catalog) -> set[str]:
         edition = row.copy_key[1]
         for key in ids:
             if seen.setdefault(key, edition) != edition:
-                blocked.add(key)
-    return blocked
+                different.add(key)
+    return blocked, different
 
 
 def _key(row: Lead, entry: dict, catalog: Catalog, blocked: set[str]) -> tuple | None:
@@ -47,7 +48,8 @@ def _groups(catalog: Catalog, leads: list[dict]) -> dict[int, list[int]]:
     """Map the first ordinal to every matching ordinal. Never fold duplicates within one source."""
     if len(catalog.runs) < 2 or len(leads) < 2:
         return {}
-    blocked = _blocked(catalog)
+    blocked, different = _restrictions(catalog)
+    blocked.update(different)
     lookup = {(row.run, row.number): row for row in catalog.leads}
     buckets = defaultdict(list)
     for i, entry in enumerate(leads):
@@ -58,6 +60,34 @@ def _groups(catalog: Catalog, leads: list[dict]) -> dict[int, list[int]]:
     return {members[0]: members for members in buckets.values()
             if 2 <= len(members) <= _MAX_SOURCES
             and len({leads[i]["来源组"] for i in members}) == len(members)}
+
+
+def comparison_rows(catalog: Catalog, leads: list[dict]) -> list[tuple[int, ...]]:
+    """Point to differing references behind matching visible rows. Never combine them."""
+    if len(catalog.runs) < 2 or len(leads) < 2:
+        return []
+    blocked, different = _restrictions(catalog)
+    if not different:
+        return []
+    lookup = {(row.run, row.number): row for row in catalog.leads
+              if row.copy_key and not different.isdisjoint(_identifiers(row.doi, row.pmid))}
+    buckets = defaultdict(list)
+    for ordinal, entry in enumerate(leads, 1):
+        row = lookup.get((entry["来源组"], entry["总表序号"]))
+        if row is not None and (key := _key(row, entry, catalog, blocked)):
+            topic, (_, reference), scope = key
+            buckets[topic, scope].append((ordinal, row.run, reference))
+
+    examples = []
+    for members in buckets.values():
+        if len(members) < 2 or len({run for _, run, _ in members}) != len(members):
+            continue
+        first, _, reference = members[0]
+        # Keep a real contrast visible even when the last batch is the first to differ.
+        other = next((i for i, _, value in members if value != reference), None)
+        if other is not None:
+            examples.append((first, other, *(i for i, _, _ in members if i != first and i != other)))
+    return examples
 
 
 def write_check_index(folder: Path, catalog: Catalog, leads: list[dict]) -> dict:

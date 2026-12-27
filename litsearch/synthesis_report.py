@@ -11,6 +11,7 @@ from .synthesis_coverage import write_coverage
 from .synthesis_draft import Block
 from .synthesis_editor import editor
 from .synthesis_plan import LEAD_GROUPS, ROLES, recovery_budgets
+from .synthesis_repeats import comparison_rows
 from .synthesis_sources import Catalog, Claim
 
 _STYLE = """
@@ -191,6 +192,29 @@ def _lead_preview(row: dict) -> str:
     return f'<small>{h(advice)}</small><small>{anchors}</small>'
 
 
+def _comparisons(groups: list[tuple[int, ...]], *, explain_rows: bool) -> str:
+    if not groups:
+        return ""
+    group_limit, row_limit = 32, 16
+    html = [f'<details class="lead-group"><summary>跨批对照 · {len(groups):,} 组待核记录有差异</summary>',
+            '<p>线索表中的题名、编号和核对要求相同，但保存的书目信息、摘要或 PMCID 有差异。'
+            '格式差异也会触发提示。请按<a href="reading_leads.csv">完整线索表</a>的原始顺序找到两条记录，'
+            '再按来源组和总表序号逐批核实。</p>']
+    if explain_rows:
+        html.append('<small>L1 是完整线索表的第一条数据，表头不计。</small>')
+    if len(groups) > group_limit:
+        html.append(f'<small>这里只列出前 {group_limit} 组，其他记录请逐批查看原表。</small>')
+    html.append('<ol>')
+    for rows in groups[:group_limit]:
+        line = f'L{rows[0]} 与 L{rows[1]}'
+        if len(rows) > 2:
+            line += '　同组另见 ' + '、'.join(f'L{i}' for i in rows[2:row_limit])
+        if len(rows) > row_limit:
+            line += f'，还有 {len(rows) - row_limit:,} 条未列出'
+        html.append(f'<li>{line}</li>')
+    return "".join(html) + '</ol></details>'
+
+
 def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -> str:
     """Show a bounded set from each group. Frequent verification gaps mustn't bury readable cards."""
     if not leads:
@@ -230,6 +254,9 @@ def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -
         if not summary.get("repeat_rows"):
             html.append('<small>L1 是完整线索表的第一条数据，表头不计。</small>')
         html.append('</p>')
+    if catalog is not None and summary["lead_groups"]["verify"] > 1:
+        html.append(_comparisons(comparison_rows(catalog, leads),
+                                 explain_rows=not (hidden or summary.get("repeat_rows"))))
     for key, group in LEAD_GROUPS.items():
         count = summary["lead_groups"][key]
         if not count:
