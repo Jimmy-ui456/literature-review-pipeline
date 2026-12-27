@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import html
 import itertools
 import json
 import tempfile
@@ -11,7 +12,9 @@ from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+from litsearch import screening_benchmark as benchmark
 from litsearch.cli import main as run_pipeline
 from litsearch.models import SOURCE_QUARANTINE, Record
 from litsearch.outputs import write_records_json
@@ -392,6 +395,77 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["pooled"]["total"], 3)
         self.assertIsNone(report["pooled"]["precision"])
         self.assertNotIn("Optical fiber holders", str(report))
+
+    def test_blind_limit_scores_only_possible_samples_and_preserves_full_run_order(self):
+        rows = [Record(f"Optical fiber {i}", abstract=f"@observation {i}") for i in range(40)]
+        one = Path(self.make_run("batch", ["optical fiber"], rows))
+        two = Path(self.make_run("next", ["optical fiber"], rows[10:][::-1] + [Record("Unrelated")]))
+        runs = [one, Path(self.two), two]
+        full, context = benchmark.prepare_sample(runs, None)
+        self.assertEqual(len(full), 42)
+        for seed in (0, 23, -91):
+            expected = []
+            for topic in sorted({case.topic for case in full.values()}):
+                keys = [k for k, case in full.items() if case.topic == topic]
+                expected.extend(sorted(keys, key=lambda k: hashlib.sha256(
+                    f"screen-sample/1|{seed}|{k}".encode()).digest())[:3])
+            with patch.object(benchmark, "classify_and_score", wraps=benchmark.classify_and_score) as score:
+                sample, report = benchmark.prepare_sample(runs, 3, seed)
+            self.assertLessEqual(score.call_count, 7)
+            self.assertEqual(list(sample.items()), [(k, full[k]) for k in expected])
+            self.assertEqual(report["runs"], context["runs"])
+            self.assertEqual(report["sampling"]["available"], len(full))
+            self.assertEqual(report["sampling"]["selected"], 4)
+
+    def test_small_trial_uses_the_original_unclassified_record_for_both_rules(self):
+        rows = [Record(f"Sensor &amp;lt; {i}") for i in range(15)] + [Record("Optical fiber")]
+        run = Path(self.make_run("trial", ["optical fiber"], rows))
+        trial = keyword_topic(["optical fiber", "sensor"])
+        full, _ = benchmark.prepare_sample([run], None, trial=trial)
+        with network_blocked():
+            sample, _ = benchmark.prepare_sample([run], 4, trial=trial)
+        self.assertEqual(len(sample), 4)
+        self.assertTrue(any("&amp;lt;" in row.fields[2] for row in sample.values()))
+        self.assertEqual(sample, {k: full[k] for k in sample})
+
+    def test_blind_sampling_still_checks_records_outside_the_sample(self):
+        path = Path(self.one) / "all_screened_records.json"
+        original = json.loads(path.read_bytes())
+        for error, change in (("已隔离", {"processing_warnings": [SOURCE_QUARANTINE]}),
+                              ("记录无效", {"abstract": []})):
+            with self.subTest(error=error):
+                path.write_text(json.dumps([*original[:-1], {**original[-1], **change}]), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, error):
+                    benchmark.prepare_sample([Path(self.one)], 1, 483)
+
+    def test_repeated_case_keeps_first_position_and_last_record_across_batches(self):
+        def batch(name):
+            rows = [Record("Sensor", journal=name), Record("Other"), Record("Sensor", journal=name + "-last")]
+            return Path(self.make_run(name, ["sensor"], rows))
+
+        runs = [batch("first"), batch("second")]
+        with patch.object(benchmark, "_sample_rank", return_value=b"same rank"), \
+                patch.object(benchmark, "classify_and_score", wraps=benchmark.classify_and_score) as score:
+            sample, context = benchmark.prepare_sample(runs, 1)
+        self.assertEqual(context["sampling"]["available"], 2)
+        self.assertEqual(next(iter(sample.values())).fields[2], "Sensor")
+        journals = [call.args[0].journal for call in score.call_args_list if call.args[0].title == "Sensor"]
+        self.assertEqual(journals[-1], "second-last")
+
+    def test_unselected_markup_still_reports_entity_decoding_errors(self):
+        rows = [Record(f"Study {i}") for i in range(8)] + [Record("Report &invalid;")]
+        folder = Path(self.make_run("markup", ["sensor"], rows))
+        sampled, _ = benchmark.prepare_sample([folder], 1)
+        self.assertNotIn("&invalid;", next(iter(sampled.values())).fields[2])
+        unescape = html.unescape
+
+        def decode(text):
+            if "&invalid;" in text:
+                raise ValueError("entity decoding failed")
+            return unescape(text)
+
+        with patch.object(html, "unescape", decode), self.assertRaisesRegex(ValueError, "entity decoding failed"):
+            benchmark.prepare_sample([folder], 1)
 
     def test_sampling_options_cannot_subset_known_dois_or_accept_invalid_sizes(self):
         for args in (["--per-topic", "0"], ["--per-topic", "-2"], ["--seed", "0"],
