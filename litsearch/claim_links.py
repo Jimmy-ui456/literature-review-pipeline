@@ -451,6 +451,18 @@ def _unapproved_ids(row: dict) -> tuple[str, ...]:
     return ()
 
 
+def _lookup_value(value: str, prefix: str = "") -> str:
+    """Never present a clipped or direction-changing identifier as a lookup key."""
+    if not value or len(prefix) + len(value) > 128 or not value.isascii() or not value.isprintable():
+        return ""
+    return f"「{prefix}{value}」"
+
+
+def _cited_labels(ids: tuple[str, ...]) -> str:
+    return "和 ".join("DOI" + _lookup_value(key[4:]) if key.startswith("doi:")
+                     else "PMID" + _lookup_value(key[5:]) for key in ids)
+
+
 def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ...], str]:
     """Index only the cited identifiers, without promoting a lead to a claim."""
     if not any(lead.step in ("recheck_quantity", "verify") for lead in catalog.leads):
@@ -470,6 +482,9 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
             by_pmid[ids[0].removeprefix("pmid:")] = ids
 
     held, pending = defaultdict(set), defaultdict(set)
+    # The checks table uses a DOI-first record_key and has no separate PMID column.
+    # Only the held row itself can supply a DOI for a PMID-only citation.
+    held_dois: dict[tuple[str, ...], str | None] = {}
     for lead in catalog.leads:
         if lead.step == "recheck_quantity":
             batches = held
@@ -481,6 +496,8 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
             batches[ids].add(lead.run)
         if ids := by_pmid.get(lead.pmid):
             batches[ids].add(lead.run)
+            if batches is held and held_dois.setdefault(ids, lead.doi) != lead.doi:
+                held_dois[ids] = None
         # A DOI and PMID in one reference must occur on the same record.
         if pairs and (ids := pairs.get((lead.doi, lead.pmid))):
             batches[ids].add(lead.run)
@@ -489,14 +506,23 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
     def numbers(runs: set[int]) -> str:
         return "、".join(map(str, sorted(runs)))
 
+    def check_location(ids: tuple[str, ...]) -> str:
+        doi = held_dois.get(ids, "")
+        if doi is None:
+            return "该 PMID 对应多个 record_key。请逐批对照复核清单，再查 review_claim_checks.csv。"
+        value = _lookup_value(doi, "doi:") if doi else _lookup_value(ids[0])
+        if value:
+            return f"请在 review_claim_checks.csv 的 record_key 列查找{value}。"
+        return "请先在复核清单核对完整的 record_key，再查 review_claim_checks.csv。"
+
     # Always show the more specific quantity hold when both queues match.
-    hints = {ids: (f"第 {numbers(runs)} 批有与所引编号相同的记录，因数值或归属存疑暂缓使用。"
-                   "请查看对应批次的 review_claim_checks.csv。")
+    hints = {ids: (f"第 {numbers(runs)} 批中，所引 {_cited_labels(ids)} 对应的记录因数值或归属存疑暂缓使用。"
+                   f"{check_location(ids)}")
              for ids, runs in held.items()}
     for ids, runs in pending.items():
         if ids not in hints:
             hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
-                          "若有 review_queue.csv，可按编号查看“下一步”。")
+                          f"若有 review_queue.csv，请在同一行核对所引文献的 {_cited_labels(ids)}，再看“下一步”。")
     return hints
 
 

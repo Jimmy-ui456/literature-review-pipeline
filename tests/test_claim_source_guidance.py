@@ -115,6 +115,52 @@ class SourceGuidanceTests(unittest.TestCase):
         self.assertIn("第 1、2 批", row["核对提示"])
         self.assertNotIn("第 3 批", row["核对提示"])
 
+    def test_held_pmid_points_to_the_key_used_by_the_checks_not_the_text_candidate(self):
+        with (self.pair / "review_claim_checks.csv").open(encoding="utf-8-sig", newline="") as handle:
+            checks = list(csv.DictReader(handle))
+        key = "doi:" + DOI
+        self.assertEqual({entry["record_key"] for entry in checks}, {key})
+        self.assertFalse(any("12345678" in entry.values() for entry in checks))
+        draft = f"{CLAIM} [8]\nReferences\n[8] PMID: 12345678"
+        for runs in ([self.pair], [self.other, self.pair], [self.pair, self.other]):
+            report, (row,), _ = self.run_check(runs, draft)
+            hint = row["核对提示"]
+            self.assertIn(f"第 {runs.index(self.pair) + 1} 批", hint)
+            self.assertIn("PMID「12345678」", hint)
+            self.assertIn(f"record_key 列查找「{key}」", hint)
+            self.assertNotIn("10.1234/other", hint)
+            self.assertEqual(row["doi"], "10.1234/other" if self.other in runs else "")
+            self.assertFalse(row["claim_id"] or report["claim_index"])
+
+    def test_a_pmid_can_have_several_check_keys_or_no_doi(self):
+        catalog = load_catalog([self.pair])
+        held = next(lead for lead in catalog.leads if lead.step == "recheck_quantity")
+        doc = self.root / "lookup.md"
+        doc.write_text(f"{CLAIM} [8]\nReferences\n[8] PMID: 12345678", encoding="utf8")
+
+        def hint(*leads):
+            catalog.leads = list(leads)
+            result = claim_links.audit(doc, catalog)
+            row, = claim_links._rows(result, catalog)
+            self.assertFalse(result["claim_index"] or row.get("claim_id"))
+            return row["核对提示"]
+
+        pmid = replace(held, run=2, doi="")
+        self.assertIn("record_key 列查找「pmid:12345678」", hint(pmid))
+        self.assertIn(f"record_key 列查找「doi:{DOI}」", hint(held, replace(held, run=2)))
+        for other in (pmid, replace(held, run=2, doi="10.1234/different")):
+            first = hint(held, other, replace(held, run=3))
+            self.assertEqual(first, hint(other, held, replace(held, run=3)))
+            self.assertIn("第 1、2、3 批", first)
+            self.assertIn("多个 record_key", first)
+            self.assertNotIn("列查找「", first)
+            self.assertNotIn(DOI, first)
+        for value in ("a" * 1000, "not\u202etext", "unsafe」label"):
+            message = hint(replace(held, doi="10.1234/" + value))
+            self.assertNotIn("10.1234/", message)
+            self.assertIn("复核清单", message)
+            self.assertIn("review_claim_checks.csv", message)
+
     def test_no_approved_papers_is_visible_even_without_a_report_row(self):
         report, rows, notice = self.run_check([self.excluded], "An overview of model selection.")
         self.assertEqual(rows, [])
@@ -214,6 +260,11 @@ class SourceGuidanceTests(unittest.TestCase):
         self.assertIn("第 2 批", hint("PMID: 12345678"))
         catalog.leads.extend([replace(pair, run=10), pair, pair])
         self.assertIn("第 1、10 批", hint(both))
+        self.assertIn(f"DOI「{DOI}」和 PMID「12345678」", hint(both))
+        self.assertIn("同一行", hint(both))
+        self.assertIn("PMID「12345678」", hint("PMID: 12345678"))
+        self.assertNotIn(DOI, hint("PMID: 12345678"))
+        self.assertIn(f"DOI「{DOI}」", hint(DOI))
         self.assertNotIn("review_queue.csv", hint(both, "[1,2]"))
         self.assertNotIn("review_queue.csv", hint(both + "X"))
         catalog.leads = [replace(pair, caution="另有风险")]
