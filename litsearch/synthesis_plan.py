@@ -146,6 +146,10 @@ def _keyword_lookup(terms: tuple[str, ...], rows: int):
     # evicts each entry before reuse. Avoid building an index for small jobs.
     if len(terms) > 4096 and rows >= 8:
         return KeywordIndex(terms).hits
+    # Smaller vocabularies still fit in the phrase cache. Wait for repeated
+    # lookups before building buckets, since identical leads share a lookup.
+    if len(terms) >= 2048 and rows >= 32:
+        return KeywordIndex(terms, direct_scans=12).hits
     return partial(keyword_hits, terms)
 
 
