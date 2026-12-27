@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from litsearch import access_batch, search_assistant as ui, selected_checks
+from litsearch.core import key_for
+from litsearch.models import Record
 from tests.test_reading_window import _Value
 
 
@@ -25,6 +27,24 @@ class IdentifierPicks(unittest.TestCase):
         self.assertIsNone(match("PMID:123", self.rows, 5))
         unicode_rows = (paper(4, "ß"), paper(5, "ss"))
         self.assertEqual(match("10.5555/ß\n10.5555/SS", unicode_rows, 5), {4, 5})
+
+    def test_review_queue_keys_can_mix_with_raw_identifiers_without_resolving_links(self):
+        match = ui._identifier_group
+        keys = [key_for(Record(title="Test", doi="10.5555/A#B")), key_for(Record(title="Test", pmid="123"))]
+        self.assertEqual(match("\r\n".join(keys), self.rows, 5), {1, 3})
+        self.assertEqual(match("doi:10.5555/aa\ndoi:10.5555/a", self.rows, 5), {1, 2})
+        self.assertEqual(match("10.5555/a\ndoi:10.5555/aa", self.rows, 5), {1, 2})
+        self.assertIsNone(match(keys[0] + "\n", self.rows, 5))
+        for second in ("metadata:0123", "doi:https://doi.org/10.5555/aa", "doi:10.5555/aa\t1234",
+                       "10.5555/A", "pmid:123", "doi:10.5555/a%23b", "doi:10.5555/missing"):
+            with self.subTest(second=second), self.assertRaisesRegex(ValueError, "第 2 行"):
+                match("doi:10.5555/a\n" + second, self.rows, 5)
+        with self.assertRaisesRegex(ValueError, "第 1 行"):
+            match("doi:10.5555/a\ndoi:10.5555/aa", (*self.rows, paper(4, "a")), 5)
+        with self.assertRaisesRegex(ValueError, "第 4 行"):
+            match("\rdoi:10.5555/a\r\n   \r\nmetadata:abc", self.rows, 5)
+        with self.assertRaisesRegex(ValueError, "最多选 2 条"):
+            match("doi:10.5555/a\n\npmid:1234\ndoi:10.5555/a#b", self.rows, 2)
 
     def test_reject_the_whole_group_on_duplicate_ambiguous_or_missing(self):
         for second in ("10.5555/A", "PMID:123", "PMID:1230", "2026", "2", "Paper 2", "PMID:01234",
@@ -52,7 +72,9 @@ class IdentifierPicks(unittest.TestCase):
         def interact(_):
             buttons = {v.kwargs.get("text"): v.kwargs["command"] for v in tk.ttk.Button.call_args_list}
             checks = {v.kwargs["text"]: v.kwargs["variable"] for v in tk.ttk.Checkbutton.call_args_list}
-            entry = tk.ttk.Entry.call_args.kwargs["textvariable"]
+            widget = tk.Entry if sys.platform == "win32" else tk.ttk.Entry
+            widget.assert_called_once()
+            entry = widget.call_args.kwargs["textvariable"]
             validate = tk.Toplevel.return_value.register.call_args.args[0]
             self.assertTrue(validate("X" * 8192))
             self.assertTrue(validate("X\n" + "X" * 1022))
@@ -94,6 +116,24 @@ class IdentifierPicks(unittest.TestCase):
 
         self.assertEqual(self.pick(catalog, exercise).choices, rows[:3] + rows[5:])
 
+    def test_record_keys_only_filter_until_selected_and_use_current_catalog_order(self):
+        rows = (selected_checks.Choice(2, "Current article", "2026", "10.5555/a", "123", "a" * 64, True),
+                selected_checks.Choice(8, "Index only", "2025", "", "999", "b" * 64, True))
+        catalog = selected_checks.Catalog(Mock(), "0" * 64, rows)
+
+        def exercise(entry, buttons, checks, visible):
+            entry.set("pmid:999\ndoi:10.5555/a")
+            self.assertEqual(len(visible), 2)
+            self.assertTrue(all("已选" not in row for row in visible))
+            buttons[None]()
+            self.assertTrue(checks["只看已选"].get())
+
+        for platform in ("win32", "linux"):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform):
+                selection = self.pick(catalog, exercise)
+                self.assertEqual(selection.choices, rows)
+                self.assertEqual(selection.outgoing(), catalog.select((2, 8)).outgoing())
+
     def test_reading_manual_group_survives_clearing_suggestions(self):
         rows = (*self.rows, replace(paper(4, "manual"), manual=True))
         catalog = access_batch.Catalog(Path("screen"), "0" * 64, rows, 0)
@@ -101,6 +141,8 @@ class IdentifierPicks(unittest.TestCase):
         def exercise(entry, buttons, checks, visible):
             buttons["补齐至 10 篇"]()
             self.assertEqual(len(visible), 3)
+            entry.set("doi:10.5555/aa\ndoi:10.5555/manual")
+            self.assertFalse(visible)
             entry.set("PMID:1234\n10.5555/manual")
             self.assertFalse(visible)
             checks["只看已选"].set(False)
