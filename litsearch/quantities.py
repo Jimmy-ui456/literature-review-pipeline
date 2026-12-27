@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
+from threading import Lock
 
 
 _SUP_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
@@ -126,6 +127,24 @@ _BROKEN_NUMBER = re.compile(
     rf"(?<![A-Za-z0-9_.]){_DECIMAL}\s*[~∼]\s*(?=\.?\d)"
 )
 _DETACHED_SIGN = re.compile(rf"(?:[{_RELATION_SYMBOLS}\u0338~+−-]|[!<>~]=)\s*$")
+
+
+def _review_pattern(pattern: str) -> Callable[[], re.Pattern[str]]:
+    """Compile a fixed review pattern once, even when workers start together."""
+    lock = Lock()
+    compiled = None
+
+    def get() -> re.Pattern[str]:
+        nonlocal compiled
+        if compiled is None:
+            with lock:
+                if compiled is None:
+                    compiled = re.compile(pattern, re.I)
+        return compiled
+
+    return get
+
+
 _PHYSICAL_UNIT = (
     r"(?-i:(?:[fpnμµumkMGT]?(?:W|V|Hz|J|A|Ω|eV)|[fpnμµum]s|s|min|h|dBm?|[kmMG]?Pa|"
     r"(?:k|c|m|µ|μ|u|n|p)?m(?:[²³]|[23]|\^[23])?|[μµum]?L|K|ppm|℃|°(?:\s*[CF])?|"
@@ -141,9 +160,8 @@ _MEASURE_UNIT = (
 )
 _UNIT_END = r"(?:(?![A-Za-z0-9_Ωμµ])|(?<=%)(?=CI\b))"
 _KNOWN_QUANTITY_UNIT = rf"(?:{_PERCENT_ERROR}|{_MEASURE_UNIT})"
-_KNOWN_QUANTITY_RE = re.compile(
-    rf"{_CHINESE_RATIO}|(?<![A-Za-z0-9_.]){_REVIEW_RANGE}\s*{_KNOWN_QUANTITY_UNIT}"
-    rf"{_UNIT_END}", re.I
+_known_quantity = _review_pattern(
+    rf"{_CHINESE_RATIO}|(?<![A-Za-z0-9_.]){_REVIEW_RANGE}\s*{_KNOWN_QUANTITY_UNIT}{_UNIT_END}"
 )
 _REPEATED_REVIEW_UNIT = re.compile(
     rf"(?<![a-zA-Z])(?P<first>{_MEASURE_UNIT})\s*{_ERROR}\s*(?P<second>{_MEASURE_UNIT}){_UNIT_END}", re.I
@@ -182,25 +200,22 @@ SCORE_METRICS = {
 _SCORE_NAME = rf"(?:{'|'.join(SCORE_METRICS.values())})"
 _SCORE_PREFIX = rf"{_SCORE_NAME}(?:\s*(?:of|is|was|为|达到?|=|:))?\s*"
 _SCORE_NUMBER = rf"(?:{_COMPARISON}\s*)?{_REVIEW_RANGE}"
-_SCORE = re.compile(
+_score = _review_pattern(
     rf"{_SCORE_PREFIX}(?P<score>{_SCORE_NUMBER})"
     rf"(?![0-9A-Za-z_]|[.,][\d{_SUP_DIGITS}]|\s*(?:{_MEASURE_UNIT}{_UNIT_END}|{_PLUS_MINUS}|[/⁄]|{_REVIEW_RANGE_SEP}\s*\d))",
-    re.I,
 )
-_SCORE_AFTER = re.compile(
-    rf"{_NUMBER_START}(?P<score>{_SCORE_NUMBER})\s+{_SCORE_NAME}", re.I
-)
+_score_after = _review_pattern(rf"{_NUMBER_START}(?P<score>{_SCORE_NUMBER})\s+{_SCORE_NAME}")
 _SUSPECT_SCORE = re.compile(rf"{_SCORE_PREFIX}{_COMPARISON}?\s*[+−-]?(?:\d*[.]\d+|\d+,\d+)", re.I)
 
 
 def _scores(text: str):
     if "." not in text and "=" not in text:
         return
-    for match in _SCORE.finditer(text):
+    for match in _score().finditer(text):
         if "." in match["score"] or match["score"].strip() in {"0", "1"}:
             yield match
     if "." in text and any(ch.isspace() for ch in text):
-        for match in _SCORE_AFTER.finditer(text):
+        for match in _score_after().finditer(text):
             if "." in match["score"] and not _BROKEN_PREFIX.search(text[max(match.start() - 48, 0):match.start()]):
                 yield match
 _LABEL = re.compile(
@@ -214,14 +229,13 @@ _FOLD_QUANTITY_RE = re.compile(
     rf"(?<![A-Za-z0-9_.]){_VALUE_NUMBER}\s*[-–—‐‑]?\s*(?:folds?|倍)(?![A-Za-z0-9_])", re.I
 )
 _NUMBER_TOKEN_RE = re.compile(rf"(?<![A-Za-z0-9_.]){_VALUE_NUMBER}(?![A-Za-z0-9_])", re.I)
-_UNKNOWN_UNIT_RE = re.compile(
+_unknown_unit = _review_pattern(
     rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*(?:arbitrary\s+units?|units?|AU|U/L|"
     r"CFU(?:/[A-Za-z0-9]+)?|PFU(?:/[A-Za-z0-9]+)?|IU(?:/[A-Za-z0-9]+)?|"
     r"[A-Za-zμµ]{1,8}\s*/\s*[A-Za-zμµ0-9]{1,8})(?![A-Za-z0-9_])",
-    re.I,
 )
-_BARE_UNIT_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*(?:kg|mg|μg|µg|ug|ng|g|mmol|mol)(?!\s*/)(?![A-Za-z0-9_])", re.I
+_bare_unit = _review_pattern(
+    rf"(?<![A-Za-z0-9_.]){_VALUE_RANGE}\s*(?:kg|mg|μg|µg|ug|ng|g|mmol|mol)(?!\s*/)(?![A-Za-z0-9_])"
 )
 _COMMA_NUMBER = re.compile(
     rf"(?<![A-Za-z0-9_.])\d+(?:,\d+)+(?:\.\d+)?\s*{_KNOWN_QUANTITY_UNIT}(?![A-Za-z0-9_])", re.I
@@ -324,12 +338,11 @@ _REVIEW_UNIT = (
 # A Word hyphen between two complete measurements may separate unrelated
 # results. Join them only if both units are identical, including symbol case.
 _AFTER_UNIT = rf"(?:{_RANGE_SEP}|[‐‑‒](?=\s*{_VALUE_WITH_ERROR}\s*(?-i:(?P=first_unit)){_UNIT_END}))"
-_REVIEW_RE = re.compile(
+_reading = _review_pattern(
     rf"(?P<literal>{_CHINESE_RATIO}|{_STATISTIC.pattern}|{_RATIO.pattern})|"
     rf"(?P<value>{_OPERATOR_START}(?:{_COMPARISON}\s*|(?<![A-Za-z])){_VALUE_WITH_ERROR}"
     rf"(?:\s*(?:(?P<first_unit>{_REVIEW_UNIT})\s*{_AFTER_UNIT}|{_REVIEW_RANGE_SEP})\s*{_VALUE_WITH_ERROR})?)"
     rf"\s*(?P<unit>{_REVIEW_UNIT})",
-    re.I,
 )
 
 
@@ -368,7 +381,7 @@ def readings(text: str) -> list[Reading]:
     labels = _Covered(m.span() for m in _LABEL.finditer(view))
     unclear = _Covered(m.span() for m in _UNCLEAR_PRODUCT.finditer(view)) if _HAS_PRODUCT.search(view) else None
     result = []
-    for match in _REVIEW_RE.finditer(view):
+    for match in _reading().finditer(view):
         if (labels.contains(match) or (unclear and unclear.overlaps(match))
                 or _DETACHED_SIGN.search(view, max(0, match.start() - 48), match.start())
                 or _incomplete(match, hint=True) or _POWER_SUFFIX.match(view, match.end())):
@@ -448,7 +461,7 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
             or (_HAS_PRODUCT.search(normalized) and _UNCLEAR_PRODUCT.search(normalized))):
         return QuantitySignal.NEEDS_REVIEW
     labels = _Covered(m.span() for m in _LABEL.finditer(normalized))
-    known_matches = [m for m in _KNOWN_QUANTITY_RE.finditer(normalized) if not labels.contains(m)]
+    known_matches = [m for m in _known_quantity().finditer(normalized) if not labels.contains(m)]
     known_matches.extend(_FOLD_QUANTITY_RE.finditer(normalized))
     for pattern in (_STATISTIC, _RATIO):
         for literal in pattern.finditer(normalized):
@@ -462,8 +475,8 @@ def classify_quantity_signal(text: str) -> QuantitySignal:
     if ("." in normalized or "," in normalized) and any(
             not consumed_spans.covers(m.end() - 1, m.end()) for m in _SUSPECT_SCORE.finditer(normalized)):
         return QuantitySignal.NEEDS_REVIEW
-    if (_has_unconsumed_match(_UNKNOWN_UNIT_RE, normalized, consumed_spans)
-            or _has_unconsumed_match(_BARE_UNIT_RE, normalized, consumed_spans)):
+    if (_has_unconsumed_match(_unknown_unit(), normalized, consumed_spans)
+            or _has_unconsumed_match(_bare_unit(), normalized, consumed_spans)):
         return QuantitySignal.NEEDS_REVIEW
     identifier_spans = _Covered(match.span() for match in _IDENTIFIER_NUMBER_RE.finditer(normalized))
     for cue in _MEASUREMENT_CONTEXT_RE.finditer(normalized):

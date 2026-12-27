@@ -1,9 +1,14 @@
 """Preserve printed scientific notation all the way to human review."""
 from __future__ import annotations
 
+import re
 import unittest
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
+from unittest.mock import patch
 
+from litsearch import quantities
 from litsearch.core import VALUE_RE, norm_title, normalize_pdf_text, title_key
 from litsearch.evidence import QuantitySignal, build_evidence_cards, classify_quantity_signal
 from litsearch.models import Record
@@ -13,6 +18,43 @@ from tests.test_publication_quantities import apply_synthetic_review, make_revie
 
 
 class MeasurementTextTests(unittest.TestCase):
+    def test_review_pattern_compiles_on_demand_and_caches_only_a_success(self):
+        compiled = re.compile(r"\d+ ms", re.I)
+        with patch.object(quantities, "re", I=re.I) as regex:
+            regex.compile.side_effect = [re.error("compile failed"), compiled]
+            load = quantities._review_pattern(compiled.pattern)
+            regex.compile.assert_not_called()
+            with self.assertRaises(re.error):
+                load()
+            self.assertIs(load(), compiled)
+            self.assertIs(load(), compiled)
+            self.assertEqual(regex.compile.call_count, 2)
+
+    def test_review_workers_share_the_first_compilation(self):
+        entered, contended = Event(), Event()
+        lock = Lock()
+
+        def acquire():
+            if not lock.acquire(blocking=False):
+                contended.set()
+                lock.acquire()
+
+        def compile_pattern(pattern, flags):
+            entered.set()
+            self.assertTrue(contended.wait(10))
+            return re.compile(pattern, flags)
+
+        with patch.object(quantities, "Lock") as factory:
+            factory.return_value.__enter__.side_effect = acquire
+            factory.return_value.__exit__.side_effect = lock.__exit__
+            load = quantities._review_pattern(r"\d+ ms")
+        with patch.object(quantities, "re", I=re.I) as regex, ThreadPoolExecutor(1) as worker:
+            regex.compile.side_effect = compile_pattern
+            first = worker.submit(load)
+            self.assertTrue(entered.wait(10))
+            self.assertIs(load(), first.result(timeout=10))
+            regex.compile.assert_called_once_with(r"\d+ ms", re.I)
+
     @staticmethod
     def quote_card(text):
         rec = Record("Synthetic optical report", identity_status="verified", verified_abstract=text)
