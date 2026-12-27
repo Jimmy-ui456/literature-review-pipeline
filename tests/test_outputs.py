@@ -12,7 +12,8 @@ from openpyxl import load_workbook
 
 from litsearch import outputs
 from litsearch.core import key_for, record_fingerprint
-from litsearch.evidence import write_review_bundle
+from litsearch.evidence import build_evidence_cards, write_review_bundle
+from litsearch.jsonio import loads
 from litsearch.models import SOURCE_QUARANTINE, AuditEvent, Record
 from litsearch.outputs import (
     TABLE_HEADERS, CheckpointError, RawRecordCheckpoints, _write_workbook, excel_safe,
@@ -148,6 +149,55 @@ class OutputSafetyTests(unittest.TestCase):
                     for rec in subset
                 ], ensure_ascii=False, indent=2)
                 self.assertEqual((out / "evidence_cards.json").read_bytes(), expected.replace("\n", os.linesep).encode())
+
+    def test_card_reader_shows_restrictions_next_to_quotes_without_changing_record_bytes(self):
+        topic = keyword_topic(["sensor"])
+        rec = Record(
+            title='Station "A" 📝', identity_status="verified",
+            verified_abstract="One sensor scored 18% in the first test and 21% in the second test.",
+            results_excerpt="The sensor read 18 mm [[PAGE 3]] at the first station and 26 mm at the second.",
+            results_pages=[2, 3], pdf_sha256="a" * 64, pdf_identity_status="matched",
+        )
+        build_evidence_cards(rec, topic, supplemental_dependencies=[{"role": "appendix", "sha256": ""}])
+        self.assertEqual([card["eligible"] for card in rec.evidence], [True, False])
+        self.assertEqual(rec.evidence[1]["pages"], [2, 3])
+        self.assertEqual(len(rec.evidence[0]["quantity_candidates"]), 2)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            records = [Record(title="No cards"), rec, Record(title="Last")]
+            write_records_json(out / "before.json", records)
+            write_review_bundle(out, records, topic, [])
+            write_records_json(out / "after.json", records)
+            self.assertEqual((out / "before.json").read_bytes(), (out / "after.json").read_bytes())
+            packets = loads((out / "evidence_cards.json").read_bytes())
+            self.assertEqual(packets, [
+                {"record_key": key_for(row), "record_hash": record_fingerprint(row), "cards": row.evidence}
+                for row in records
+            ])
+            for card in packets[1]["cards"]:
+                self.assertEqual(list(card)[:5], ["id", "source_kind", "eligible", "warning", "quote"])
+                self.assertLess(list(card).index("quantity_candidates"), list(card).index("source_text_sha256"))
+            self.assertEqual(loads((out / "review_ready.json").read_bytes()), [])
+
+    def test_card_reader_preserves_extensions_and_rejects_nonfinite_values_atomically(self):
+        topic = keyword_topic(["sensor"])
+        rec = Record(title="Station", abstract="One sensor reported a reading above the threshold.")
+        build_evidence_cards(rec, topic)
+        original, = rec.evidence
+        rec.evidence.append({**original, 'more": [': {"values": [None, '📝\r\n"\\']}})
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            dest = out / "evidence_cards.json"
+            write_review_bundle(out, [rec], topic, [])
+            expected = json.dumps([{
+                "record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence,
+            }], ensure_ascii=False, indent=2)
+            self.assertEqual(dest.read_bytes(), expected.replace("\n", os.linesep).encode())
+            rec.evidence[-1] = {**original, "quantity_candidates": ["10%", float("nan")]}
+            with self.assertRaises(ValueError):
+                write_review_bundle(out, [rec], topic, [])
+            self.assertEqual(dest.read_bytes(), expected.replace("\n", os.linesep).encode())
+            self.assertFalse(list(out.glob("*.part")))
 
     def test_failed_compaction_preserves_each_complete_batch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
