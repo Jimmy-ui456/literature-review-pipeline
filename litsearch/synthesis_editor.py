@@ -113,19 +113,26 @@ function redrawChoices(){
   const assigned=new Set(current.claims), hints=new Set(suggested[current.id]||[]);
   const allowed=c=> !c.caution && (current.role==='any'||c.role===current.role)
     && (!current.pdf||c.pdf) && (!current.quantitative||c.quantitative);
-  const list=choices.filter(c=>!assigned.has(c.id) && allowed(c)
+  // Keep the ranking for this point and filter, including links the user might uncheck.
+  const ranked=choices.filter(c=>allowed(c)
     && [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)));
-  list.sort((a,b)=>Number(hints.has(b.id))-Number(hints.has(a.id)));
-  const frozen=locked.includes(current.id), full=assigned.size>=500;
-  $('selection').textContent='已关联 '+assigned.size+' 项'+
-    (frozen?' · 上一版已锁定':full?' · 已达上限，请先取消一项':'');
-  function row(id){
+  ranked.sort((a,b)=>Number(hints.has(b.id))-Number(hints.has(a.id)));
+  const frozen=locked.includes(current.id), shown=new Map(), more=$('choice-more');
+  const focusVisible=window.CSS?.supports?.('selector(:focus-visible)');
+  let list, full;
+  function makeRow(id){
     const c=lookup.get(id), el=node('label'), cb=node('input');
     cb.type='checkbox'; cb.checked=assigned.has(id); cb.disabled=frozen||(full&&!cb.checked);
     cb.addEventListener('change',()=>{
-      const y=box.scrollTop;
-      if(cb.checked) current.claims.push(id); else current.claims=current.claims.filter(k=>k!==id);
-      changed(); redrawChoices(); box.scrollTop=y;
+      const y=box.scrollTop, focused=document.activeElement===cb;
+      const keyboard=focused&&focusVisible&&cb.matches(':focus-visible');
+      if(cb.checked) assigned.add(id); else assigned.delete(id);
+      current.claims=[...assigned];
+      changed(); refresh(id);
+      box.scrollTop=y;
+      // Follow keyboard focus when a link moves. A filtered-out link has no remaining checkbox.
+      if(focused && shown.has(id)) cb.focus({preventScroll:!keyboard});
+      else if(keyboard) $('filter').focus();
     });
     const wrap=node('span'), meta=node('small');
     if(!c||!allowed(c)) el.className='warning';
@@ -133,22 +140,52 @@ function redrawChoices(){
       hints.has(id)?'原报告建议':'';
     wrap.textContent=(label?'【'+label+'】':'')+(c?c.text:id);
     meta.textContent=c?roles[c.role]+' · 来源 '+c.runs.join(', ')+' · '+c.title+' · '+c.doi+' · '+c.where:'';
-    wrap.append(meta); el.append(cb,wrap); box.append(el);
+    wrap.append(meta); el.append(cb,wrap);
+    const nodes=[el];
     // Keep the disclosure outside the label so opening a source never checks its box.
     if(c?.quotes?.length && allowed(c)){
       el.className='with-quotes';
-      box.append(quotePreview(c));
+      nodes.push(quotePreview(c));
     }
+    return {cb,nodes};
   }
-  assigned.forEach(row);
-  if(!list.length&&!assigned.size) box.textContent=choices.length?'没有符合条件的论点。请更换关键词或核对条件。':'尚无通过人工审核的论点，可以先规划问题和检索词。';
-  const more=$('choice-more');
-  function appendChoices(from){
-    list.slice(from,visible).forEach(c=>row(c.id));
+  function place(id,before=null){
+    const view=shown.get(id)||makeRow(id);
+    shown.set(id,view);
+    for(const el of view.nodes) box.insertBefore(el,before);
+  }
+  function updateMore(){
     more.hidden=list.length<=visible;
     if(!more.hidden) more.textContent='再显示 '+Math.min(batchSize,list.length-visible)+' 项 · 已显示 '+visible+' / '+list.length+' 项待选论点';
   }
-  appendChoices(0);
+  function appendChoices(from){
+    list.slice(from,visible).forEach(c=>place(c.id));
+    updateMore();
+  }
+  function refresh(moved){
+    const wasFull=full;
+    full=assigned.size>=500;
+    $('selection').textContent='已关联 '+assigned.size+' 项'+
+      (frozen?' · 上一版已锁定':full?' · 已达上限，请先取消一项':'');
+    list=ranked.filter(c=>!assigned.has(c.id));
+    const order=[...assigned,...list.slice(0,visible).map(c=>c.id)];
+    const keep=new Set(order);
+    for(const [id,view] of shown){
+      if(!keep.has(id)){
+        for(const el of view.nodes) box.removeChild(el);
+        shown.delete(id);
+      }else if(wasFull!==full) view.cb.disabled=frozen||(full&&!assigned.has(id));
+    }
+    // All other rows retain their relative order. Insert a moved or new row before its successor.
+    let before=null;
+    for(const id of order.reverse()){
+      if(id===moved||!shown.has(id)) place(id,before);
+      before=shown.get(id).nodes[0];
+    }
+    updateMore();
+    if(!order.length) box.textContent=choices.length?'没有符合条件的论点。请更换关键词或核对条件。':'尚无通过人工审核的论点，可以先规划问题和检索词。';
+  }
+  refresh();
   more.onclick=()=>{
     // Rebuilding open quotations would collapse them and invalidate this scroll position.
     const start=box.scrollHeight, from=visible;

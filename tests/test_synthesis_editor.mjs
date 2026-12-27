@@ -12,11 +12,26 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
     id, question: '问题 ' + id, section: '验证', role: 'any', min_papers: 1, claims: [], terms: [], dois: [],
   }))
   points[0].claims = assigned
+  let focused
   function element() {
     return {
-      children: [], add() {}, focus() {}, showModal() {}, click() {},
+      children: [], add() {}, focus(options) { focused = this; this.focusOptions = options },
+      matches(selector) { return selector === ':focus-visible' && !!this.keyboard },
+      showModal() {}, click() {},
       addEventListener(name, fn) { this['on' + name] = fn },
       append(...items) { this.children.push(...items) },
+      removeChild(item) {
+        const i = this.children.indexOf(item)
+        assert.notEqual(i, -1)
+        this.children.splice(i, 1)
+        if (item.children.includes(focused)) focused = undefined
+      },
+      insertBefore(item, before) {
+        if (this.children.includes(item)) this.removeChild(item)
+        const i = before === null ? this.children.length : this.children.indexOf(before)
+        assert.notEqual(i, -1)
+        this.children.splice(i, 0, item)
+      },
       replaceChildren() { this.children = [] },
     }
   }
@@ -30,16 +45,19 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
   })
   const buttons = ids.map(edit => ({ dataset: { edit } }))
   const downloads = []
+  const css = { supports: selector => selector === 'selector(:focus-visible)' }
   runInNewContext(script, {
     document: {
+      get activeElement() { return focused },
       getElementById: get, querySelectorAll: () => buttons,
       createElement: element,
     },
-    window: { addEventListener() {} }, Option: class {}, confirm: () => true,
+    window: { CSS: css, addEventListener() {} }, Option: class {}, confirm: () => true,
     Blob, URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:download' } }, setTimeout() {},
   })
   return {
-    get, buttons,
+    get, buttons, css,
+    active: () => focused,
     open(id) { buttons.find(b => b.dataset.edit === id).onclick() },
     typeQuestion(value) {
       const field = get('question')
@@ -238,6 +256,95 @@ test('paging past open quotations keeps the same previews and appends each ranke
   assert.deepEqual(ids(), choices.slice(0, 60).map(c => c.id))
   more.onclick()
   assert.deepEqual(ids(), choices.slice(0, 120).map(c => c.id))
+})
+
+test('checking and unchecking preserve the exact open quotations, focus and ranked window', async () => {
+  const choices = sameTitleChoices(122)
+  for (const c of choices) {
+    c.text = c.id
+    c.quotes = [{ id: 'card-' + c.id, quote: '原句 ' + c.id }]
+  }
+  const last = choices.at(-1).id
+  const e = editor(['a', 'b'], [], choices, [], { a: [last] })
+  e.open('a')
+  const box = e.get('candidates'), more = e.get('choice-more')
+  const ids = () => box.children.filter(el => el.children[0].type === 'checkbox')
+    .map(el => el.children[1].textContent.slice(-24))
+  const order = [last, ...choices.slice(0, -1).map(c => c.id)]
+  const [head, first] = box.children
+  const [label, preview] = box.children.slice(-2)
+  for (const d of [first, preview]) { d.open = true; d.ontoggle() }
+  const cb = label.children[0], target = order[59]
+  cb.focus()
+  cb.checked = true
+  cb.onchange()
+  assert.equal(box.children[0], label)
+  assert.equal(box.children[1], preview)
+  assert.equal(box.children[2], head)
+  assert.equal(box.children[3], first)
+  assert.equal(e.active(), cb)
+  assert.equal(cb.focusOptions.preventScroll, true)
+  assert.deepEqual(ids(), [target, ...order.slice(0, 59), order[60]])
+  assert.deepEqual((await e.download())[0].claims, [target])
+  more.onclick()
+  assert.deepEqual(ids(), [target, ...order.slice(0, 59), ...order.slice(60, 121)])
+  cb.keyboard = true
+  cb.checked = false
+  cb.onchange()
+  assert.equal(e.active(), cb)
+  assert.equal(cb.focusOptions.preventScroll, false)
+  assert.deepEqual(ids(), order.slice(0, 120))
+  assert.equal(box.children[119], preview)
+  assert.equal(first.open && preview.open, true)
+  assert.equal(preview.children[1].textContent, '原句 ' + target)
+  more.onclick()
+  assert.deepEqual(ids(), order)
+  assert.deepEqual((await e.download())[0].claims, [])
+  e.open('b')
+  assert.equal(box.children.includes(preview), false)
+  assert.deepEqual(ids(), choices.slice(0, 60).map(c => c.id))
+})
+
+test('without focus-visible support selecting evidence still changes the downloaded identifiers', async () => {
+  const [choice] = sameTitleChoices(1)
+  const e = editor(['one'], [], [choice])
+  e.css.supports = () => false
+  e.open('one')
+  const cb = e.get('candidates').children[0].children[0]
+  cb.matches = () => { throw new SyntaxError('unsupported selector') }
+  cb.focus()
+  cb.checked = true
+  cb.onchange()
+  assert.deepEqual((await e.download())[0].claims, [choice.id])
+})
+
+test('a removed association cannot leave an unlisted quote or stale warning behind', async () => {
+  const choices = sameTitleChoices(4)
+  choices[0].quotes = [{ id: 'a', quote: '只供核对' }]
+  choices[1].caution = '待核'
+  choices[1].quotes = [{ id: 'b', quote: '不可见' }]
+  const unknown = 'f'.repeat(24)
+  const e = editor(['q'], [], choices, [choices[0].id, choices[1].id, unknown])
+  e.open('q')
+  const filter = e.get('filter'), box = e.get('candidates')
+  filter.value = choices[3].id
+  filter.oninput()
+  assert.equal(box.children.length, 5)
+  const preview = box.children[1]
+  preview.open = true
+  preview.ontoggle()
+  for (const size of [3, 2, 1]) {
+    const cb = box.children[0].children[0]
+    cb.keyboard = true
+    cb.focus()
+    cb.checked = false
+    cb.onchange()
+    assert.equal(e.active(), filter)
+    assert.equal(box.children.length, size)
+    assert.equal(box.children.includes(preview), false)
+  }
+  assert.equal(box.children[0].children[0].checked, false)
+  assert.deepEqual((await e.download())[0].claims, [])
 })
 
 test('new filters reset the window and never expose held choices or unlock a point', () => {
