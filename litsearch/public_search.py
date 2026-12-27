@@ -870,11 +870,15 @@ def _screen(directory: Path, selection: SelectedChecks | None = None, *,
     capture, screen = directory / "capture", directory / "screen"
     cache = snapshot_scope.directory if snapshot_scope is not None else directory / "cache"
     parser = cli.build_parser()
+    bound = selection.local_pdf if selection is not None else None
+    pdf_dir = bound.root if bound is not None else directory / "pdfs"
     options = [
-        f"--from-discovery={capture}", f"--out-dir={screen}", f"--pdf-dir={directory / 'pdfs'}",
-        f"--cache-dir={cache}", "--skip-download", "--skip-pdf-extraction",
+        f"--from-discovery={capture}", f"--out-dir={screen}", f"--pdf-dir={pdf_dir}",
+        f"--cache-dir={cache}", "--skip-download",
         "--email", "", "--ncbi-api-key", "", "--openalex-api-key", "",
     ]
+    if bound is None:
+        options.append("--skip-pdf-extraction")
     if selection is not None:
         options.extend(["--network-retries", "0", "--verification-workers", "1"])
         if snapshot_scope is None:

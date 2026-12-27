@@ -197,11 +197,15 @@ def _remember_pdf_rejection(root: Path, path: Path, digest: str) -> None:
                         json.dumps(entries, ensure_ascii=False, sort_keys=True).encode("utf-8"))
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, *, max_bytes: int | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         buffer = memoryview(bytearray(64 * 1024))
         while size := handle.readinto(buffer):
+            if max_bytes is not None:
+                max_bytes -= size
+                if max_bytes < 0:
+                    raise ValueError("PDF 已超出读取上限。")
             digest.update(buffer[:size])
     return digest.hexdigest()
 
@@ -796,18 +800,26 @@ def _candidate_pdf_paths(record: Record, root: Path, index: PdfIndex, events: li
 
 
 def _read_for_enrichment(record: Record, path: Path, max_pages: int,
-                         text_cache: PdfTextCache | None) -> tuple[str, str, str]:
+                         text_cache: PdfTextCache | None, expected_sha256: str | None) -> tuple[str, str, str]:
     # Hash the bytes we parsed and release them before opening another candidate.
     data = _read_pdf_snapshot(path)
+    if expected_sha256 is not None and (not data or hashlib.sha256(data).hexdigest() != expected_sha256):
+        raise ValueError("指定 PDF 与给定的 SHA-256 不符或不可读取。")
     text = _identity_text(record, data, max_pages, text_cache) if data else ""
     issue = pdf_identity_issue(record, text) if text else ""
-    digest = hashlib.sha256(data).hexdigest() if text and not issue else ""
+    digest = (expected_sha256 or hashlib.sha256(data).hexdigest()) if text and not issue else ""
     return text, issue, digest
 
 
 def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
                      offline_pdf_dir: Path | None = None,
-                     text_cache: PdfTextCache | None = None) -> list[AuditEvent]:
+                     text_cache: PdfTextCache | None = None,
+                     expected_sha256: str | None = None) -> list[AuditEvent]:
+    if expected_sha256 is not None and (
+        offline_pdf_dir is not None or len(records) != 1 or not records[0].pdf_file
+        or not isinstance(expected_sha256, str) or not re.fullmatch("[a-f0-9]{64}", expected_sha256)
+    ):
+        raise ValueError("指定 SHA-256 时只能核对一条记录和一份明确指定的 PDF。")
     events: list[AuditEvent] = []
     offline_root = offline_pdf_dir.resolve() if offline_pdf_dir is not None else None
     # An old path/hash rejection is not evidence against a different record.
@@ -826,7 +838,7 @@ def enrich_from_pdfs(records: list[Record], max_pages: int = 80, *,
         failure_warning = ""
         for attempt, path in enumerate(paths):
             try:
-                text, issue, digest = _read_for_enrichment(record, path, max_pages, text_cache)
+                text, issue, digest = _read_for_enrichment(record, path, max_pages, text_cache, expected_sha256)
             except PdfIdentityHold as exc:
                 text, issue = "", str(exc)
             except PageMarkerConflict as exc:
