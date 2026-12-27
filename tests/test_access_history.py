@@ -16,6 +16,7 @@ from litsearch import access_batch, access_history
 from litsearch.net import NetworkError
 from litsearch.open_access import main
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_access_batch import records, save
 from tests.test_access_integrity import object_url, response
 from tests.test_open_access import XML, manifest
@@ -25,7 +26,7 @@ class ReadingLists(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.enterContext(network_blocked())
+        enter_context(self, network_blocked())
         self.parent = Path(tmp.name)
         self.run = self.parent / "search"
         save(self.run / "screen", records())

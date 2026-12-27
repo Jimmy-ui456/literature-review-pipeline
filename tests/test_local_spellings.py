@@ -14,6 +14,7 @@ from litsearch import access_batch, local_spellings, public_search as ps, select
 from litsearch.models import IDENTIFIER_CONFLICT, Record, SOURCE_QUARANTINE
 from litsearch.topics import keyword_topic
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_discovery import FakeClient, article, page
 
 
@@ -37,7 +38,7 @@ class LocalSpellingTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.enterContext(network_blocked())
+        enter_context(self, network_blocked())
 
     def capture(self, term="beta-arbutin", rows=None, **kw):
         query = ps.prepare(term, crossref=False, **kw)

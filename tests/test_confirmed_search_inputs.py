@@ -6,14 +6,15 @@ from unittest.mock import patch
 
 from litsearch import discovery, public_search, search_collection
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_discovery import FakeClient, article, crossref_article, crossref_page, page
 
 
 class ConfirmedInputTests(unittest.TestCase):
     def setUp(self):
-        self.parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(network_blocked())
-        self.enterContext(patch.object(public_search, "MIN_INTERVAL", 0))
+        self.parent = Path(enter_context(self, tempfile.TemporaryDirectory()))
+        enter_context(self, network_blocked())
+        enter_context(self, patch.object(public_search, "MIN_INTERVAL", 0))
         self.original = self.capture("light")
         self.updated = self.capture("optics")
         self.assertNotEqual(public_search.from_folder(self.original).index_hash,

@@ -12,6 +12,7 @@ from litsearch import access_batch, discovery, public_search as ps, search_colle
 from litsearch.query_coverage import QueryCoverage
 from litsearch.net import NetworkError
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_discovery import FakeClient, crossref_page
 from tests.test_source_expansion import digest, read
 
@@ -34,8 +35,8 @@ def answer(url, *, count=2):
 
 class PublisherExtraTests(unittest.TestCase):
     def setUp(self):
-        self.parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(network_blocked())
+        self.parent = Path(enter_context(self, tempfile.TemporaryDirectory()))
+        enter_context(self, network_blocked())
 
     def send(self, search, response=answer):
         api = FakeClient(response)

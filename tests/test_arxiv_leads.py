@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from litsearch import dblp_keyword, openaire_keyword, public_search
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_dblp_keyword import entry, result as dblp
 from tests.test_discovery import FakeClient
 from tests.test_openaire_keyword import item, result as graph, read
@@ -123,8 +124,8 @@ class LeadTests(unittest.TestCase):
             self.assertFalse(extract(corr(**change)))
 
     def test_local_report_has_one_copyable_number_and_no_journal_or_network_side_effects(self):
-        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(network_blocked())
+        parent = Path(enter_context(self, tempfile.TemporaryDirectory()))
+        enter_context(self, network_blocked())
         query = public_search.prepare(TERM, crossref=False, europepmc=False, openaire=True, dblp=True)
 
         def answer(url):
