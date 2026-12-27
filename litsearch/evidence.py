@@ -541,6 +541,7 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
             # Re-read only current, eligible cards. Keep the original review
             # atomic: an unresolved claim withholds the entire reference.
             check_record_quantities(checked_claims)
+            _check_page_decimals(rec.results_excerpt, cards, checked_claims)
             _check_distinct_claims(checked_claims, number)
             blocked = any(c.get("quantity_check", {}).get("issues") for c in checked_claims)
             status = "blocked_quantity" if blocked else "approved"
@@ -558,6 +559,40 @@ def apply_review_decisions(records: list[Record], topic: Topic, path: Path | Non
     if checks is not None:
         checks.extend(reports)
     return deepcopy(approved)
+
+
+# A number with its own decimal point on either side is a separate reading.
+_PAGE_DECIMAL = re.compile(
+    rf"(?<![\d.．])(?P<whole>\d+)\.\s+(?:{PAGE_MARKER_RE.pattern}\s*)+(?=\d+(?!\d|[.．]\d))"
+)
+
+
+def _check_page_decimals(text: str, cards: dict[str, dict], claims: list[dict]) -> None:
+    """Veto clipped readings at a sentence break, never join pages into evidence."""
+    if "[[PAGE " not in text:
+        return
+    # In "82. [page] 15%" the period separates cards. Either side can even
+    # be too short for a card. Use the checked PDF text and original offsets.
+    ends, starts = set(), set()
+    for gap in _PAGE_DECIMAL.finditer(text):
+        ends.add(gap.end("whole"))
+        starts.add(gap.end())
+    if not starts:
+        return
+
+    def clipped(match: dict) -> bool:
+        card = cards[match["evidence_id"]]
+        return card["source_kind"] == "pdf_results" and (
+            card["start"] + match["start"] in starts or card["start"] + match["end"] in ends
+        )
+
+    for claim in claims:
+        if check := claim.get("quantity_check"):
+            valid = [m for m in check["matches"] if not clipped(m)]
+            if len(valid) != len(check["matches"]):
+                check["matches"] = valid
+                if "page_split_reading" not in check["issues"]:
+                    check["issues"].append("page_split_reading")
 
 
 def _check_distinct_claims(claims: list[dict], number: int) -> None:
