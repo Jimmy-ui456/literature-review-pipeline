@@ -194,11 +194,14 @@ function redrawChoices(){
     box.scrollTop=start;
   };
 }
-function show(point){
+const pointMenu=$('point');
+const pointLabel=(p,i)=>(i+1)+' · '+p.section+' · '+p.question;
+function show(point,rebuildMenu=false){
   current=point;
-  $('point').replaceChildren();
-  points.forEach((p,i)=>$('point').add(new Option((i+1)+' · '+p.section+' · '+p.question,p.id)));
-  $('point').value=point.id;
+  if(rebuildMenu||!pointMenu.options.length){
+    pointMenu.replaceChildren(...points.map((p,i)=>new Option(pointLabel(p,i),p.id)));
+  }
+  pointMenu.value=point.id;
   const i=points.indexOf(point), frozen=locked.includes(point.id);
   $('up').disabled=i===0; $('down').disabled=i===points.length-1;
   $('fields').disabled=frozen; $('remove').disabled=frozen||points.length===1;
@@ -226,6 +229,10 @@ $('fields').oninput=event=>{
   current[key]=el.type==='checkbox'?el.checked:el.type==='number'?Number(el.value):
     el.tagName==='TEXTAREA'?el.value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean):el.value;
   changed();
+  if(key==='section'||key==='question'){
+    const i=pointMenu.selectedIndex;
+    pointMenu.options[i].text=pointLabel(current,i);
+  }
   if(['role','pdf','quantitative'].includes(key)) resetChoices();
 };
 $('filter').oninput=resetChoices;
@@ -233,24 +240,24 @@ $('filter').onkeydown=event=>{
   // Filtering is live. Keep Enter available to the IME without submitting the outline.
   if(event.key==='Enter' && !event.isComposing) event.preventDefault();
 };
-$('point').onchange=()=>show(points.find(p=>p.id===$('point').value));
+pointMenu.onchange=()=>show(points.find(p=>p.id===pointMenu.value));
 $('add').onclick=()=>{
   if(points.length>=500) return;
   while(originalIds.has('q'+nextNumber)) nextNumber++;
   const p={id:'q'+(nextNumber++),section:current.section,question:'',terms:[],dois:[],claims:[],role:'any',
     min_papers:1,quantitative:false,pdf:false};
-  points.splice(points.indexOf(current)+1,0,p); show(p); changed(); $('question').focus();
+  points.splice(points.indexOf(current)+1,0,p); show(p,true); changed(); $('question').focus();
 };
 $('remove').onclick=()=>{
   if(!locked.includes(current.id)&&points.length>1&&confirm('从下一版大纲中移除本问题？原报告会保留。')){
     document.querySelectorAll('[data-edit]').forEach(b=>{
       if(b.dataset.edit===current.id){b.disabled=true; b.textContent='已从下一版移除'}
     });
-    points.splice(points.indexOf(current),1); show(points[0]); changed();
+    points.splice(points.indexOf(current),1); show(points[0],true); changed();
   }
 };
 for(const [key,d] of [['up',-1],['down',1]]) $(key).onclick=()=>{
-  const i=points.indexOf(current); points.splice(i,1); points.splice(i+d,0,current); show(current); changed();
+  const i=points.indexOf(current); points.splice(i,1); points.splice(i+d,0,current); show(current,true); changed();
 };
 document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
   show(points.find(p=>p.id===b.dataset.edit)||current); $('edit').showModal();
