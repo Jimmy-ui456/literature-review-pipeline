@@ -418,11 +418,50 @@ def audit(document: Path, catalog: Catalog) -> dict:
             "sentences": rows}
 
 
+def _unapproved_ids(row: dict) -> tuple[str, ...]:
+    """Only trust a single, well-formed reference for queue navigation."""
+    if ("unapproved_source" in row["issues"] and len(row["markers"]) == len(row["sources"]) == 1
+            and set(row["issues"]) <= {"unapproved_source", "source_mismatch",
+                                       "ambiguous_claim", "withheld_source"}):
+        return tuple(row["sources"][0])
+    return ()
+
+
+def _quantity_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ...], str]:
+    """Index only the cited identifiers, without promoting a lead to a claim."""
+    batches = defaultdict(set)
+    wanted = None
+    for lead in catalog.leads:
+        if lead.step != "recheck_quantity":
+            continue
+        if wanted is None:
+            wanted = {ids for row in sentences if (ids := _unapproved_ids(row))}
+        # _Index.inspect sorts identifiers. A pair must occur on one record.
+        keys = tuple(k + v for k, v in (("doi:", lead.doi), ("pmid:", lead.pmid)) if v)
+        for key in keys:
+            if (key,) in wanted:
+                batches[(key,)].add(lead.run)
+        if len(keys) == 2 and keys in wanted:
+            batches[keys].add(lead.run)
+    return {ids: "、".join(map(str, sorted(runs))) for ids, runs in batches.items()}
+
+
 def _rows(report, catalog):
+    holds = None
     for row in report["sentences"]:
+        notice = ""
+        if ids := _unapproved_ids(row):
+            if holds is None:
+                holds = _quantity_hints(catalog, report["sentences"])
+            if runs := holds.get(ids):
+                notice = (f"第 {runs} 批有与所引编号相同的记录，因数值或归属存疑暂缓使用。"
+                          "请查看对应批次的 review_claim_checks.csv。")
+        hints = [k for k in row["issues"] if k != "unapproved_source"] if notice else row["issues"]
+        if row["candidate_ids"] and "source_mismatch" in row["issues"]:
+            notice += "本行的文献信息和审核批次来自候选文献。"
         base = {"paragraph": row["paragraph"], "sentence": row["sentence"], "status": row["status"],
                 "引用": " ".join(row["markers"]), "正文": row["text"], "issues": " | ".join(row["issues"]),
-                "核对提示": "，".join(_HINTS[k] for k in row["issues"])}
+                "核对提示": notice + "，".join(_HINTS[k] for k in hints)}
         for uid in row["claim_ids"] or row["candidate_ids"] or [""]:
             if not uid:
                 yield base
@@ -430,8 +469,10 @@ def _rows(report, catalog):
             claim = catalog.claims[uid]
             hint = base["核对提示"]
             if claim.caution:
-                reasons = [_HINTS[k] for k in row["issues"] if k != "withheld_source"]
-                hint = "。".join([*reasons, claim.caution])
+                reasons = [_HINTS[k] for k in hints if k != "withheld_source"]
+                if "source_mismatch" in row["issues"]:
+                    reasons.append("以下提示针对候选文献")
+                hint = notice + "。".join([*reasons, claim.caution])
             for card in claim.data["evidence"]:
                 yield {**base, "核对提示": hint, "claim_id": uid if row["claim_ids"] else "",
                        "候选编号": uid if row["candidate_ids"] else "", "已审结论": claim.text,
@@ -505,6 +546,9 @@ def main(argv=None) -> int:
     except (ValueError, OSError) as exc:
         print(f"正文核对未完成。{_input_error(exc, args.document, args.run)}", file=sys.stderr)
         return 1
+    if not any(batch["approved"] for batch in report["runs"]):
+        print("所选批次没有通过审核的文献，暂时无法关联正文。请先确认 --run 目录和 review_ready.json，"
+              "如有 review_queue.csv，可按其中的建议操作核对。", file=sys.stderr)
     print(json.dumps({**report["counts"], "status": report["status"], "scientific_approval": False,
                       "report": str((args.out_dir / "claim_links.csv").resolve())}, ensure_ascii=False))
     return 0 if report["status"] == "matched" else 2
