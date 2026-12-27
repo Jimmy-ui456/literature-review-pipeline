@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import access_batch, access_history
-from .access_report import _STYLE, reason
+from .access_report import _BASE_STYLE, _OVERRIDES, reason
 from .discovery_bridge import _redirected
 from .library_actions import _destination
 from .outputs import _atomic_write_text, _write_csv
@@ -50,7 +50,16 @@ def _item(choice: access_batch.Choice, results: list[tuple[int, access_history.C
     links = []
     seen = set()
     notes = []
-    reasons = {x.reason for _, x in results} | {x.pdf_reason for _, x in results}
+    reasons = set()
+    unchecked = attention = False
+    caveats = {}
+    for index, check in results:
+        reasons.add(check.reason)
+        reasons.add(check.pdf_reason)
+        unchecked |= check.state == "unchecked"
+        attention |= check.state == "attention"
+        if check.caveat:
+            caveats.setdefault(check.caveat, []).append(str(index))
     blocked = next((flag for flag in _FLAGS if flag in reasons), "")
     if blocked:
         # A successful earlier download does not override a later warning, in either import order.
@@ -67,15 +76,20 @@ def _item(choice: access_batch.Choice, results: list[tuple[int, access_history.C
     names = {part["name"] for part in links}
     if len(names) != len(links):
         notes.append("同类文件的内容不同，已分开列出，请核对版本。")
-    if any(x.state == "unchecked" for _, x in results):
+    if unchecked:
         notes.append("有旧文件或核对记录未通过校验，已略过。")
+    # A separate file cannot resolve a license question from another list.
+    # This is a reminder, not a license conflict that withholds all links.
+    if links and "license_unconfirmed" in reasons:
+        caveats[reason("license_unconfirmed")] = [
+            str(i) for i, x in results if "license_unconfirmed" in (x.reason, x.pdf_reason)]
     if "article.pdf" in names:
         group = "pdf"
     elif "article.xml" in names:
         group = "body"
-        if any(x.state == "attention" for _, x in results):
+        if attention:
             notes.append("配套 PDF 需手动核对。")
-        else:
+        elif not caveats:
             notes.append("可在原清单中补选 PDF。")
     elif names:
         group = "alternate"
@@ -84,7 +98,9 @@ def _item(choice: access_batch.Choice, results: list[tuple[int, access_history.C
         group = "hold"
     else:
         group = "empty"
-        notes.extend(dict.fromkeys(x.caveat for _, x in results if x.caveat))
+    for text, sources in caveats.items():
+        notes.append(f"（清单 {'、'.join(sources)}）{text}" if len(results) > 1 else text)
+    if group == "empty":
         notes.extend(dict.fromkeys(reason(x.reason) for _, x in results if x.reason))
         if not notes:
             notes.append("尚未开始，可在原清单中选取。")
@@ -126,7 +142,7 @@ def _page(rows: list[dict], folders: tuple[Path, ...], message: str) -> str:
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy"
 content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>本地阅读总清单</title><style>{_STYLE}</style></head>
+<title>本地阅读总清单</title><style>{_BASE_STYLE}{_OVERRIDES}</style></head>
 <body><main><header><strong>公开文献检索　/　本地阅读</strong><a href="shelf.csv">表格清单 CSV</a></header>
 <h1>阅读总清单</h1><p>{escape(message)}</p>
 <p><small>按原序号去重。只核对生成时的本地文件，未联网更新撤稿、更正或许可。引用前仍需人工复核。</small></p>

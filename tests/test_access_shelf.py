@@ -59,6 +59,59 @@ class ShelfTests(ReadingLists):
         self.index.write_text(json.dumps(data), encoding="utf8")
         self.assertNotIn("开放许可", self.shelf(self.directory)[0]["items"][1]["note"])
 
+    def _unavailable(self, reason, attempts=None):
+        other = self.parent / reason
+        shutil.copytree(self.directory, other)
+        receipt = other / "paper-0002/access.json"
+        details = json.loads(receipt.read_bytes())
+        summary = json.loads(self.original)
+        row = summary["items"][0]
+        for data in (details, row):
+            data.update(status="unavailable", reason=reason)
+            if attempts is not None:
+                data["attempts"] = attempts
+        row["files"], details["files"] = [], {}
+        receipt.write_text(json.dumps(details), encoding="utf8")
+        row["receipt_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        (other / "summary.json").write_text(json.dumps(summary), encoding="utf8")
+        return other
+
+    def test_a_readable_copy_does_not_clear_a_separate_license_caveat(self):
+        other = self._unavailable("provider_paused", [
+            {"stage": "article", "status": "unconfirmed", "reason": "license_unconfirmed"},
+            {"stage": "identifier", "status": "unconfirmed", "reason": "provider_paused"}])
+        twin = self.parent / "again"
+        shutil.copytree(other, twin)
+        for folders, source in (((other, self.directory), "清单 1"), ((self.directory, other, twin), "清单 2、3")):
+            obj, links, directory = self.shelf(*folders)
+            item = obj["items"][0]
+            self.assertEqual((obj["counts"]["readable"], item["group"]), (1, "body"))
+            self.assertEqual(sum(u.endswith("/article.xml") for u in links), 1)
+            self.assertIn(source, item["note"])
+            self.assertEqual(item["note"].count("开放许可"), 1)
+            self.assertNotIn("补选", item["note"])
+            for name in ("index.html", "shelf.csv"):
+                self.assertIn(item["note"], (directory / name).read_text("utf8"))
+        summary = json.loads((other / "summary.json").read_bytes())
+        summary["items"][0]["attempts"] = []
+        (other / "summary.json").write_text(json.dumps(summary), encoding="utf8")
+        item = self.shelf(self.directory, other)[0]["items"][0]
+        self.assertIn("中断前", item["note"])
+        self.assertNotIn("开放许可", item["note"])
+
+    def test_pdf_license_check_and_conflict_have_distinct_effects(self):
+        good = self._pdf_variant("good", {"status": "matched_pending_review"}, raw=b"%PDF-example")
+        other = self._unavailable("license_unconfirmed")
+        item = self.shelf(other, good)[0]["items"][0]
+        self.assertEqual(item["group"], "pdf")
+        self.assertIn("开放许可", item["note"])
+        for code, readable in (("license_unconfirmed", 1), ("license_conflict", 0)):
+            other = self._pdf_variant("pdf-" + code, {"status": "unavailable", "reason": code}, reason=code)
+            obj, links, _ = self.shelf(good, other)
+            self.assertEqual(obj["counts"]["readable"], readable)
+            self.assertEqual(sum(u.endswith("/article.pdf") for u in links), readable)
+            self.assertIn("许可", obj["items"][0]["note"])
+
     def test_duplicate_dois_do_not_multiply_readable_counts(self):
         variant = self._pdf_variant("清单 #2 % &", {"status": "matched_pending_review"}, raw=b"%PDF-exact")
         twin = self._pdf_variant("again", {"status": "matched_pending_review"}, raw=b"%PDF-exact")
@@ -114,18 +167,7 @@ class ShelfTests(ReadingLists):
         self.assertEqual(obj["counts"]["readable"], 0)
 
     def test_withdrawal_alert_takes_precedence_even_if_an_earlier_copy_exists(self):
-        other = self.parent / "notice"
-        shutil.copytree(self.directory, other)
-        receipt = other / "paper-0002/access.json"
-        details = json.loads(receipt.read_bytes())
-        summary = json.loads(self.original)
-        row = summary["items"][0]
-        for data in (details, row):
-            data.update(status="unavailable", reason="retracted")
-        row["files"], details["files"] = [], {}
-        receipt.write_text(json.dumps(details), encoding="utf-8")
-        row["receipt_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
-        (other / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        other = self._unavailable("retracted")
         for a, b in ((other, self.directory), (self.directory, other)):
             obj, links, _ = self.shelf(a, b)
             self.assertEqual(obj["counts"]["readable"], 0)

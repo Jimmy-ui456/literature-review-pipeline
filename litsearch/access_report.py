@@ -73,7 +73,7 @@ _FILES = {"article.pdf": "打开 PDF", "reading.txt": "阅读文本", "article.x
           "archive.xml": "存档 XML", "archive.pdf": "存档 PDF"}
 _COLUMNS = ["原序号", "题名", "年份", "DOI", "结果", "全文来源", "文章类型", "许可", "PDF", "说明", "核对记录",
             "作者稿入口", "作者稿说明", "存档入口", "存档说明", "可本地阅读", "出版版 PDF 来源", "出版版 XML 来源"]
-_STYLE = """
+_BASE_STYLE = """
 *{box-sizing:border-box}body{margin:0;background:#f3f6f6;color:#152e35;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
 main{width:min(960px,92%);margin:32px auto 64px}header,nav,.meta,.tools{display:flex;align-items:baseline;
 flex-wrap:wrap;gap:6px 18px}header{justify-content:space-between;color:#416065}a{color:#00685e;text-underline-offset:4px}
@@ -85,9 +85,11 @@ p{margin:5px 0}small,.meta,details{color:#446067}.meta strong{color:#00685e}.met
 nav{margin:16px 0}.tools{margin:12px 0}.tools a{padding:4px 0}.primary{display:inline-block;
 border-radius:8px;background:#00685e;color:white;padding:6px 14px!important;text-decoration:none}
 .sources{margin:18px 0;border-top:1px solid #cededb;border-bottom:1px solid #cededb;padding:12px 0}
-.sources summary{color:#00685e;font-weight:600}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}
+.sources summary{color:#00685e;font-weight:600}"""
+_TABLE_STYLE = """.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}
 th,td{vertical-align:top;text-align:left;padding:8px 14px 8px 4px;border-bottom:1px solid #dce5e4}
-th{min-width:4em}th:first-child{min-width:6em}td a{display:inline-block;margin-right:5px}article:target{border-color:#168577;box-shadow:0 0 0 2px #16857722}
+th{min-width:4em}th:first-child{min-width:6em}td a{display:inline-block;margin-right:5px}"""
+_OVERRIDES = """article:target{border-color:#168577;box-shadow:0 0 0 2px #16857722}
 summary{cursor:pointer}ol{padding-left:24px}li{margin-bottom:5px}
 @media(max-width:580px){article{padding:14px}.tools{gap:5px 12px}main{margin-top:16px}}
 @media print{body{background:white}article{break-inside:avoid}nav,.tools{display:none}}
@@ -381,7 +383,7 @@ def write_report(directory: Path, summary: dict) -> None:
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy"
 content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>开放全文 · 阅读清单</title><style>{_STYLE}</style></head>
+<title>开放全文 · 阅读清单</title><style>{_BASE_STYLE}{_TABLE_STYLE}{_OVERRIDES}</style></head>
 <body><main><header><strong>公开文献检索　/　阅读清单</strong><a href="access.csv">表格清单 CSV</a></header>
 <h1>{counts["selected"]} 篇中，{found} 篇有出版版全文</h1>
 <p>{stopped}其中 {counts["pdf"]} 篇有 PDF。正文和配套 PDF 按一篇计，只有题录的未计入。</p>
