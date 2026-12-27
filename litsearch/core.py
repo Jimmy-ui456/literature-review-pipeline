@@ -114,7 +114,7 @@ def norm_title(value: str | None) -> str:
     text = normalize_scientific_text(text)
     if "<" in text and ">" in text:
         text = _strip_inline_tags(text)
-    return re.sub(r"\s+", " ", text).strip()
+    return " ".join(text.split())
 
 
 def registry_label(text: str) -> str:
