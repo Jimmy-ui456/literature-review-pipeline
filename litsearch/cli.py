@@ -32,7 +32,8 @@ from .outputs import (
 )
 from .pdfs import PdfTextCache, _sha256_file, download_pdfs, enrich_from_pdfs, link_existing_pdfs
 from .reference_export import REFERENCE_FILES
-from .review_queue import preprint_links, write_import_issues, write_publication_dates, write_review_queue
+from .review_queue import (SnapshotRanges, preprint_links, write_import_issues, write_publication_dates,
+                           write_review_queue)
 from .review_overview import write_overview
 from .source_notices import typed_notices
 from .sources import fetch_europepmc, fetch_openalex, fetch_pubmed
@@ -724,8 +725,9 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
             if differing := manifest["input"]["differing_records"]:
                 events.append(AuditEvent("library_import", "needs_review",
                               f"{differing} 条合并记录存在字段差异，见 library_field_changes.csv"))
+        snapshot_ranges = SnapshotRanges()
         manifest["review_queue"] = write_review_queue(out_dir, merged, candidates, library_groups=library_groups,
-                                                     versions=versions)
+                                                     versions=versions, snapshot_ranges=snapshot_ranges)
         if selection is not None:
             manifest["selected_checks"] = selection.report(out_dir, to_verify, candidates)
         if isinstance(topic, KeywordTopic):
@@ -772,7 +774,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
             stats = manifest["metadata_cache"]
             stats["not_sent"] = stats["network"] - selection.client.attempts
             stats["network"] = selection.client.attempts
-        manifest["overview_file"] = write_overview(out_dir, topic.name, manifest)
+        manifest["overview_file"] = write_overview(out_dir, topic.name, manifest, snapshot_ranges=snapshot_ranges)
     except (Exception, KeyboardInterrupt) as exc:
         manifest["status"] = "failed"
         manifest.setdefault("counts", {"raw_before_failure": len(raw_records), "by_source": source_counts})

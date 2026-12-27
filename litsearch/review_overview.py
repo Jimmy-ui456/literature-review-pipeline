@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .outputs import _atomic_write_text
-from .review_queue import _SOURCE_GROUPS, _STEPS
+from .review_queue import _CHECKS, _SOURCE_GROUPS, _STEPS, SnapshotRanges
 
 
 _STYLES = """
@@ -473,7 +473,22 @@ def _local_spelling(manifest: dict) -> str:
             '对照以核验前的初筛为准。请按题名或编号核对，旧清单序号可能不同。</p></section>')
 
 
-def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
+def _snapshot_ranges(ranges: SnapshotRanges | None) -> str:
+    if not ranges or not ranges.shown:
+        return ""
+    items = []
+    for span in ranges.shown:
+        sources = "、".join(label for key, label in _CHECKS.items() if key in span.sources)
+        items.append(f"<li><strong>顺序 {span.first}–{span.last}</strong><small>{escape(sources)}</small></li>")
+    limit = (f"仅展示前 {len(items)} 段，其余请在清单中筛选“核验待查项”。"
+             if ranges.total > len(items) else "")
+    return (f"<details><summary>缺快照的连续记录（共 {ranges.total:,} 段）</summary>"
+            "<p>按本次复核清单的“顺序”定位。每段至少 3 条，缺少快照的来源相同。"
+            f"一条记录可能涉及多次查询，仍需逐条核验。{limit}</p><ul>{''.join(items)}</ul></details>")
+
+
+def write_overview(out: Path, topic_name: str, manifest: dict, *,
+                   snapshot_ranges: SnapshotRanges | None = None) -> str:
     counts = manifest["counts"]
     metrics = "".join(f"<div><b>{counts[key]:,}</b>{label}</div>" for key, label in (
         ("raw", "输入记录"), ("deduplicated", "去重后"), ("retained", "保留候选"), ("review_ready", "人工审核通过"),
@@ -511,7 +526,7 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
 <p><a href="review_queue.csv">复核清单</a>含未保留记录。按“建议操作”筛选。“顺序”只表示处理先后。</p>
 {_verification_note(manifest)}
 {_candidate_groups(manifest["review_queue"])}
-<ul>{actions}</ul></section>
+<ul>{actions}</ul>{_snapshot_ranges(snapshot_ranges)}</section>
 <section><h2>从候选到证据</h2>
 <h3>1　检查筛选</h3>
 <p><a href="literature_candidates.xlsx">打开候选表</a>，对照<a href="screening_decisions.csv">筛选理由</a>，

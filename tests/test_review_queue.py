@@ -13,7 +13,7 @@ from litsearch.library_check import LibraryGroup
 from litsearch.models import Record
 from litsearch.pdf_identity import PDF_ISSUES
 from litsearch.review_overview import write_overview
-from litsearch.review_queue import preprint_links, write_import_issues, write_review_queue
+from litsearch.review_queue import SnapshotRanges, preprint_links, write_import_issues, write_review_queue
 from litsearch.topics import keyword_topic
 from litsearch.verification import verify_record
 
@@ -129,6 +129,56 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("按复核清单的“下一步”逐条处理", html)
         self.assertIn('href="identity_audit.csv"', html)
         self.assertNotIn("查看 identity_audit.csv", html)
+
+    def test_snapshot_ranges_follow_queue_order_and_stop_at_other_diagnostics(self):
+        missing = dict(source="europepmc", status="unavailable", failure_category="cache_miss")
+        records = [Record(f"Sensor {n}", pmid=str(1000 + n), identity_checks=[missing]) for n in range(21)]
+        records[2].publication_types = ["Preprint"]
+        records[4].identity_checks = [missing, missing]
+        records[6].identity_checks = [missing, dict(missing, reason="所选批次不含该查询，身份待核实")]
+        records[9].processing_warnings = ["PRIVATE_ADDRESS"]
+        records[12].identity_checks = [dict(missing, http_status=429)]
+        records[15].source_ids = ["ris:1", "ris:2"]
+        records[19].identity_status = "retracted"
+        groups = {}
+        for i, rec in enumerate(records):
+            if not rec.source_ids:
+                rec.source_ids = [f"ris:{100 + i}"]
+            groups[id(rec)] = LibraryGroup(i + 1, "sparse", 1 if i == 15 else 0)
+        ranges = SnapshotRanges()
+        original = self.queue(records, records[:-1], library_groups=groups)
+        guided = self.queue(records, records[:-1], library_groups=groups, snapshot_ranges=ranges)
+        self.assertEqual(original, guided)
+        self.assertEqual(guided[1][0]["建议操作"], "暂停引用")
+        self.assertEqual(ranges.total, 2)
+        self.assertEqual([(r.first, r.last) for r in ranges.shown], [(5, 7), (18, 20)])
+        self.queue([], [], snapshot_ranges=ranges)
+        self.assertEqual((ranges.total, ranges.shown), (0, []))
+
+    def test_overview_limits_range_examples_and_preserves_per_record_review(self):
+        records = []
+        for i in range(40):
+            source = "crossref" if (i // 4) % 2 else "europepmc"
+            check = dict(source=source, status="unavailable", failure_category="cache_miss", reason="PRIVATE")
+            records.append(Record(f"PRIVATE {i}", pmid=str(1000 + i), identity_checks=[check]))
+        ranges = SnapshotRanges()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            queue = write_review_queue(path, records, records, snapshot_ranges=ranges)
+            manifest = {"started_at_utc": "2026-01-01", "status": "completed", "review_templates": [],
+                        "counts": {"raw": 40, "deduplicated": 40, "retained": 40,
+                                   "identity_verified": 0, "review_ready": 0}, "review_queue": queue}
+            original = copy.deepcopy(manifest)
+            html = (path / write_overview(path, "Sensor", manifest, snapshot_ranges=ranges)).read_text("utf8")
+            self.assertEqual(original, manifest)
+        self.assertEqual(len(ranges.shown), 8)
+        self.assertIn("缺快照的连续记录（共 10 段）", html)
+        self.assertIn("仅展示前 8 段", html)
+        self.assertIn("顺序 1–4</strong><small>Europe PMC 书目和更新", html)
+        self.assertIn("顺序 29–32</strong><small>Crossref 书目", html)
+        self.assertNotIn("顺序 33–36", html)
+        self.assertIn("仍需逐条核验", html)
+        self.assertNotIn("PRIVATE", html)
 
     def test_only_missing_snapshots_give_the_next_step_without_a_second_lookup(self):
         checks = [{"source": source, "status": "unavailable", "failure_category": "cache_miss",
