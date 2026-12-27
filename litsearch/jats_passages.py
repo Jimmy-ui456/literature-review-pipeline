@@ -245,9 +245,28 @@ def _original_offset(text: str, pos: int) -> int:
     return pos
 
 
-def _details(passage: JatsPassage, match: tuple[int, int] | None) -> dict:
+def _positioned_refs(spans: list[tuple[str, str, int, int]], first: int, end: int, shift: int) -> Iterator[dict]:
+    """Convert half-open passage offsets to inclusive, one-based preview columns."""
+    for kind, target, start, stop in spans:
+        ref = {"type": kind, "target": target, "preview_columns": None}
+        if first <= start and stop <= end:
+            ref["preview_columns"] = [start + shift + 1, stop + shift]
+        elif start < end and stop > first:
+            ref["clipped"] = True
+        yield ref
+
+
+def _expand_positions(rows: list[dict]) -> None:
+    # Expand compact spans only after releasing the XML tree.
+    for row in rows:
+        if row["references"]:
+            row["references"] = list(row["references"])
+
+
+def _details(passage: JatsPassage, match: tuple[int, int] | None, *, reference_positions: bool = False) -> dict:
     refs = []
     parts = []
+    cursor = 0
     start = 0
     count = 0
     if len(passage.id or "") > 1024:
@@ -255,23 +274,45 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None) -> dict:
     for i, item in enumerate(passage.segments):
         if isinstance(item, str):
             if match and i == match[0]:
-                start = sum(map(len, parts)) + _original_offset(item, match[1])
+                start = cursor + _original_offset(item, match[1])
             parts.append(item)
-        else:
-            parts.append(_marker(item))
-            if item.tag not in {"xref", "sub", "sup"}:
-                continue
-            for ref in item.iter("xref"):
-                count += 1
-                kind, target = ref.get("ref-type", ""), ref.get("rid", "")
-                if len(refs) < 64 and len(kind) <= 64 and len(target) <= 1024:
+            cursor += len(item)
+            continue
+        marker = _marker(item)
+        parts.append(marker)
+        marker_start = cursor
+        cursor += len(marker)
+        if item.tag not in {"xref", "sub", "sup"}:
+            continue
+        for ref in item.iter("xref"):
+            count += 1
+            kind, target = ref.get("ref-type", ""), ref.get("rid", "")
+            if len(refs) < 64 and len(kind) <= 64 and len(target) <= 1024:
+                if reference_positions:
+                    refs.append((kind, target, marker_start, cursor))
+                else:
                     refs.append({"type": kind, "target": target})
     text = "".join(parts)
     left = max(0, start - 160)
     right = left + 560
-    preview = ("…" if left else "") + text[left:right].strip() + ("…" if len(text) > right else "")
+    window = text[left:right]
+    visible = window.strip()
+    prefix = "…" if left else ""
+    preview = prefix + visible + ("…" if len(text) > right else "")
+    complete = len(refs) == count
+    if reference_positions and refs:
+        first = left + len(window) - len(window.lstrip())
+        refs = _positioned_refs(refs, first, first + len(visible), len(prefix) - first)
     return {"preview": preview, "references": refs, "reference_count": count,
-            "references_complete": len(refs) == count}
+            "references_complete": complete}
+
+
+def _source(raw: bytes, doi: str, reading: bytes | None) -> tuple[str, Element, _Alignment | None, str]:
+    article = _checked_article(raw, doi)
+    body = article.find("body")
+    aligned = None if reading is None else _align(body, reading)
+    status = "not_supplied" if reading is None else "verified" if aligned else "different_text"
+    return article.get("article-type"), body, aligned, status
 
 
 def _input_digest(raw: bytes, reading: bytes | None, offset: int, limit: int) -> str:
@@ -293,15 +334,16 @@ def _check_position(position: str, local: bool, expected: str, checksum: str) ->
 
 
 def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str],
-              match: tuple[int, int] | None) -> dict:
+              match: tuple[int, int] | None, *, reference_positions: bool) -> dict:
     return {"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
             "part": passage.part, "id": passage.id, "terms": found,
-            "reading_line": aligned.line(passage) if aligned else None, **_details(passage, match)}
+            "reading_line": aligned.line(passage) if aligned else None,
+            **_details(passage, match, reference_positions=reference_positions)}
 
 
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
            source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
-           offset: int = 0, limit: int = 20) -> dict:
+           offset: int = 0, limit: int = 20, reference_positions: bool = False) -> dict:
     """Find phrases or replay one numbered location. No evidence or approval is produced."""
     checksum = _input_digest(raw, reading, offset, limit)
     if source_anchor and xml_path:
@@ -319,10 +361,7 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
             raise ValueError("检索词不能为空或超过 200 个字符")
         text = " ".join(term.split())
         needles.setdefault(text.casefold(), text)
-    article = _checked_article(raw, doi)
-    body = article.find("body")
-    aligned = None if reading is None else _align(body, reading)
-    status = "not_supplied" if reading is None else "verified" if aligned else "different_text"
+    article_type, body, aligned, status = _source(raw, doi, reading)
     matches, rows = 0, []
     for passage in iter_jats_passages(body):
         if source_anchor and source_anchor != passage.source_anchor:
@@ -335,9 +374,12 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
         matches += 1
         if not offset < matches <= offset + limit:
             continue
-        rows.append(_location(passage, aligned, found, match))
+        rows.append(_location(passage, aligned, found, match, reference_positions=reference_positions))
+    if reference_positions:
+        del body, aligned
+        _expand_positions(rows)
     return {"status": "pending_review" if matches else "no_matching_passages",
-            "science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
+            "science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
             "source_bytes": len(raw), "scope": "body_prose",
             "selection": "xml_path" if xml_path else "source_anchor" if source_anchor else "text",
             "source_sha256": checksum, "reading_status": status,
@@ -346,7 +388,7 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
 
 def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | None = None,
                  source_anchors: list[str] | None = None, xml_paths: list[str] | None = None,
-                 offset: int = 0, limit: int | None = None) -> dict:
+                 offset: int = 0, limit: int | None = None, reference_positions: bool = False) -> dict:
     """Replay distinct positions of one numbering system in one traversal, in caller order."""
     if (xml_paths is None) == (source_anchors is None):
         raise ValueError("请只选一种正文位置，不能混用远程编号和 XML 路径")
@@ -366,23 +408,23 @@ def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | N
             raise ValueError("正文位置重复，请每个位置只提供一次")
         groups[position] = {"requested": position, "matches": 0, "locations": []}
 
-    article = _checked_article(raw, doi)
-    body = article.find("body")
-    aligned = None if reading is None else _align(body, reading)
+    article_type, body, aligned, status = _source(raw, doi, reading)
     for passage in iter_jats_passages(body):
         group = groups.get(passage.xml_path if local else passage.source_anchor)
         if group is None:
             continue
         group["matches"] += 1
         if offset < group["matches"] <= offset + limit:
-            group["locations"].append(_location(passage, aligned, [], None))
+            group["locations"].append(_location(passage, aligned, [], None, reference_positions=reference_positions))
+    del body, aligned
     for group in groups.values():
+        if reference_positions:
+            _expand_positions(group["locations"])
         group["status"] = "pending_review" if group["matches"] else "no_matching_passages"
         group["more"] = group["matches"] > offset + limit
-    return {"science_approval": "none", "doi": norm_doi(doi), "article_type": article.get("article-type"),
+    return {"science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
             "source_bytes": len(raw), "scope": "body_prose", "selection": "xml_path" if local else "source_anchor",
-            "source_sha256": checksum, "reading_status": "not_supplied" if reading is None else (
-                "verified" if aligned else "different_text"),
+            "source_sha256": checksum, "reading_status": status,
             "offset": offset, "limit": limit, "results": list(groups.values())}
 
 
@@ -417,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="同一原件的 2 至 16 个 XML 正文路径，按输入顺序返回")
     parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号或路径定位时必填，来自同一报告的 source_sha256")
     parser.add_argument("--reading", type=Path, action=_SingleSourceValue, help="可选。核对同一篇文章的 reading.txt 行号")
+    parser.add_argument("--preview-columns", action="store_true", help="标注交叉引用所在标记在预览中的列号，输出紧凑 JSON")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
     parser.add_argument("--limit", type=int, help="默认最多 20 条，批量时按位置分别分页，总上限 100 条")
     args = parser.parse_args(argv)
@@ -427,16 +470,19 @@ def main(argv: list[str] | None = None) -> int:
         if batch:
             data = locate_batch(raw, args.doi, source_sha256=args.source_sha256 or "", reading=reading,
                                 source_anchors=args.batch_source_anchors, xml_paths=args.batch_xml_paths,
-                                offset=args.offset, limit=args.limit)
+                                offset=args.offset, limit=args.limit, reference_positions=args.preview_columns)
         else:
             data = locate(raw, args.doi, args.find, offset=args.offset, limit=20 if args.limit is None else args.limit,
                           source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
-                          xml_path=args.xml_path or "", reading=reading)
+                          xml_path=args.xml_path or "", reading=reading, reference_positions=args.preview_columns)
         del raw, reading
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
         return 1
-    print(json.dumps(data, ensure_ascii=False, indent=1 if batch else 2))
+    if args.preview_columns:
+        print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=1 if batch else 2))
     return 0
 
 

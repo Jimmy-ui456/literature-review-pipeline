@@ -379,6 +379,68 @@ class LocationTests(unittest.TestCase):
         self.assertEqual([(r["type"], r["target"]) for r in refs],
                          [("bibr", "a27"), ("fn", "fn1"), ("table", "t1")])
 
+    def test_reference_positions_follow_rendered_markers_not_similar_prose(self):
+        raw = article('<p>  😀〔引用 2〕<xref ref-type="bibr" rid="r">2</xref>'
+                      '<sup><xref rid="a"/><xref rid="b"/></sup>end</p>')
+        plain = locate(raw, DOI, ["end"])["locations"][0]
+        row = locate(raw, DOI, ["end"], reference_positions=True)["locations"][0]
+        self.assertEqual(row["preview"], "😀〔引用 2〕〔引用 2〕〔上标〕end")
+        self.assertEqual(row["references"], [
+            {"type": "bibr", "target": "r", "preview_columns": [8, 13]},
+            {"type": "", "target": "a", "preview_columns": [14, 17]},
+            {"type": "", "target": "b", "preview_columns": [14, 17]},
+        ])
+        for ref in row["references"]:
+            del ref["preview_columns"]
+        self.assertEqual(row, plain)
+
+    def test_reference_positions_distinguish_both_clipped_edges_from_hidden_markers(self):
+        ref = '<xref rid="{}">2</xref>'
+        raw = article("<p>" + ref.format("hidden") + "a" * 500 + ref.format("left") +
+                      "ß" * 158 + "needle" + ref.format("mid") + "x" * 385 + ref.format("right") +
+                      ref.format("after") + "</p>")
+        row = locate(raw, DOI, ["NEEDLE"], reference_positions=True)["locations"][0]
+        self.assertTrue(row["preview"].startswith("…2〕"))
+        self.assertTrue(row["preview"].endswith("〔引用…"))
+        self.assertTrue(row["references_complete"])
+        self.assertEqual(row["references"], [
+            {"type": "", "target": "hidden", "preview_columns": None},
+            {"type": "", "target": "left", "preview_columns": None, "clipped": True},
+            {"type": "", "target": "mid", "preview_columns": [168, 173]},
+            {"type": "", "target": "right", "preview_columns": None, "clipped": True},
+            {"type": "", "target": "after", "preview_columns": None},
+        ])
+
+    def test_reference_columns_count_the_ellipsis_but_not_trimmed_space(self):
+        raw = article('<p>prefix ' + "a" * 159 + 'hit<xref rid="ref">3</xref></p>')
+        row = locate(raw, DOI, ["hit"], reference_positions=True)["locations"][0]
+        self.assertEqual(row["preview"], "…" + "a" * 159 + "hit〔引用 3〕")
+        self.assertEqual(row["references"][0]["preview_columns"], [164, 169])
+
+    def test_reference_positions_cli_preserves_batch_limits_and_single_lookup(self):
+        raw = article('<p>See<xref rid="' + 'x' * 1025 + '"/>' +
+                      '<xref rid="r"/>' * 65 + '</p><p>Other.</p>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            reading = Path(tmp) / "reading.txt"
+            reading.write_text("unrelated", encoding="utf-8")
+            args = [str(path), "--doi", DOI, "--preview-columns", "--re", str(reading)]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + ["--find", "See"]), 0)
+            row = json.loads(out.getvalue())["locations"][0]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + ["--source-sha256", hashlib.sha256(raw).hexdigest(),
+                                              "--batch-xml-paths", "body/p[2]", "body/p[1]"]), 0)
+            batch = json.loads(out.getvalue())
+            self.assertEqual(batch["science_approval"], "none")
+            self.assertEqual(batch["reading_status"], "different_text")
+            self.assertEqual(batch["results"][1]["locations"][0], dict(row, terms=[]))
+            self.assertEqual(row["reference_count"], 66)
+            self.assertFalse(row["references_complete"])
+            self.assertEqual(len(row["references"]), 64)
+            self.assertEqual(row["references"][0]["preview_columns"], [8, 11])
+
     def test_hidden_blocks_never_make_matches_or_join_numbers(self):
         raw = article('<p>Left 1<table-wrap><caption><p>Hidden 998</p></caption><table><tr><td>Hidden 24</td>'
                       '</tr></table></table-wrap>9 right.</p>'
