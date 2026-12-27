@@ -512,7 +512,7 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
             return "该 PMID 对应多个 record_key。请逐批对照复核清单，再查 review_claim_checks.csv。"
         value = _lookup_value(doi, "doi:") if doi else _lookup_value(ids[0])
         if value:
-            return f"请在 review_claim_checks.csv 的 record_key 列查找{value}。"
+            return f"请在 review_claim_checks.csv 的 record_key 列查找{value}。按整格匹配，逐条核对原句。"
         return "请先在复核清单核对完整的 record_key，再查 review_claim_checks.csv。"
 
     # Always show the more specific quantity hold when both queues match.
@@ -522,7 +522,7 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
     for ids, runs in pending.items():
         if ids not in hints:
             hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
-                          f"若有 review_queue.csv，请在同一行核对所引文献的 {_cited_labels(ids)}，再看“下一步”。")
+                          f"若有 review_queue.csv，请在同一行核对 {_cited_labels(ids)}。编号须整格匹配，再看“下一步”。")
     return hints
 
 

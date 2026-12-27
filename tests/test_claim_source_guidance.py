@@ -120,6 +120,7 @@ class SourceGuidanceTests(unittest.TestCase):
             checks = list(csv.DictReader(handle))
         key = "doi:" + DOI
         self.assertEqual({entry["record_key"] for entry in checks}, {key})
+        self.assertGreater(len(checks), 1)
         self.assertFalse(any("12345678" in entry.values() for entry in checks))
         draft = f"{CLAIM} [8]\nReferences\n[8] PMID: 12345678"
         for runs in ([self.pair], [self.other, self.pair], [self.pair, self.other]):
@@ -128,6 +129,8 @@ class SourceGuidanceTests(unittest.TestCase):
             self.assertIn(f"第 {runs.index(self.pair) + 1} 批", hint)
             self.assertIn("PMID「12345678」", hint)
             self.assertIn(f"record_key 列查找「{key}」", hint)
+            self.assertIn("整格匹配", hint)
+            self.assertIn("逐条核对", hint)
             self.assertNotIn("10.1234/other", hint)
             self.assertEqual(row["doi"], "10.1234/other" if self.other in runs else "")
             self.assertFalse(row["claim_id"] or report["claim_index"])
@@ -240,6 +243,26 @@ class SourceGuidanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "第 2 组审核数据格式异常"):
             claim_links.run(doc, runs, out)
         self.assertFalse(out.exists())
+
+    def test_longer_identifier_in_another_batch_is_not_a_queue_match(self):
+        catalog = load_catalog([self.pair])
+        held = next(item for item in catalog.leads if item.step == "recheck_quantity")
+        doc = self.root / "prefix.md"
+        for lead in (held, replace(held, step="verify", caution="")):
+            longer = replace(lead, doi=DOI + "3", pmid="123456789")
+            catalog.leads = [longer, replace(lead, run=2)]
+            for entry in (DOI, "PMID: 12345678"):
+                with self.subTest(step=lead.step, entry=entry):
+                    doc.write_text(f"{CLAIM} [1]\nReferences\n[1] {entry}", encoding="utf8")
+                    result = claim_links.audit(doc, catalog)
+                    row, = claim_links._rows(result, catalog)
+                    hint = row["核对提示"]
+                    self.assertIn("第 2 批", hint)
+                    self.assertNotIn(longer.doi, hint)
+                    self.assertNotIn(longer.pmid, hint)
+                    self.assertIn("整格匹配", hint)
+                    self.assertFalse(result["sentences"][0]["claim_ids"])
+                    self.assertFalse(result["claim_index"])
 
     def test_verification_batches_require_a_whole_reference_on_one_record(self):
         catalog = load_catalog([self.pair])
