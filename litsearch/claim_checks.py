@@ -100,14 +100,18 @@ _LIMIT = re.compile(
 # "or more precisely" and "or higher sensitivity" start other phrases.
 # Require a boundary or a condition after the English bound.
 _PAUSE = r"\s*(?:\Z|[.,;:!?，。；：！？、)\]）】”’])"
-_BOUND_END = rf"(?={_PAUSE}|\s+(?:on|in|for|at|with|during|across|when|if|under)\b)"
+# Look past a single paired note only after an explicit bound. The next
+# word still distinguishes "or higher (validation) than" from a threshold.
+_NOTE_TEXT = r"[^()（）\[\]【】]*"
+_BOUND_NOTE = rf"(?:\s*(?:\({_NOTE_TEXT}\)|（{_NOTE_TEXT}）|\[{_NOTE_TEXT}\]|【{_NOTE_TEXT}】))?"
+_BOUND_END = rf"(?={_BOUND_NOTE}(?:{_PAUSE}|\s+(?:on|in|for|at|with|during|across|when|if|under)\b))"
 # Avoid directional uses such as 左右两侧 and phrases such as 以上述方法.
-_ZH_BOUND_END = rf"(?={_PAUSE}|\s*[的时者且并或和与则才后为算属可应])"
+_ZH_BOUND_END = rf"(?={_BOUND_NOTE}(?:{_PAUSE}|\s*[的时者且并或和与则才后为算属可应]))"
 _LIMIT_AFTER = re.compile(
     rf"(?P<minimum>\s*以上{_ZH_BOUND_END}|\s+or\s+(?:higher|above|greater|more){_BOUND_END})"
     rf"|(?P<maximum>\s*以下{_ZH_BOUND_END}|\s+or\s+(?:lower|below|fewer|less){_BOUND_END})"
-    r"|(?P<above_reference>\s+or\s+(?:higher|greater|more)\s+than\b)"
-    r"|(?P<below_reference>\s+or\s+(?:lower|fewer|less)\s+than\b)"
+    rf"|(?P<above_reference>\s+or\s+(?:higher|greater|more){_BOUND_NOTE}\s+than\b)"
+    rf"|(?P<below_reference>\s+or\s+(?:lower|fewer|less){_BOUND_NOTE}\s+than\b)"
     rf"|(?P<approximate>\s*左右{_ZH_BOUND_END})", re.I
 )
 _IMPROVEMENT = re.compile(rf"\b(?:({_NEGATED_RESULT}|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
@@ -295,10 +299,11 @@ def snapshot_contains_quote(source: str, fragment: str) -> bool:
     left, right = _statement_bounds(source, start, start + len(fragment))
     while left < start and source[left].isspace():
         left += 1
-    return _intact_excerpt(source[left:right], fragment, start - left, readings)
+    return _intact_excerpt(source[left:right], fragment, start - left, readings, snapshot=(source, left))
 
 
-def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None) -> bool:
+def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None,
+                    *, snapshot: tuple[str, int] | None = None) -> bool:
     """Check the selected span, keeping offsets in the caller's coordinate system."""
     end = start + len(fragment)
     if _statement_cues(quote, start, end) != _statement_cues(fragment, 0, len(fragment)):
@@ -306,11 +311,13 @@ def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subje
     if ((start and re.fullmatch(r"[A-Za-z0-9_]{2}", quote[start - 1:start + 1]))
             or re.fullmatch(r"[A-Za-z0-9_]{2}", quote[end - 1:end + 1])):
         return False
-    if subject is None:
-        # Snapshots can be entire documents. Check the full statement above
-        # but keep the original limit on the extra text parsed for numbers.
+    # A sentence break or numeric parsing window may cut through a note.
+    # Check modifiers at the original offsets without parsing more numbers.
+    source, offset = snapshot or (quote, 0)
+    if snapshot is not None:
         left = max(0, start - 128)
         quote = quote[left:end + 128]
+        offset += left
         start -= left
         end -= left
     # "A and B achieved ..." cannot become "B achieved ..." by trimming
@@ -327,7 +334,8 @@ def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subje
         if start <= r.start and r.end <= end:
             # An excerpt must not turn "at most 82%" into "82%" or
             # "did not increase by" into "increase by".
-            if _modifiers(quote, r.start, r.end) != _modifiers(fragment, r.start - start, r.end - start):
+            original_modifiers = _modifiers(source, offset + r.start, offset + r.end)
+            if original_modifiers != _modifiers(fragment, r.start - start, r.end - start):
                 return False
             original.add((r.start - start, r.end - start, r.key))
     # Removing the prefix of "1,250 ms" or the power in "3 s⁻¹" may create

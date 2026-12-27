@@ -89,6 +89,58 @@ class TrailingQualifierTests(unittest.TestCase):
                 self.assertFalse(check("82.1%", "82.1%" + tail)["issues"])
                 self.assertTrue(snapshot_contains_quote("82.1%" + tail, "82.1%"))
 
+    def test_annotations_after_a_bound_do_not_turn_it_into_a_point_value(self):
+        point = "Model A accuracy was 82.1%"
+        for suffix, note in (("以上", "（独立测试）。"), ("以下", "【见附表】。"), ("左右", " （复核）时"),
+                             (" or higher", " (external validation)."), (" or lower", " [appendix]."),
+                             (" or more", " (replication) on dataset D.")):
+            with self.subTest(suffix=suffix):
+                full = point + suffix + note
+                self.assertIn("trailing_limit", check(point, full)["conflicting_fields"])
+                self.assertTrue(check(full, point)["issues"])
+                self.assertFalse(check(full, full)["issues"])
+                self.assertFalse(snapshot_contains_quote(full, point))
+                self.assertTrue(snapshot_contains_quote(full, point + suffix))
+
+    def test_annotated_comparisons_keep_their_direction_and_reference(self):
+        upper = "82.1% or higher (validation) than baseline."
+        lower = "82.1% or lower (validation) than baseline."
+        for claim in ("82.1%", "82.1% or higher", lower):
+            self.assertTrue(check(claim, upper)["issues"])
+        self.assertFalse(check("82.1% or higher than baseline.", upper)["issues"])
+        self.assertFalse(snapshot_contains_quote(upper, "82.1% or higher"))
+        self.assertFalse(snapshot_contains_quote(lower, "82.1% or lower"))
+
+    def test_notes_do_not_supply_a_limit_or_end_an_unfinished_phrase(self):
+        for tail in (" (external validation).", " (or higher sensitivity).", "【以上为预估值】。",
+                     " or higher (measured) sensitivity was required.", " or more (as noted) precisely.",
+                     "左右（图中）两侧", " or higher" + " " * 140 + "sensitivity."):
+            with self.subTest(tail=tail):
+                full = "82.1%" + tail
+                self.assertFalse(check("82.1%", full)["issues"])
+                self.assertTrue(snapshot_contains_quote(full, "82.1%"))
+
+    def test_snapshot_reads_past_the_numeric_window_to_check_a_note_boundary(self):
+        note = "(" + "external validation " * 10 + ")"
+        self.assertFalse(snapshot_contains_quote("82.1% or higher " + note + ".", "82.1%"))
+        self.assertTrue(snapshot_contains_quote("82.1% or higher " + note + " sensitivity.", "82.1%"))
+
+    def test_punctuation_inside_a_note_cannot_hide_the_limit_from_a_short_excerpt(self):
+        point = "Model A accuracy was 82.1%"
+        prefix = "Background. " + "Long introduction " * 12
+        for suffix, note in ((" or higher", " (see Supp. Fig. A)."), (" or less", " (see A; details in B)."),
+                             ("以上", "（样本外；见附图）。")):
+            source = prefix + point + suffix + note
+            with self.subTest(note=note):
+                self.assertFalse(snapshot_contains_quote(source, point))
+                self.assertTrue(snapshot_contains_quote(source, point + suffix))
+                result = check_quantities(point + suffix, {"value": "82.1", "unit": "%"},
+                                          [{"id": "a", "quote": source}],
+                                          {"subject": "Model A", "evidence_id": "a", "excerpt": point + suffix})
+                self.assertFalse(result["issues"])
+                match, = result["matches"]
+                self.assertEqual(source[match["start"]:match["end"]], "82.1%")
+
     def test_wrong_bound_holds_the_paper_without_editing_the_review(self):
         quote = "Model A accuracy was 82.1% or higher on the test set."
         record, payload, claim = reviewed(quote=quote, text=quote.replace("higher", "lower"))
