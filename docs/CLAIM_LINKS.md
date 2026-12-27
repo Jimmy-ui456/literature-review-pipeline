@@ -22,7 +22,7 @@ python -m litsearch.claim_links --run runs/reviewed --document draft.docx --out-
 
 如需回到原文，在 `result.json` 里取本句的 `claim_ids`，用其查 `claim_index`。每条结论只存一份定位记录。`review_runs` 按命令行指定的目录从 1 编号。`evidence` 给出每张卡的编号、区段、页码和所在原文的指纹。`start`、`end` 是证据卡在所用原文文本中的字符位置，`readings` 中的同名字段则对应该卡的原句。均从 0 算起，不含结束位置。可在 CSV 的“原句”列对照读数。候选关系不会创建本句的 `claim_ids`。
 
-正文方括号内的 DOI 按字段原值核对，行文句号请放在括号外。文末 DOI 若带句点和不带句点各自对应一篇已知文献，会提示 `ambiguous_reference`，请查原文核实标识符。
+正文方括号内的 DOI 按字段原值核对，行文句号请放在括号外。文末 DOI 若带句点和不带句点各自对应一篇已知文献，会提示 `ambiguous_reference`。即使其中一篇暂缓或已排除，也要先确认句点是否属于编号。请对照原文，核清后可在正文方括号内写完整 DOI。未通过审核的记录不能用于支持正文。
 
 一条书目同时给出 DOI 和 PMID 时，两者都应指向同一篇论文。遇到 `PMID: 12345678X` 等不完整标识会提示 `invalid_pmid`，请核实后重跑。普通链接查询参数或锚点里的编号不作为书目标识。
 
