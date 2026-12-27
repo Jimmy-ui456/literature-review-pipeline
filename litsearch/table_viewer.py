@@ -71,6 +71,15 @@ def _paired_gaps(table, primary_index, page, regions):
             if 0 <= a < c <= width and 0 <= b < d <= height]
 
 
+def _header_depth(table):
+    # Later th rows can be section labels. Only use the leading run.
+    rows = table["header_rows"]
+    for i, row in enumerate(rows):
+        if i != row:
+            return i
+    return len(rows)
+
+
 def _groups(report):
     pages = {page["page"]: page for page in report["pages"]}
     gaps = {n: _gap_boxes(p.get("ocr") or {}) for n, p in pages.items()}
@@ -99,9 +108,7 @@ def _groups(report):
         if "jats" in report:
             kind = "JATS XML"
             caption, footnotes = _article_context(table)
-            # Later rows made of th elements can be section headings.
-            # Use only the contiguous header at the beginning for column hints.
-            headers = [r + 1 for i, r in enumerate(table["header_rows"]) if i == r]
+            headers = list(range(1, _header_depth(table) + 1))
             context = {"caption": caption, "footnotes": footnotes, "label": table.get("source_label"),
                        "origin": table.get("source_id"), "headers": headers}
         elif table.get("source_label") and table.get("label_bbox"):
@@ -110,7 +117,16 @@ def _groups(report):
             for cell, item in zip(cells, table["cells"]):
                 if check := item.get("xml_check"):
                     cell["xml"] = _xml_preview(cell["value"], check)
-        if grouped or shared or layout == _SECTION or "jats" in report or table["method"] == "pdfplumber_geometry":
+        if table["method"] == "html_explicit_spans":
+            depth = _header_depth(table)
+            if 1 < depth < len(table["grid"]):
+                context["headerDepth"] = depth
+            for cell, item in zip(cells, table["cells"]):
+                if item["rowspan"] > 1:
+                    cell["rows"] = item["rowspan"]
+                if item["colspan"] > 1:
+                    cell["cols"] = item["colspan"]
+        elif grouped or shared or layout == _SECTION or "jats" in report or table["method"] == "pdfplumber_geometry":
             sections = {c["id"]: c["row"] + 1 for c in table["cells"] if c["colspan"] > 1}
             row_heads = {}
             for cell, item in zip(cells, table["cells"]):
@@ -316,12 +332,15 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     data = {"groups": groups, "pages": list(_page_overview(report)), "page_count": len(report["pages"]),
             "comparison": comparison_outcome(report),
             "sha256": report["source"]["sha256"], "partial": report["status"] == "partial"}
+    xml = "jats" in report
+    markup = not xml and suffix.lower() in {".html", ".htm"}
     linked = False
-    if "jats" in report:
+    if xml:
         data["jats"] = report["jats"]
+    if xml or markup:
         for group in groups:
             for cell in group["cells"]:
-                # The grid already defaults to one row and column. Keep only
+                # The view already defaults to one row and column. Keep only
                 # real spans and omit unused PDF geometry and OCR readings.
                 if cell["source_box"] is None:
                     del cell["source_box"]
@@ -348,11 +367,14 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     # Less-than must not terminate the inert script element. Do not interpret any
     # untrusted text as markup, CSS, a URL, or a filename in the browser.
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
-    # XML grids have no image overlays. Include just the active renderer.
-    xml = "jats" in report
-    renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if xml else _IMAGE_VIEW
+    # Include only the active renderer. HTML has no page image or XML metadata.
+    if markup:
+        renderer, index, selection = _HTML_VIEW, _HTML_INDEX, _HTML_SELECTION
+    else:
+        renderer = _XML_VIEW.replace("@XML_NOTES@", _XML_NOTES if linked else "") if xml else _IMAGE_VIEW
+        index, selection = _GRID_INDEX, _GRID_SELECTION
     # Hash and embed the very same bytes. Avoid encoding the script twice.
-    script = "".join((_SCRIPT_START, renderer, _SCRIPT_END)).encode()
+    script = "".join((_SCRIPT_START, index, _TABS, renderer, _SHOW, selection, _SCRIPT_END)).encode()
     signature = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
     header = _HEADER.replace("@VIEW_CSS@", _XML_CSS if xml else _IMAGE_CSS)
     header = header.replace("@SIGNATURE@", signature).replace("@LOOKUP@", _LOOKUP if xml else "")
@@ -544,13 +566,24 @@ for (const g of doc.groups){
     tabs.areas.push({g,c:null});
     continue;
   }
-  g.keys=new Map();
+"""
+
+_GRID_INDEX = r"""  g.keys=new Map();
   for(const [key,value] of Object.entries(g.references||{}))g.keys.set(key,{value});
   for (const c of g.cells){
     for(let r=c.r;r<c.r+(c.rows||1);r++){
       for(let col=c.c;col<c.c+(c.cols||1);col++)g.keys.set(r+','+col,c);
     }
-    const entry={g,c};
+"""
+
+# The cells already have grid order. Only the first column needs a separate
+# list so a label spanning several rows can be found without expanding it.
+_HTML_INDEX = r"""  g.firstColumn=[];
+  for (const c of g.cells){
+    if(c.c===1)g.firstColumn.push(c);
+"""
+
+_TABS = r"""    const entry={g,c};
     tabs[g.secondary?'extra':'all'].push(entry);
     if(c.notes.length)tabs.flag.push(entry);
     if(c.xml?.status==='different')tabs.xmlDiff.push(entry);
@@ -627,6 +660,32 @@ function filter(id, focus=null){
   }
   show(focus?sequence.findIndex(it=>it.c===focus || it.g===focus):0);
 }
+"""
+
+_HTML_VIEW = r"""const where=g=>'第 '+g.page+' 页  ·  '+g.kind+'  ·  '+g.id;
+const reading=c=>c?.value==null?'（缺格）':blank(c.value);
+el('flag').title='所有需核对的位置，含缺格和原表空白';
+function covering(cells,r,col){
+  const direct=cells[(r===1?col:r)-1];
+  if(direct?.r===r && direct.c===col)return direct;
+  let lo=0,hi=cells.length;
+  while(lo<hi){
+    const mid=Math.floor((lo+hi)/2), c=cells[mid];
+    if(c.r<r || (c.r===r && c.c<=col))lo=mid+1;
+    else hi=mid;
+  }
+  const c=cells[lo-1];
+  return c && r<c.r+(c.rows||1) && c.c<=col && col<c.c+(c.cols||1)?c:null;
+}
+function displayGroup(g){
+  el('canvas').hidden=el('zoom').hidden=el('paired').hidden=true;
+  el('warning').hidden=false;
+  txt('warning','此表没有可显示的原图，请查看原始文件。');
+  txt('paper','原文位置');
+  txt('hint','按原表行列定位。表题、单位及脚注请回查 HTML 原文。');
+  txt('source',g.kind);
+}
+function marker(){}
 """
 
 _IMAGE_VIEW = r"""const where=g=>'第 '+g.page+' 页  ·  '+(g.label?g.label+'（待核）  ·  ':'')+g.kind+'  ·  '+g.id;
@@ -897,7 +956,7 @@ function xmlPosition(g,c){
 }
 """
 
-_SCRIPT_END = r"""function show(i){
+_SHOW = r"""function show(i){
   if(i<0 || i>=sequence.length)return;
   index=i;
   const {g,c}=sequence[i];
@@ -911,7 +970,32 @@ _SCRIPT_END = r"""function show(i){
   el('prev').disabled=i===0;
   el('next').disabled=i+1===sequence.length;
   el('groups').selectedIndex=g.option;
-  txt('prev',g.region?'上一处':'上一格');
+"""
+
+_HTML_SELECTION = r"""  const marked=false;
+  txt('address','第 '+g.page+' 页　行 '+c.r+'　列 '+c.c);
+  const span=(c.rows>1?' · 跨 '+c.rows+' 行':'')+(c.cols>1?' · 跨 '+c.cols+' 列':'');
+  txt('place','第 '+c.r+' 行 · 第 '+c.c+' 列'+span);
+  txt('value',reading(c));
+  const left=covering(g.firstColumn,c.r,1),labels=[];
+  const last=Math.min(c.r-1,g.headerDepth||1);
+  // Preview only complete anchors. An entire column can be marked as th.
+  let r=1;
+  while(r<=last && labels.length<8){
+    const header=covering(g.cells,r,c.c);
+    labels.push(reading(header));
+    r+=header?.rows||1;
+  }
+  el('above').hidden=!labels.length;
+  el('along').hidden=c.c===1 || !left;
+  const title=c.cols>1?'起始列参照 · 本格跨列，请核对其余列':g.headerDepth?'同列表头':'首行同列';
+  txt('above-title',r<=last?title+' · 未列全，请回查第 '+r+' 至 '+last+' 行表头':title);
+  txt('along-title',c.rows>1?'起始行首格 · 本格跨行，请核对其余行':'本行首格');
+  txt('label',reading(left));
+  txt('heading',labels.join(' / '));
+"""
+
+_GRID_SELECTION = r"""  txt('prev',g.region?'上一处':'上一格');
   txt('next',g.region?'下一处':'下一格');
   el('literal').hidden=!!g.region;
   if(doc.jats)resetLookup();
@@ -962,7 +1046,9 @@ _SCRIPT_END = r"""function show(i){
       headingBox=[Math.min(a,x),Math.min(b,y),Math.max(d,r),Math.max(e,s)];
     }
   }
-  const notes=[...c.notes];
+"""
+
+_SCRIPT_END = r"""  const notes=[...c.notes];
   if(marked)notes.unshift('橙底从首处差异标到末处，竖线表示另一边多出文字或空格');
   if(g.secondary)notes.push('和首次未对齐。位置参照来自第二次识别。请对照原页核查，勿按行号补回首读表。');
   el('reason').classList.toggle('warn',!!notes.length);
