@@ -74,6 +74,28 @@ class SourceIntegrityTests(unittest.TestCase):
                 self.assertEqual([(c.runs, c.caution) for c in catalog.claims.values()], [([1, 2], "")] * 2)
                 self.assertEqual(sign.call_count, sum(unique.values()) * n)
 
+    def test_validation_failure_identifies_the_batch_without_changing_the_reason(self):
+        bad = shutil.copytree(self.source, self.root / "invalid")
+        path = bad / "review_ready.json"
+        save(path, [])
+        with self.assertRaises(ValueError) as single:
+            load_catalog([bad])
+        reason = "review_ready.json 与运行时校验值不一致"
+        self.assertEqual(str(single.exception), reason)
+        for folders, batch in (([bad, self.source], 1), ([self.source, bad], 2)):
+            with self.subTest(batch=batch):
+                with self.assertRaises(ValueError) as failure:
+                    load_catalog(folders)
+                self.assertEqual(str(failure.exception), f"第 {batch} 批未通过校验。{reason}")
+
+    def test_batch_hint_keeps_the_record_number_and_points_to_the_first_failure(self):
+        bad = self.history(topic_hash="other")
+        later = self.root / "missing"
+        with self.assertRaisesRegex(ValueError, "第 2 批.*总表第 1 条"):
+            load_catalog([self.source, bad, later])
+        with self.assertRaises(FileNotFoundError):
+            load_catalog([self.source, later, bad])
+
     def test_matching_manifest_never_bypasses_a_second_read_or_count(self):
         other = shutil.copytree(self.source, self.root / "copy")
         for file, field in (("all_screened_records.json", "deduplicated"), ("literature_records.json", "retained")):
@@ -166,6 +188,7 @@ class SourceIntegrityTests(unittest.TestCase):
                     load_catalog(folders)
                 message = str(raised.exception)
                 self.assertIn(f"第 {batch} 批有 1 篇", message)
+                self.assertEqual(message.count(f"第 {batch} 批"), 1)
                 self.assertIn("review_ready.json 第 1 篇", message)
                 self.assertIn("数值或归属", message)
                 self.assertIn("新目录的 review_claim_checks.csv", message)
