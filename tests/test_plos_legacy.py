@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from litsearch.models import Record
 from litsearch.open_access import retrieve
+from tests import enter_context
 from tests.test_access_integrity import response
 from tests.test_open_access import DOI, TITLE, XML
 
@@ -37,7 +38,7 @@ def article(declaration, doi=ID):
 
 class LegacyTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(enter_context(self, tempfile.TemporaryDirectory()))
         self.client = Mock()
 
     def fetch(self, xml, doi=ID):
@@ -169,7 +170,7 @@ class PrintedReferences(unittest.TestCase):
         from unittest.mock import patch
         from tests.test_pdf_regions import make_pdf
 
-        dest = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dest = Path(enter_context(self, tempfile.TemporaryDirectory()))
         statement = ("This is an open-access article distributed under the terms of the Creative Commons",
                      "Attribution License, which permits unrestricted use, distribution, and reproduction in",
                      "any medium, provided the original author and source are credited.")

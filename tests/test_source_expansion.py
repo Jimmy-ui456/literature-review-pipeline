@@ -12,6 +12,7 @@ from unittest.mock import patch
 from litsearch import discovery, public_search as ps
 from litsearch.net import NetworkError
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_discovery import FakeClient, article, page, crossref_article, crossref_page
 from tests.test_doaj_keyword import entry, result as doaj
 from tests.test_openalex_keyword import batch as alex
@@ -44,7 +45,7 @@ class AdditionalSourceTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.parent = Path(tmp.name)
-        self.enterContext(network_blocked())
+        enter_context(self, network_blocked())
 
     def send(self, query, answer=api):
         client = FakeClient(answer)

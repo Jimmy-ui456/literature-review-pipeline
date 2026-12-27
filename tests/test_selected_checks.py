@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from litsearch import public_search as search, search_assistant as window, selected_checks as checks
 from litsearch.net import NetworkError
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_discovery import FakeClient, article, crossref_page, page
 
 
@@ -50,8 +51,8 @@ class SelectedCheckTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.enterContext(network_blocked())
-        self.enterContext(patch.object(search, "MIN_INTERVAL", 0))
+        enter_context(self, network_blocked())
+        enter_context(self, patch.object(search, "MIN_INTERVAL", 0))
         self.original = self.search([sample(n, n != 7) for n in range(1, 8)])
         self.book = checks.catalog(self.original.directory)
 

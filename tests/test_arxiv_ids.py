@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from litsearch import arxiv_feed as feed, arxiv_search as search, net, search_assistant
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 from tests.test_arxiv_search import IDENT, entry, feed as title_page
 
 FIRST = IDENT.split("v")[0]
@@ -27,9 +28,9 @@ def response(*entries, keys=IDS):
 
 class NumberTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(network_blocked())
-        self.dest = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch("litsearch.access_transport._ARXIV_NEXT", {}))
+        enter_context(self, network_blocked())
+        self.dest = Path(enter_context(self, tempfile.TemporaryDirectory()))
+        enter_context(self, patch("litsearch.access_transport._ARXIV_NEXT", {}))
 
     def test_must_choose_either_public_numbers_or_a_title_query(self):
         output = io.StringIO()

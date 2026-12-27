@@ -11,12 +11,13 @@ from litsearch.models import Record
 from litsearch.outputs import write_records_json
 from litsearch.topics import keyword_topic
 from scripts.run_synthetic_demo import network_blocked
+from tests import enter_context
 
 
 class ReviewLocationTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(network_blocked())
+        self.root = Path(enter_context(self, tempfile.TemporaryDirectory()))
+        enter_context(self, network_blocked())
         self.topic = keyword_topic(["optical"])
         self.records = [
             Record(title=f"Optical measurement {i}", doi=f"10.1234/review-{i}",
