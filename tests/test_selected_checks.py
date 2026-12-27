@@ -321,6 +321,14 @@ class SelectedCheckTests(unittest.TestCase):
         self.assertEqual(read(result.report.parent / "review_ready.json"), [])
         rows = read(result.report.parent / "all_screened_records.json")
         self.assertEqual([r["pmid"] for r in rows if r["identity_status"] == "verified"], ["1002"])
+        with (result.report.parent / "review_queue.csv").open(encoding="utf-8-sig", newline="") as handle:
+            others = [row for row in csv.DictReader(handle) if row["PMID"] != "1002"]
+        self.assertEqual(len(others), 6)
+        for row in others:
+            self.assertIn("查询不在所选批次内", row["核验待查项"])
+            self.assertNotIn("没有可用的本地快照", row["核验待查项"])
+            self.assertIn("核验批次", row["下一步"])
+            self.assertNotIn("联网", row["下一步"])
         page_text = result.report.read_text(encoding="utf8")
         self.assertIn("快照", result.message)
         self.assertIn("引用前", page_text)

@@ -19,7 +19,7 @@ from .core import (CITATION_LABELS, article_number, citation_conflicts, doi_url,
 from .article_ids import IdentifierIssue, check_epmc_ids, valid_pmcid, valid_pmid
 from .author_checks import lead_matches, registry_disagreements, validate_names
 from .jsonio import loads
-from .models import SOURCE_QUARANTINE, AuditEvent, Record
+from .models import OUTSIDE_SNAPSHOT_SCOPE, SOURCE_QUARANTINE, AuditEvent, Record
 from .net import HttpClient, NetworkError, registry_failed
 from .outputs import _atomic_write_text
 from .source_notices import (INCOMPLETE, NON_NOTICE_LINKS, article_link, distinct_links,
@@ -191,7 +191,7 @@ class MetadataStore:
             if outside:
                 self._counts["outside_selection"] += 1
         if outside:
-            raise NetworkError("所选批次不含该查询，身份待核实", category="cache_miss")
+            raise NetworkError(OUTSIDE_SNAPSHOT_SCOPE, category="cache_miss")
         raise NetworkError("没有未过期、校验完整的本地元数据快照，身份保持未核实", category="cache_miss")
 
     def _load(self, url: str, key: str) -> _CachedMetadata:
