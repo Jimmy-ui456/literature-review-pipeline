@@ -170,6 +170,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     visible = []
     group = None
     group_error = ""
+    rejected_edit = False
     answer = None
     labels = {(c.number, pick_pdf): c.reading_hint(pick_pdf)
               for c in catalog.choices for pick_pdf in (False, True)} if reading else {}
@@ -196,7 +197,10 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
     else:
         entry = ttk.Entry(fields, textvariable=term)
         entry.pack(side="left", fill="x", expand=True)
-    ttk.Checkbutton(fields, text="只看已选", variable=only).pack(side="right", padx=(12, 0))
+    # Only a user click can dismiss a rejection with an empty search.
+    # Programmatic picks set both fields and redraw once on term.set("").
+    ttk.Checkbutton(fields, text="只看已选", variable=only,
+                    command=lambda: refresh(switched=True)).pack(side="right", padx=(12, 0))
     missing = tk.BooleanVar(dialog, value=gaps == len(index))
     gap_filter = ttk.Checkbutton(fields, text=f"补查缺摘要 ({gaps})", variable=missing)
     if gaps:
@@ -227,6 +231,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         chosen.difference_update(suggested)
         suggested.clear()
         only.set(False)
+        refresh()
 
     def make_shelf():
         nonlocal answer
@@ -376,9 +381,17 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
         detail.configure(state="disabled")
 
     def validate_edit(value):
+        nonlocal group, group_error, rejected_edit
         # Reject oversized columns before Tk scrolls through the pasted text.
         if len(value) > _GROUP_LENGTH and ("\n" in value or "\r" in value):
-            describe(_GROUP_TOO_LONG + " 本次输入未写入，已保留原选择。", error=True)
+            # Tk may keep the old text or delete a highlighted range first.
+            # Neither the old group nor a newly highlighted row is actionable.
+            rejected_edit = True
+            group = None
+            group_error = _GROUP_TOO_LONG + " 本次输入未写入，已保留原选择。请重新输入，或清空后切换“只看已选”。"
+            visible.clear()
+            listing.delete(0, "end")
+            show()
             return False
         return True
 
@@ -418,9 +431,13 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             supplement.configure(state="normal" if available & (history.missing_pdf - history.other_pdf) else "disabled")
             shelf.configure(state="normal" if histories and not loading else "disabled")
 
-    def refresh(*_, position=0):
-        nonlocal history, group, group_error
+    def refresh(*_, position=0, edited=False, switched=False):
+        nonlocal history, group, group_error, rejected_edit
         text = term.get()
+        if rejected_edit and not (edited or (switched and not text)):
+            show()
+            return
+        rejected_edit = False
         selected_only, show_gaps = only.get(), missing.get()
         subset = None
         if reading:
@@ -486,8 +503,8 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             pdf.set(True)
             summary.configure(text="保留已选，已勾选整批获取 PDF。发送前仍可调整，联网时会重新核对正文和许可。",
                               foreground=_INK)
-        term.set("")
         only.set(True)
+        term.set("")
 
     def toggle(event=None):
         current = listing.curselection()
@@ -504,8 +521,7 @@ def _pick(parent, catalog: selected_checks.Catalog | access_batch.Catalog, *, la
             refresh(position=current[0])
         return "break"
 
-    term.trace_add("write", refresh)
-    only.trace_add("write", refresh)
+    term.trace_add("write", lambda *_: refresh(edited=True))
     missing.trace_add("write", refresh)
     if reading:
         pdf.trace_add("write", lambda *_: refresh(position=(listing.curselection() or [0])[0]))

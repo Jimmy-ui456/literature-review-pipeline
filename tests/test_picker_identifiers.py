@@ -71,15 +71,20 @@ class IdentifierPicks(unittest.TestCase):
 
         def interact(_):
             buttons = {v.kwargs.get("text"): v.kwargs["command"] for v in tk.ttk.Button.call_args_list}
-            checks = {v.kwargs["text"]: v.kwargs["variable"] for v in tk.ttk.Checkbutton.call_args_list}
+            boxes = {v.kwargs["text"]: v.kwargs for v in tk.ttk.Checkbutton.call_args_list}
+            checks = {label: box["variable"] for label, box in boxes.items()}
+
+            def toggle_only():
+                only = checks["只看已选"]
+                only.set(not only.get())
+                if command := boxes["只看已选"].get("command"):
+                    command()
+
+            buttons["只看已选"] = toggle_only
             widget = tk.Entry if sys.platform == "win32" else tk.ttk.Entry
             widget.assert_called_once()
             entry = widget.call_args.kwargs["textvariable"]
-            validate = tk.Toplevel.return_value.register.call_args.args[0]
-            self.assertTrue(validate("X" * 8192))
-            self.assertTrue(validate("X\n" + "X" * 1022))
-            self.assertFalse(validate("X\r" + "X" * 1023))
-            self.assertEqual(entry.get(), "")
+            entry.validate = tk.Toplevel.return_value.register.call_args.args[0]
             exercise(entry, buttons, checks, visible)
             buttons["核对发送内容…"]()
 
@@ -87,6 +92,43 @@ class IdentifierPicks(unittest.TestCase):
         with patch.dict(sys.modules, {"tkinter": tk}), patch.object(ui, "_show_dialog"), \
                 patch.object(ui, "_confirm", side_effect=AssertionError):
             return ui._pick(parent, catalog)
+
+    def test_rejected_edit_cannot_apply_the_previous_group_or_drop_a_pick(self):
+        papers = tuple(paper(i, f"a{i}", str(100 + i)) for i in range(1, 6))
+        checks = tuple(selected_checks.Choice(c.number, c.title, c.year, c.doi, c.pmid, "a" * 64, True)
+                       for c in papers)
+
+        def exercise(entry, buttons, filters, visible):
+            buttons[None]()  # Keep paper 1, then preview papers 2 and 3.
+            prior = "10.5555/a2\n10.5555/a3"
+            entry.set(prior)
+            self.assertEqual(len(visible), 2)
+            self.assertFalse(entry.validate(prior + "\n" + "X" * 1024))
+            self.assertEqual(entry.get(), prior)
+            self.assertFalse(visible)
+            buttons[None]()
+            buttons["只看已选"]()
+            self.assertFalse(visible)
+            entry.set("")
+            self.assertEqual(len(visible), 1)
+            self.assertTrue(entry.validate("X" * 8192))
+            self.assertTrue(entry.validate("X\n" + "X" * 1022))
+            self.assertFalse(entry.validate("X\r" + "X" * 1023))
+            self.assertEqual(entry.get(), "")
+            self.assertFalse(visible)
+            buttons[None]()
+            if "同时获取公开 PDF" in filters:
+                filters["同时获取公开 PDF"].set(False)
+                self.assertFalse(visible)
+            buttons["只看已选"]()
+            self.assertEqual(len(visible), 5)
+            entry.set("pmid:104\ndoi:10.5555/a5")
+            buttons[None]()
+
+        for catalog in (selected_checks.Catalog(Mock(), "0" * 64, checks),
+                        access_batch.Catalog(Path("screen"), "0" * 64, papers, 0)):
+            with self.subTest(catalog=type(catalog)):
+                self.assertEqual([c.number for c in self.pick(catalog, exercise).choices], [1, 4, 5])
 
     def test_paste_waits_for_action_and_keeps_picks_across_filters(self):
         rows = tuple(selected_checks.Choice(i, f"Paper {i}", "2026", f"10.5555/t{i}", str(1230 + i),
@@ -103,12 +145,12 @@ class IdentifierPicks(unittest.TestCase):
             buttons[None]()
             self.assertEqual(len(visible), 3)
             self.assertTrue(checks["只看已选"].get())
-            checks["只看已选"].set(False)
+            buttons["只看已选"]()
             checks["补查缺摘要 (2)"].set(True)
             entry.set("10.5555/t7\n10.5555/t6")
             buttons[None]()
             self.assertEqual(len(visible), 5)
-            checks["只看已选"].set(False)
+            buttons["只看已选"]()
             checks["补查缺摘要 (2)"].set(False)
             entry.set("10.5555/t4\n10.5555/t5")
             self.assertFalse(visible)  # Limit includes choices on the other list.
@@ -125,7 +167,9 @@ class IdentifierPicks(unittest.TestCase):
             entry.set("pmid:999\ndoi:10.5555/a")
             self.assertEqual(len(visible), 2)
             self.assertTrue(all("已选" not in row for row in visible))
-            buttons[None]()
+            with patch.object(ui, "_identifier_group", wraps=ui._identifier_group) as match:
+                buttons[None]()
+                self.assertEqual([call.args[0] for call in match.call_args_list], [""])
             self.assertTrue(checks["只看已选"].get())
 
         for platform in ("win32", "linux"):
@@ -145,7 +189,7 @@ class IdentifierPicks(unittest.TestCase):
             self.assertFalse(visible)
             entry.set("PMID:1234\n10.5555/manual")
             self.assertFalse(visible)
-            checks["只看已选"].set(False)
+            buttons["只看已选"]()
             self.assertEqual(len(visible), 2)
             buttons[None]()
             buttons["清除推荐"]()
