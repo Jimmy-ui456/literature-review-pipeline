@@ -174,6 +174,37 @@ class ReportTests(unittest.TestCase):
             with (out / "reading_leads.csv").open(encoding="utf-8-sig", newline="") as src:
                 return page.split('id="reading">')[1].split("</section>")[0], list(csv.DictReader(src))
 
+    def test_extra_cautions_outside_the_preview_point_to_the_original_reading_list(self):
+        visible = [pointer(n, "metadata_conflict") for n in (12, 15, 23, 67, 90)]
+        hidden = pointer(12, "verify", run=2, title="Machine learning hidden source")
+        hidden.caution = "额外提醒 <private>"
+        page, table = self.long_preview(outline()["points"], [hidden, *visible])
+        self.assertEqual(len(table), 6)
+        self.assertEqual((table[5]["来源组"], table[5]["总表序号"], table[5]["候选序号"]), ("2", "12", "11"))
+        self.assertIn(hidden.caution, table[5]["按问题核对"])
+        self.assertIn("预览外有 1 条线索带额外风险提示", page)
+        self.assertIn('href="reading_leads.csv">打开完整线索表</a>', page)
+        self.assertIn("按原顺序查看 L6 的“按问题核对”列", page)
+        self.assertIn("L1 是完整线索表的第一条数据，表头不计", page)
+        self.assertEqual(page.count("<li>"), 5)
+        self.assertNotIn(hidden.title, page)
+        self.assertNotIn("private", page)
+
+    def test_extra_caution_count_excludes_previewed_rows_and_bounds_the_list(self):
+        rows = [pointer(n, "verify") for n in range(90, 105)]
+        for row in rows:
+            row.caution = "另有警示"
+        page, table = self.long_preview(outline()["points"], rows[::-1])
+        self.assertEqual([int(row["总表序号"]) for row in table], list(range(90, 105)))
+        self.assertIn("预览外有 10 条线索带额外风险提示", page)
+        self.assertIn("按原顺序查看 L6、L7、L8、L9、L10、L11、L12、L13 的", page)
+        self.assertIn("这里只列出前 8 条", page)
+        self.assertNotIn("L14", page)
+        self.assertEqual(page.count("另有警示"), 5)
+        self.assertNotIn("额外风险提示", self.long_preview(outline()["points"], rows[:5])[0])
+        other = [pointer(n, "metadata_conflict") for n in range(2, 9)]
+        self.assertNotIn("额外风险提示", self.long_preview(outline()["points"], other)[0])
+
     def test_long_preview_keeps_holds_and_points_to_the_question_requiring_the_doi(self):
         points = [dict(id=f"p{i}", section="验证", question="测试集？", terms=["machine learning"], pdf=True)
                   for i in range(1, 10)]
