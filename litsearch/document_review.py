@@ -214,6 +214,17 @@ def _tilted_layout(table: dict) -> bool:
             or "layout_rotation_degrees_ccw" in table.get("rule_evidence", {}))
 
 
+def _held_table_note(table: dict, default: str) -> str:
+    reason = table.get("failure_reason")
+    at = table.get("overflow")
+    if (reason == "jats_rowspan_overflow" and isinstance(at, list) and len(at) == 4
+            and all(type(value) is int and value > 0 for value in at)):
+        row, cell, span, rows = at
+        if row <= rows < row + span - 1:
+            return f"跨行超出，跳过整表。XML共{rows}行，第{row}行第{cell}格跨{span}行"
+    return _LAYOUT_NOTES.get(reason, default) + "，请查看原文"
+
+
 def _page_overview(report: dict) -> Iterator[tuple[str, str, bool]]:
     """Summarize only attempted pages. Don't copy raw exception details or local paths."""
     if "jats" in report:
@@ -221,8 +232,7 @@ def _page_overview(report: dict) -> Iterator[tuple[str, str, bool]]:
             label = table.get("source_label") or "未标表号"
             name = f"{label} · {table['id']}"
             if not table["cells"]:
-                note = _LAYOUT_NOTES.get(table.get("failure_reason"), _LAYOUT_NOTES["jats_no_grid"])
-                yield name, note + "，请查看原文。", True
+                yield name, _held_table_note(table, _LAYOUT_NOTES["jats_no_grid"]) + "。", True
                 continue
             grid = table["grid"]
             missing = sum(row.count(None) for row in grid)
@@ -425,9 +435,9 @@ def _review_rows(report: dict) -> Iterator[tuple]:
             layer = "JATS XML"
             key = (table.get("source_label") or "未标表号", table["id"])
         if table["status"] == "untrusted":
-            note = _LAYOUT_NOTES.get(table.get("failure_reason"), "表格结构不可靠")
+            note = _held_table_note(table, "表格结构不可靠")
             location = ", ".join(f"{v:.2f}" for v in table.get("bbox") or ())
-            yield ("回查版面", *key, None, None, None, note + "，请查看原文", None, None, layer,
+            yield ("回查版面", *key, None, None, None, note, None, None, layer,
                    None, None, location)
             continue
         contextual = table.get("layout_evidence") in _CONTEXT
