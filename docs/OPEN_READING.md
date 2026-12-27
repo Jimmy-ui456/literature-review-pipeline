@@ -164,6 +164,20 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha
 
 仅支持 UTF-8 的单篇 JATS 文章和阅读文本，每个文件最多 12 MB。程序核对文首 DOI，检查题名是否缺失、重复或带出版变动提示。含版本号的 PMC 原件按首版核对。命中后仍需核对文献类型、原句、条件、单位和引用对象。没有命中也不能据此排除文献。
 
+## 在原图表旁找说明文字
+
+如果 PDF 中的读数可能来自图注或表题，先在对应出版 XML 中查找附近有辨识度的短语。可以一次查多个片段。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --caption "test set" --caption "shaded area" --preview-columns
+```
+
+用 `object_path` 从原件的 `article` 元素找到图或表，用 `xml_path` 回到命中的文字。路径中同名标签从 1 开始计数。`label` 是可直接读取的简短图号或表号。标识缺失时 `object_id` 为空。文中有重复标识时也留空，并标明 `object_id_ambiguous`。请核对 DOI 和 `source_sha256`，重查时可用 `--source-sha256` 指定同一份 XML 的完整校验值。
+
+- 只查正文区域内 `fig` 和 `table-wrap` 直属 `caption` 的直接文字、标题、段落、列表和块引文。每个命中的文字块计一次，多个位置都保留，按 `more` 和 `--offset` 翻页。正文用 `--find` 另查，不能把说明路径当作正文编号或 `reading.txt` 行号。
+- 每次 1 至 16 个片段，每个最多 200 个字符。忽略大小写，合并连续空白。不会跨标题、段落、公式、引用和上下标拼词。`--preview-columns` 可查看词在预览中的列号，空值表示未完整显示。
+- 不读取图像、表格单元格、脚注或补充材料。请回到原图表核对图例、对象、条件、误差范围、完整读数和单位。没有命中也要留意换行断词和正文之外的图表。结果只用于定位，仍需人工复核。
+
 ## 另查 arXiv 作者稿
 
 没有正式版 DOI 时，可以先查作者稿。输入 `federated learning`，点击窗口上方的“查 arXiv”。按题名检索时只向 [arXiv 官方接口](https://info.arxiv.org/help/api/user-manual.html) 发送题名短语。每词查一页，每页 20 或 50 条。查询结果保存在单独的 `arxiv-…` 文件夹中。
