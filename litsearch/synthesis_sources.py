@@ -95,6 +95,8 @@ class Lead:
 class Catalog:
     claims: dict[str, Claim] = field(default_factory=dict)
     runs: list[dict] = field(default_factory=list)
+    # Display only. The runs above are part of the saved draft's version.
+    partial_runs: set[int] = field(default_factory=set, init=False)
     topics: list[Topic] = field(default_factory=list)
     leads: list[Lead] = field(default_factory=list)
 
@@ -315,6 +317,9 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *, 
             "screened_sha256": manifest["record_files_sha256"]["all_screened_records.json"],
             "retained_sha256": manifest["record_files_sha256"]["literature_records.json"]}
     catalog.runs.append(info)
+    source_info = manifest.get("input")
+    if isinstance(source_info, dict) and source_info.get("status") == "partial":
+        catalog.partial_runs.add(n)
     catalog.topics.append(topic)
     return items
 
