@@ -69,6 +69,8 @@ class OfflineReviewTests(unittest.TestCase):
         self.assertEqual(html.count(b'id="findTable"'), 1)
         self.assertEqual(html.count(b'id="find"'), 1)
         self.assertIn(b"#xmlGrid button", html)
+        self.assertIn(b'id="xmlPanel"', html)
+        self.assertEqual(html.count(b'id="detailPanel"'), 0)
         self.assertNotIn(b"#refGrid table", html)
         self.assertNotIn(b"@VIEW_CSS@", html)
 
@@ -77,6 +79,8 @@ class OfflineReviewTests(unittest.TestCase):
         html = review_html(report, raw, ".png", 1_000_000, 1_000_000)
         self.assertIn(b"#canvas.full", html)
         self.assertIn(b"#refGrid table", html)
+        self.assertIn(b'id="detailPanel"', html)
+        self.assertEqual(html.count(b'id="xmlPanel"'), 0)
         for absent in (b'id="findTable"', b'id="lookup"', b"#xmlGrid button", b"@VIEW_CSS@"):
             self.assertNotIn(absent, html)
 

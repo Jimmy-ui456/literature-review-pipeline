@@ -439,6 +439,25 @@ class TableCrosscheckTests(unittest.TestCase):
             summary = self.parse(DocumentBytes(make_pdf([printed]), ".pdf"))["xml_comparison"]
         self.assertEqual((summary["different"], summary["spacing"], summary["same_text"]), (2, 1, 5))
 
+    @unittest.skipUnless(importlib.util.find_spec("pypdfium2"), "Review extras")
+    def test_review_offers_spacing_and_unresolved_cells_separately_from_text_differences(self):
+        from litsearch.table_viewer import review_html
+
+        self.source(ROWS.replace("Amber", "Amber 1").replace("3<sup>2</sup>", ""))
+        with patch(f"{__name__}.VALUES", (VALUES[0], ("Amber1", "0.935"), *VALUES[2:])):
+            pdf = DocumentBytes(make_pdf([printed]), ".pdf")
+        doc = self.parse(pdf)
+        page = review_html(doc, pdf.raw, ".pdf", 10_000_000, 5_000_000)
+        data = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>', page, re.S)[1])
+        cells = data["groups"][0]["cells"]
+        self.assertEqual([(c["r"], c["c"], c["xml"]["status"]) for c in cells if c["xml"]["status"] != "same_text"],
+                         [(2, 1, "spacing"), (3, 2, "unresolved"), (4, 2, "different")])
+        self.assertEqual([(c["value"], c["xml"]["text"]) for c in cells if c["xml"]["status"] != "same_text"],
+                         [("Amber1", "Amber 1"), ("3", ""), ("12", "1 2")])
+        self.assertEqual(page.count(b'id="xmlNotes"'), 1)
+        self.assertEqual(page.count(b'id="xmlDiff"'), 1)
+        self.assertEqual(doc["science_approval"], "none")
+
     def test_viewer_can_put_likely_readings_first_without_relabelling_the_difference(self):
         from litsearch.table_viewer import _xml_preview
 

@@ -386,7 +386,9 @@ def review_html(report: dict, raw: bytes, suffix: str, max_pixels: int, budget: 
     signature = base64.b64encode(hashlib.sha256(script).digest())
     # Keep the fixed parts in UTF-8 and check the exact byte cost before joining.
     pieces = (_BEFORE_SIGNATURE, signature, _BEFORE_VIEW_CSS, _XML_CSS if xml else _IMAGE_CSS,
-              _BEFORE_LOOKUP, _LOOKUP if xml else b"", _BEFORE_DATA, payload,
+              _BEFORE_LOOKUP, _LOOKUP if xml else b"", _BEFORE_GRID,
+              _XML_PANEL if xml else b"", _VIEWPORT, b"" if xml or markup else _DETAIL_PANEL,
+              _BEFORE_DATA, payload,
               b"</script><script>", script, b"</script></body></html>\n")
     if sum(map(len, pieces)) > budget:
         raise ValueError("Combined JSON and review HTML exceed max_output_bytes; select fewer pages")
@@ -500,26 +502,35 @@ _BEFORE_LOOKUP = """
 <noscript>启用本地脚本后可逐格查看，或打开同目录的 document.json。</noscript>
 <section id="review" hidden>
 <nav aria-label="筛选和翻页"><div class="buttons" id="filters">
-<button id="xmlDiff" hidden title="只看 PDF 与 XML 文字不同的格子，疑似数值优先">XML 差异<b></b></button>
-<button id="ocrDiff" hidden title="只看两次 OCR 对齐后读数不同的格子，疑似数值优先">OCR 差异<b></b></button>
-<button id="focus" hidden title="全部提示中先检查的读数、单位和位置问题">重点提示<b></b></button>
-<button id="flag" title="两次识别中所有需要核对的格子，包含重点提示">全部提示<b></b></button><button id="all">全部首读<b></b></button>
+<button id="xmlDiff" hidden title="PDF 与 XML 文字不同，疑似数值优先">XML 差异<b></b></button>
+<button id="xmlNotes" hidden title="对照 XML 查空格差异、标注、空白或未读出内容">空格与标注<b></b></button>
+<button id="ocrDiff" hidden title="对齐后读数不同，疑似数值优先">OCR 差异<b></b></button>
+<button id="focus" hidden title="优先核对读数、单位和位置">重点提示<b></b></button>
+<button id="flag" title="所有待核对格子，含重点提示">全部提示<b></b></button><button id="all">全部首读<b></b></button>
 <button id="extra">复查未对齐<b></b></button><button id="areas" hidden>未拆格原表<b></b></button></div>
 <div class="buttons"><button id="prev">上一格</button><span id="idx" aria-live="polite"></span><button id="next">下一格</button></div></nav>
 <p class="note" id="focusNote" hidden>这里只列出部分提示。核对完请返回“全部提示”，其余读数也需对照原文。</p>
 """.encode()
 
-_BEFORE_DATA = """<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
+_BEFORE_GRID = """<div class="rail"><select id="groups" aria-label="跳到指定页和表格"></select><small id="address"></small></div>
 <section class="work" id="work"><article class="panel"><div class="bar"><h2 id="paper">原图对照</h2><button id="zoom">查看原尺寸</button></div>
-<div id="xmlPanel" hidden><p class="raw" id="xmlCaption"></p>
+""".encode()
+
+_XML_PANEL = """<div id="xmlPanel" hidden><p class="raw" id="xmlCaption"></p>
 <div id="xmlGrid" role="region" aria-label="全文表格，可滚动和点选" tabindex="0"></div>
 <p class="raw" id="xmlFoot"></p></div>
-<div id="viewport"><div id="canvas"><img id="scan" alt="原表局部，可点选带定位信息的单元格"><span id="gaps" aria-hidden="true"></span><i id="mark" hidden></i></div>
+""".encode()
+
+_VIEWPORT = """<div id="viewport"><div id="canvas"><img id="scan" alt="原表局部，可点选带定位信息的单元格"><span id="gaps" aria-hidden="true"></span><i id="mark" hidden></i></div>
 <p id="warning" hidden></p></div><p class="note" id="hint"></p></article>
 <aside class="panel" id="info" aria-live="polite"><div id="place"></div>
-<div id="detailPanel" hidden><p class="label">当前格原图 · 含邻近区域</p>
+""".encode()
+
+_DETAIL_PANEL = """<div id="detailPanel" hidden><p class="label">当前格原图 · 含邻近区域</p>
 <div class="detailFrame"><canvas id="detail" role="img" aria-label="当前格的原图细节"></canvas></div></div>
-<div id="literal"><p class="label" id="source"></p><p id="value" class="raw"></p></div>
+""".encode()
+
+_BEFORE_DATA = """<div id="literal"><p class="label" id="source"></p><p id="value" class="raw"></p></div>
 <div id="paired"><p class="label" id="pairedTitle">对齐的第二次读数</p><p id="other" class="raw"></p></div>
 <div class="reason" id="reason"><p class="label">核对提示</p><p id="notes" class="raw"></p>
 <button hidden id="related"></button></div>
@@ -571,7 +582,7 @@ _SCRIPT_START = r"""
 const el=id=>document.getElementById(id);
 const txt=(id,text)=>{el(id).textContent=text};
 const doc=JSON.parse(el('data').textContent);
-const tabs={focus:[],flag:[],all:[],extra:[],areas:[],xmlDiff:[],ocrDiff:[]};
+const tabs={focus:[],flag:[],all:[],extra:[],areas:[],xmlDiff:[],xmlNotes:[],ocrDiff:[]};
 const blank=v=>v==null || String(v).trim()===''?'（空白）':v;
 let sequence, index, group, current, back, headingBox;
 for (const g of doc.groups){
@@ -581,11 +592,16 @@ for (const g of doc.groups){
   }
 """
 
+# The review queues use every cell. Only heading and row context needs a
+# positional index. Keep the full grid for explicit JATS row headings.
 _GRID_INDEX = r"""  g.keys=new Map();
   for(const [key,value] of Object.entries(g.references||{}))g.keys.set(key,{value});
+  const depth=g.headers?.length||(g.grouped||g.shared?2:1);
   for (const c of g.cells){
-    for(let r=c.r;r<c.r+(c.rows||1);r++){
-      for(let col=c.c;col<c.c+(c.cols||1);col++)g.keys.set(r+','+col,c);
+    if(g.rowHeads || c.r<=depth || c.c<=(g.grouped?2:1)){
+      for(let r=c.r;r<c.r+(c.rows||1);r++){
+        for(let col=c.c;col<c.c+(c.cols||1);col++)g.keys.set(r+','+col,c);
+      }
     }
 """
 
@@ -596,44 +612,37 @@ _HTML_INDEX = r"""  g.firstColumn=[];
     if(c.c===1)g.firstColumn.push(c);
 """
 
+# Priority order puts all focus items first. Avoid a duplicate list if all items qualify.
 _TABS = r"""    const entry={g,c};
     tabs[g.secondary?'extra':'all'].push(entry);
     if(c.notes.length)tabs.flag.push(entry);
-    if(c.xml?.status==='different')tabs.xmlDiff.push(entry);
+    const status=c.xml?.status;
+    if(status==='different')tabs.xmlDiff.push(entry);
+    if(status==='spacing'||status==='unresolved')tabs.xmlNotes.push(entry);
     if(c.ocrDiff)tabs.ocrDiff.push(entry);
   }
 }
 tabs.flag.sort((a,b)=>a.c.order-b.c.order);
 tabs.xmlDiff.sort((a,b)=>Number(!!b.c.xml.number)-Number(!!a.c.xml.number));
 tabs.ocrDiff.sort((a,b)=>Number(b.c.ocrDiff==='number')-Number(a.c.ocrDiff==='number'));
-tabs.focus=tabs.flag.filter(item=>item.c.order<2);
-el('focus').hidden=!tabs.focus.length || tabs.focus.length===tabs.flag.length;
-el('areas').hidden=!tabs.areas.length;
-el('extra').hidden=!tabs.extra.length;
-el('xmlDiff').hidden=!tabs.xmlDiff.length;
-el('ocrDiff').hidden=!tabs.ocrDiff.length;
+const cutoff=tabs.flag.findIndex(({c})=>c.order>=2);
+if(cutoff>0)tabs.focus=tabs.flag.slice(0,cutoff);
+for(const [id,items] of Object.entries(tabs)){
+  const button=el(id);
+  button.hidden=!items.length && id!=='flag' && id!=='all';
+  button.disabled=!items.length;
+  button.querySelector('b').textContent=items.length;
+  button.onclick=()=>filter(id);
+}
 const buttons=el('filters').querySelectorAll('button:not([hidden])');
 el('filters').classList.toggle('even',buttons.length===2 || buttons.length===4);
-if(buttons.length===5)buttons[4].classList.add('wide');
-for (const [id,items] of Object.entries(tabs)){
-  el(id).querySelector('b').textContent=items.length;
-  el(id).disabled=!items.length;
-  el(id).onclick=()=>filter(id);
-}
+if(buttons.length===5 || buttons.length===8)buttons[buttons.length-1].classList.add('wide');
 txt('summary',doc.page_count+' 页  ·  首读 '+tabs.all.length+' 格'+(doc.comparison?'  ·  '+doc.comparison:'')
   +(tabs.areas.length?'，'+tabs.areas.length+' 处原表未拆格':''));
 txt('hash',doc.sha256);
 if(doc.selection){
   txt('selection',doc.selection);
   el('selection').hidden=false;
-}
-if(doc.xml_comparison){
-  const check=doc.xml_comparison;
-  const numbers=tabs.xmlDiff.filter(item=>item.c.xml.number).length;
-  const priority=numbers?'“XML 差异”中先看 '+numbers+' 格疑似数值，文字不同也可能只是排版差异。':'';
-  txt('articleTitle',check.message+priority+' 本地 DOI '+check.doi+'。保留两份读数，未替换或批准。');
-  el('articleTitle').hidden=false;
-  if(check.skipped.length || !check.matched_tables)el('more').open=true;
 }
 if(doc.partial){
   txt('status','部分结果 · 请核对原页');
@@ -646,7 +655,7 @@ for(const [name,note,issue] of doc.pages){
   el('pages').append(p);
 }
 function markDifference(left,right){
-  // Count code points, not UTF-16 halves. Keep the literal text intact for copying.
+  // Highlight by code point and preserve the literal text.
   const a=Array.from(left),b=Array.from(right),limit=Math.min(a.length,b.length);
   let start=0,end=0;
   while(start<limit && a[start]===b[start])start++;
@@ -659,7 +668,7 @@ function markDifference(left,right){
 }
 function filter(id, focus=null){
   sequence=tabs[id];
-  el('focusNote').hidden=!['focus','ocrDiff','xmlDiff'].includes(id);
+  el('focusNote').hidden=!['focus','ocrDiff','xmlDiff','xmlNotes'].includes(id);
   for(const tab in tabs)el(tab).setAttribute('aria-pressed',String(tab===id));
   el('groups').replaceChildren();
   const seen=new Set();
@@ -702,6 +711,14 @@ function marker(){}
 """
 
 _IMAGE_VIEW = r"""const where=g=>'第 '+g.page+' 页  ·  '+(g.label?g.label+'（待核）  ·  ':'')+g.kind+'  ·  '+g.id;
+if(doc.xml_comparison){
+  const check=doc.xml_comparison;
+  const numbers=tabs.xmlDiff.filter(item=>item.c.xml.number).length;
+  const priority=numbers?'“XML 差异”中先看 '+numbers+' 格疑似数值，文字不同也可能只是排版差异。':'';
+  txt('articleTitle',check.message+priority+' 本地 DOI '+check.doi+'。保留两份读数，未替换或批准。');
+  el('articleTitle').hidden=false;
+  if(check.skipped.length || !check.matched_tables)el('more').open=true;
+}
 function related(g,c){
   const button=el('related');
   button.hidden=true;
@@ -1036,8 +1053,8 @@ _GRID_SELECTION = r"""  txt('prev',g.region?'上一处':'上一格');
   txt('value',blank(c.value));
   el('paired').hidden=!c.xml && c.second==null;
   txt('pairedTitle',c.xml?'同格 XML · '+c.xml.description:'对齐的第二次读数');
-  txt('other',blank(c.xml?c.xml.text:c.second));
   const other=c.xml?c.xml.text:c.second;
+  txt('other',blank(other));
   const marked=(c.xml?.status==='different' || c.ocrDiff) && c.value.trim() && other.trim();
   if(marked)markDifference(c.value,other);
   const hierarchy=g.grouped && c.r>2 && c.c>2;
