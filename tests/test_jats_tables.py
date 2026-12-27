@@ -348,6 +348,57 @@ class ArticleTableTests(unittest.TestCase):
                 self.assertEqual(cell["review_flags"], ["check_jats_content"])
                 self.assertEqual(cell["raw_text"], "")
 
+    def test_isolated_marks_are_visible_only_as_unresolved_source_notation(self):
+        from litsearch.table_crosscheck import _check
+        from litsearch.table_viewer import _groups
+
+        def tex(command):
+            return (r'<inline-formula><tex-math>\documentclass{minimal}\begin{document}$$'
+                    + command + r'$$\end{document}</tex-math></inline-formula>')
+
+        def math(token):
+            return ('<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline">'
+                    '<mrow>' + token + '</mrow></math>')
+
+        sources = [tex(r"\checkmark"), tex(r"\times"), math("<mi>✓</mi>"), math("<mo>×</mo>")]
+        marks = [r"〔TeX \checkmark〕", r"〔TeX \times〕", "〔MathML ✓〕", "〔MathML ×〕"]
+        rows = "<tr>" + "".join(f"<td> {source} </td>" for source in sources) + "</tr>"
+        report = self.parse(article(wrap(rows)))
+        table, = report["tables"]
+        self.assertEqual([c["review_text"] for c in table["cells"]], marks)
+        self.assertEqual([c["value"] for c in next(_groups(report))["cells"]], marks)
+        self.assertIn("jats_content", [issue["layer"] for issue in report["pages"][0]["errors"]])
+        for cell in table["cells"]:
+            self.assertEqual(cell["raw_text"], "")
+            self.assertEqual(cell["review_flags"], ["check_jats_content"])
+            self.assertEqual(cell["status"], "unresolved")
+            self.assertEqual(_check({"raw_text": cell["review_text"]}, cell), "unresolved")
+
+        expression = self.parse(article(wrap("<tr><td>" + tex(r"\times 3") + "</td></tr>")))
+        normal, = expression["tables"][0]["cells"]
+        self.assertEqual(normal["review_text"], "〔TeX × 3〕")
+        self.assertEqual(normal["review_flags"], ["check_jats_tex"])
+        self.assertIn(r"\times 3", normal["raw_text"])
+
+        variants = ["1" + sources[0] + "2", sources[0] + "t", sources[0] + sources[1],
+                    "<bold>" + sources[0] + "</bold>", tex(r"\checkmarkExtra"), tex(r"\input{secret}"),
+                    tex(r"\times \unknown"), tex(r"\times").replace(r"\begin", r"\def\a{b}\begin"),
+                    tex(r"\times").replace("<tex-math>", '<tex-math alttext="other">'),
+                    "1" + sources[2], sources[2] + "3", math("<mi>✓</mi><mi>✓</mi>"),
+                    math("<mi>✓</mi>text"), math("<mi>4</mi>"), math('<mi style="x">✓</mi>'),
+                    sources[3].replace("MathML", "unrelated"), sources[3].replace("<mrow>", "x<mrow>")]
+        bad = self.parse(article(wrap("<tr>" + "".join(f"<td>{s}</td>" for s in variants) + "</tr>")))
+        for cell in bad["tables"][0]["cells"]:
+            self.assertEqual(cell["review_text"], "〔原文含未能展开的内容，请核对原表〕")
+            self.assertEqual(cell["raw_text"], "")
+            self.assertEqual(cell["review_flags"], ["check_jats_content"])
+
+    def test_cells_keep_word_and_line_boundaries_with_or_without_markup(self):
+        row = ("<tr><td> 7 \t mg\n</td><td> A \t B \n\n C\u2028D </td>"
+               "<td><italic> A </italic> B <break/> C <break/> D </td><td> \t </td></tr>")
+        cells = self.parse(article(wrap(row)))["tables"][0]["cells"]
+        self.assertEqual([c["raw_text"] for c in cells], ["7 mg", "A B\nC\nD", "A B\nC\nD", ""])
+
     def test_hidden_references_cannot_join_numbers_across_nested_inline_tags(self):
         ref = '<xref ref-type="bibr" rid="r3"/>'
         fragments = ['3' + ref + '.4', '3<bold>' + ref + '</bold><italic>4</italic>',
