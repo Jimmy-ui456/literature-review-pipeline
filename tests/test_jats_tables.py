@@ -512,6 +512,55 @@ class ArticleTableTests(unittest.TestCase):
             html = b'<table><tr><td rowspan="2">A</td></tr></table><table><tr><td>OK</td></tr></table>'
             parse_document(DocumentBytes(html, ".html"), Options())
 
+    def test_overflow_location_counts_source_cells_not_expanded_columns(self):
+        from litsearch.document_parse import _report_bytes, _report_json
+        from litsearch.document_review import _page_overview, _review_rows
+
+        bad = ('<thead><tr><th colspan="5">Header</th></tr></thead>'
+               '<tbody><tr><td rowspan="2">A</td><td colspan="4">B</td></tr>'
+               '<tr><td colspan="2">C</td><td rowspan="3">PRIVATE</td><td rowspan="5">Other</td></tr>'
+               '<tr><td>Last</td></tr></tbody>')
+        doc = article(wrap(ROWS) + wrap(bad, name="outside", label="表 17"))
+        buf = io.BytesIO()
+        result = parse_document(DocumentBytes(doc, ".xml"), Options(), html_review=buf)
+        ok, held = result["tables"]
+        self.assertNotIn("overflow", ok)
+        self.assertEqual(held["overflow"], [3, 2, 3, 4])
+        self.assertEqual((held["status"], held["cells"], held["grid"]), ("untrusted", [], []))
+        overview = list(_page_overview(result))[-1]
+        row, = [entry for entry in _review_rows(result) if entry[2] == held["id"]]
+        self.assertIn("表 17", overview[0])
+        self.assertTrue(overview[2])
+        self.assertEqual(row[3:6], (None, None, None))
+        data = json.loads(re.search(rb'<script type="application/json" id="data">(.*?)</script>', buf.getvalue(), re.S)[1])
+        for note in (row[6], overview[1], data["pages"][-1][1]):
+            self.assertIn("第3行第2格跨3行", note)
+            self.assertIn("共4行", note)
+            self.assertIn("跳过整表", note)
+        self.assertNotIn("PRIVATE", str(result))
+        self.assertNotIn(b"PRIVATE", buf.getvalue())
+        expected = json.dumps(result, separators=(",", ":"), ensure_ascii=False) + "\n"
+        self.assertEqual("".join(_report_json(result)), expected)
+        size = len(expected.encode())
+        self.assertEqual(_report_bytes(result, size), size)
+        with self.assertRaisesRegex(ParseError, "max_output_bytes"):
+            _report_bytes(result, size - 1)
+        del held["overflow"]
+        generic = list(_page_overview(result))[-1][1]
+        self.assertIn("跨行超出", generic)
+        for invalid in ([3, 2, 1, 4], [3, "PRIVATE", 3, 4], [1, 2], [True, 2, 3, 2]):
+            held["overflow"] = invalid
+            self.assertEqual(list(_page_overview(result))[-1][1], generic)
+
+    def test_overflow_location_for_a_stopped_article_never_includes_rejected_text(self):
+        image = '<table-wrap id="img"><graphic/></table-wrap>'
+        bad = wrap('<tr><td>First</td><td rowspan="2">PRIVATE</td></tr>', name="bad")
+        with self.assertRaisesRegex(ParseError, "beyond explicit rows") as exc:
+            self.parse(article(image + bad))
+        self.assertIn("table-2", str(exc.exception))
+        self.assertIn("row 1 of 1, cell 2, rowspan 2", str(exc.exception))
+        self.assertNotIn("PRIVATE", str(exc.exception))
+
     @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "Excel extra")
     def test_skipped_grid_has_a_specific_workbook_warning_without_rejected_cells(self):
         from openpyxl import load_workbook
@@ -523,6 +572,7 @@ class ArticleTableTests(unittest.TestCase):
         self.addCleanup(book.close)
         rows = list(book["逐格复核"].values)
         self.assertIn("跨行超出", str(rows))
+        self.assertIn("第1行第1格跨2行", str(rows))
         self.assertIn("表 2", str(rows))
         self.assertNotIn("BAD-VALUE", str(rows))
         self.assertIn("Two", str(rows))

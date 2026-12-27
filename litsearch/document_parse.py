@@ -65,6 +65,12 @@ class ParseError(ValueError):
 class _RowspanOverflow(ParseError):
     """A cell in the last row group extends beyond the end of this table."""
 
+    def __init__(self, table_id: str, row: int, cell: int, span: int, rows: int):
+        super().__init__(f"JATS rowspan extends beyond explicit rows "
+                         f"({table_id}, XML row {row} of {rows}, cell {cell}, rowspan {span})")
+        # Keep only the four source counts, never the cell or a partial grid.
+        self.location = [row, cell, span, rows]
+
 
 class _LanguageLoadError(ParseError):
     def __init__(self, missing: list[str]):
@@ -322,10 +328,16 @@ def _expand_explicit_grid(table: dict, rows: list[list[dict]], row_groups: list[
     for r, row in enumerate(rows):
         _check(deadline)
         for cell in row:
-            last_row = r + cell["rowspan"] - 1
+            span = cell["rowspan"]
+            if span == 1:
+                continue
+            last_row = r + span - 1
             if last_row >= len(rows):
-                error = _RowspanOverflow if markup == "JATS" and row_groups[r] == row_groups[-1] else ParseError
-                raise error(f"{markup} rowspan extends beyond explicit rows")
+                if markup == "JATS" and row_groups[r] == row_groups[-1]:
+                    # Source order only. There is no trustworthy expanded column here.
+                    ordinal = next(i for i, item in enumerate(row, 1) if item is cell)
+                    raise _RowspanOverflow(table["id"], r + 1, ordinal, span, len(rows))
+                raise ParseError(f"{markup} rowspan extends beyond explicit rows")
             if row_groups[last_row] != row_groups[r]:
                 raise ParseError(f"{markup} rowspan crosses a row group")
     occupied: dict[tuple[int, int], str] = {}
@@ -2428,8 +2440,13 @@ def _report_json(report: dict):
         if isinstance(value, dict) and key in {"", "native", "ocr"}:
             yield "{"
             for i, (name, item) in enumerate(value.items()):
-                yield ("," if i else "") + encode(name) + ":"
-                yield from chunks(item, name)
+                prefix = ("," if i else "") + encode(name) + ":"
+                # Withheld tables keep their empty grids and cell lists.
+                if isinstance(item, list) and not item:
+                    yield prefix + "[]"
+                else:
+                    yield prefix
+                    yield from chunks(item, name)
             yield "}"
         elif isinstance(value, list) and key in {"pages", "tables", "table_candidates", "cells"}:
             yield "["
@@ -2509,6 +2526,7 @@ def _article_tables(report, raw, opts, deadline, *, isolate_overflow=False):
     report["jats"] = info
     report["limitations"].append("JATS document order only. No PDF page or verified bibliographic identity is inferred.")
     issues = []
+    first_overflow = None
     total = 0
     for number, (fields, rows, groups) in enumerate(tables, 1):
         table = _table(f"table-{number}", 1, "jats_explicit_spans")
@@ -2520,8 +2538,9 @@ def _article_tables(report, raw, opts, deadline, *, isolate_overflow=False):
                 # Span checks run before any cell is emitted. Never truncate or invent rows.
                 if not isolate_overflow:
                     raise
-                table.update(status="untrusted", failure_reason="jats_rowspan_overflow")
-                issues.append({"layer": "jats_rowspan_overflow", "table": table["id"], "error": str(exc)})
+                first_overflow = first_overflow or str(exc)
+                table.update(status="untrusted", failure_reason="jats_rowspan_overflow", overflow=exc.location)
+                issues.append({"layer": "jats_rowspan_overflow", "table": table["id"], "error": "Span overflow"})
                 report["tables"].append(table)
                 continue
             if total > opts.max_cells:
@@ -2538,8 +2557,8 @@ def _article_tables(report, raw, opts, deadline, *, isolate_overflow=False):
         else:
             issues.append({"layer": "jats_no_grid", "table": table["id"], "error": "No explicit table in wrapper"})
         report["tables"].append(table)
-    if not total and any(issue["layer"] == "jats_rowspan_overflow" for issue in issues):
-        raise ParseError("JATS rowspan extends beyond explicit rows")
+    if not total and first_overflow:
+        raise ParseError(first_overflow)
     report["pages"] = [{"page": 1, "status": "partial" if issues else "extracted_pending_review",
                         "native": {"engine": "jats_table_wrap", "text": info["title"]}, "ocr": None,
                         "errors": issues}]
