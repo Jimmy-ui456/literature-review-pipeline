@@ -32,7 +32,7 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
         assert.notEqual(i, -1)
         this.children.splice(i, 0, item)
       },
-      replaceChildren() { this.children = [] },
+      replaceChildren(...items) { this.children = items },
     }
   }
   const elements = new Map()
@@ -40,6 +40,12 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
     if (!elements.has(id)) elements.set(id, { id, ...element() })
     return elements.get(id)
   }
+  const menu = get('point')
+  menu.add = option => menu.children.push(option)
+  Object.defineProperties(menu, {
+    options: { get: () => menu.children },
+    selectedIndex: { get: () => menu.options.findIndex(option => option.value === menu.value) },
+  })
   get('data').textContent = JSON.stringify({
     outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested,
   })
@@ -52,7 +58,8 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
       getElementById: get, querySelectorAll: () => buttons,
       createElement: element,
     },
-    window: { CSS: css, addEventListener() {} }, Option: class {}, confirm: () => true,
+    window: { CSS: css, addEventListener() {} }, confirm: () => true,
+    Option: class { constructor(text, value) { this.text = text; this.value = value } },
     Blob, URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:download' } }, setTimeout() {},
   })
   return {
@@ -123,6 +130,55 @@ test('Enter in the live filter never submits a draft or interferes with composit
   const [question] = await e.download()
   assert.equal(question.question, '保留手改的问题')
   assert.deepEqual(question.claims, [])
+})
+
+test('the question menu reflects live wording without rebuilding unchanged options', async () => {
+  const e = editor(['first', 'other', 'last'], ['other'])
+  e.open('first')
+  const menu = e.get('point'), [first, other, last] = menu.options
+  e.typeQuestion('如何评估 <测试集>？')
+  assert.equal(first.text, '1 · 验证 · 如何评估 <测试集>？')
+  const section = e.get('section')
+  section.value = '外部验证'
+  e.get('fields').oninput({ target: section })
+  assert.equal(first.text, '1 · 外部验证 · 如何评估 <测试集>？')
+  menu.value = 'other'
+  menu.onchange()
+  assert.equal(e.get('fields').disabled, true)
+  assert.equal(menu.options[0], first)
+  assert.equal(menu.options[1], other)
+  e.open('last')
+  assert.equal(menu.options[2], last)
+  assert.equal(e.get('fields').disabled, false)
+  const points = await e.download()
+  assert.deepEqual(points.map(p => p.id), ['first', 'other', 'last'])
+  assert.equal(points[0].question, '如何评估 <测试集>？')
+  assert.equal(points[1].section, '验证')
+})
+
+test('menu positions and labels track insert, reorder and removal by question ID', async () => {
+  const e = editor(['q1', 'q3'])
+  e.open('q1')
+  const menu = e.get('point')
+  const check = async () => {
+    const points = await e.download()
+    assert.deepEqual(menu.options.map(o => o.value), points.map(p => p.id))
+    assert.deepEqual(menu.options.map(o => o.text), points.map((p, i) => (i + 1) + ' · ' + p.section + ' · ' + p.question))
+  }
+  e.get('add').onclick()
+  const fresh = menu.value
+  assert.notEqual(fresh, 'q3')
+  e.typeQuestion('新增问题')
+  await check()
+  for (const key of ['down', 'up', 'up']) {
+    e.get(key).onclick()
+    assert.equal(menu.value, fresh)
+    await check()
+  }
+  e.get('remove').onclick()
+  assert.equal(menu.value, 'q1')
+  assert.equal(menu.options.length, 2)
+  await check()
 })
 
 test('a new question does not inherit a removed question’s revision key', async () => {
