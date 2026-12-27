@@ -390,10 +390,10 @@ def write_run_audit(
 
 def _write_csv(path: Path, rows: Iterable[dict[str, Any]], fieldnames: list[str]) -> None:
     with _atomic_text_writer(path, encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
+        writer = csv.writer(handle)
+        writer.writerow(fieldnames)
         for row in rows:
-            writer.writerow({key: excel_safe(value) for key, value in row.items()})
+            writer.writerow([excel_safe(row[key]) if key in row else "" for key in fieldnames])
 
 
 def year_volume_issue(record: Record) -> str:
