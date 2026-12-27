@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import cache, cached_property
 from html.parser import HTMLParser
+from itertools import islice
 from pathlib import Path
 from statistics import median
 from typing import Any, Iterator
@@ -389,13 +390,21 @@ class _TablesHTML(HTMLParser):
         self.total_cells = 0
         self.total_grid_cells = 0
         self.structure: list[str] = []
-        self.line_offsets = [0]
-        for match in re.finditer("\n", source):
-            self.line_offsets.append(match.end())
+        self._newlines: Iterator[re.Match[str]] | None = None
+        self._source_line = 1
+        self._line_start = 0
 
     def _offset(self) -> int:
+        # HTMLParser visits tags in source order and counts only LF as a line break.
         line, column = self.getpos()
-        return self.line_offsets[line - 1] + column
+        if line != self._source_line:
+            if self._newlines is None:
+                self._newlines = re.finditer("\n", self.source)
+            skip = line - self._source_line - 1
+            breaks = islice(self._newlines, skip, None) if skip else self._newlines
+            self._line_start = next(breaks).end()
+            self._source_line = line
+        return self._line_start + column
 
     def _span(self, attrs: dict, name: str) -> int:
         raw = attrs.get(name, "1")
@@ -433,7 +442,7 @@ class _TablesHTML(HTMLParser):
             self.after = []
             self.current = _table(f"table-{len(self.tables) + 1}", 1, "html_explicit_spans")
             self.current["source_start"] = self._offset()
-            self.current["source_line"] = self.getpos()[0]
+            self.current["source_line"] = self._source_line
             self.rows = []
             self.row_groups = []
             self.row_group = 0
@@ -459,10 +468,11 @@ class _TablesHTML(HTMLParser):
                 if self.row is None or self.cell is not None:
                     raise ParseError("HTML cell outside row or unclosed cell")
                 attributes = dict(attrs)
+                start = self._offset()
                 self.cell = {"raw_text": "", "rowspan": self._span(attributes, "rowspan"),
                              "colspan": self._span(attributes, "colspan"), "kind": tag,
-                             "section": self.section, "source_line": self.getpos()[0],
-                             "source_start": self._offset(), "attributes": attributes}
+                             "section": self.section, "source_line": self._source_line,
+                             "source_start": start, "attributes": attributes}
                 self.row.append(self.cell)
                 self.total_cells += 1
                 if self.total_cells > self.opts.max_cells:
@@ -2703,6 +2713,7 @@ def parse_document(path: Path | str | DocumentBytes, options: Options | None = N
             "engine": "stdlib_html", "text": text, "source_html": html,
             "text_reconstruction": "Decoded HTML text with explicit br/block/table boundaries as newlines; source_html retained"}, "ocr": None}]
         report["tables"] = parser.tables
+        del parser  # Drop text fragments before source verification and rendering.
         if opts.ocr != "off":
             report["limitations"].append("OCR applies only to PDF/images; HTML linked images are not fetched")
     elif suffix == ".pdf":
