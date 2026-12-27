@@ -13,7 +13,7 @@ from .claim_checks import ISSUE_TEXT, check_record_quantities, claim_id
 from .core import PAGE_MARKER_RE, find_terms, key_for, keyword_hits, known_locator, record_fingerprint, split_sentences
 from .jsonio import loads, read_bounded
 from .models import Record
-from .outputs import _atomic_write_text, _md_text, _write_csv, _write_json_array
+from .outputs import _atomic_text_writer, _atomic_write_text, _md_text, _write_csv, _write_json_array
 from .quantities import QuantitySignal, classify_quantity_signal, quantity_candidates, readings
 from .topics import KeywordTopic, Topic
 
@@ -599,6 +599,66 @@ def _review_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+# Only the separate reader file uses this order. The original cards also appear
+# in checksummed record snapshots and in the evidence attached to approved claims.
+_READER_FIELDS = (
+    "id", "source_kind", "eligible", "warning", "quote",
+    "section", "page_hint", "pages", "start", "end", "target_mentions", "quantity_candidates",
+    "extractor_version", "reference_sha256", "source_text_sha256", "pdf_sha256", "material_dependencies",
+)
+_READER_KEYS = frozenset(_READER_FIELDS)
+_READER_LABELS = tuple((key, "        " + json.dumps(key) + ": ") for key in _READER_FIELDS)
+
+
+def _write_card_reader(path: Path, records: list[Record]) -> None:
+    # Keep the original bytes for mixed, extended or legacy schemas. Never
+    # project a card onto a smaller set of fields.
+    def standard(cards: list[dict]) -> bool:
+        return type(cards) is list and all(type(card) is dict and card.keys() == _READER_KEYS for card in cards)
+
+    if not all(standard(rec.evidence) for rec in records):
+        _write_json_array(path, (
+            {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence}
+            for rec in records
+        ))
+        return
+
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
+
+    def item(value: object) -> str:
+        # Integer offsets and long sequences of page numbers are common.
+        return str(value) if type(value) is int else encode(value)
+
+    def field(value: object) -> str:
+        if value is None:
+            return "null"
+        if type(value) is list:
+            if not value:
+                return "[]"
+            if len(value) > 1:
+                return "[\n          " + ",\n          ".join(map(item, value)) + "\n        ]"
+        return item(value)
+
+    # A single record can contain thousands of cards. Retain only one
+    # formatted card and give each of its readings and dependencies a line.
+    with _atomic_text_writer(path) as handle:
+        handle.write("[")
+        for index, rec in enumerate(records):
+            handle.write(",\n" if index else "\n")
+            handle.write(f'  {{\n    "record_key": {encode(key_for(rec))},\n'
+                         f'    "record_hash": {encode(record_fingerprint(rec))},\n    "cards": [')
+            for number, card in enumerate(rec.evidence):
+                if number:
+                    handle.write(",")
+                handle.write("\n      {\n")
+                handle.write(",\n".join(label + field(card[key]) for key, label in _READER_LABELS))
+                handle.write("\n      }")
+            if rec.evidence:
+                handle.write("\n    ")
+            handle.write("]\n  }")
+        handle.write("\n]" if records else "]")
+
+
 def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, approved: list[dict], *,
                         checks: list[dict] | None = None) -> list[dict]:
     projection = _review_output_projection(approved)
@@ -606,9 +666,7 @@ def write_review_bundle(out_dir: Path, records: list[Record], topic: Topic, appr
     _write_json_array(out_dir / "review_ready.json", projection["approved"])
     rows = checks if checks is not None else (row for item in approved for row in _claim_report(item, "approved"))
     _write_csv(out_dir / "review_claim_checks.csv", rows, _CHECK_FIELDS)
-    _write_json_array(out_dir / "evidence_cards.json", (
-        {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence} for rec in records
-    ))
+    _write_card_reader(out_dir / "evidence_cards.json", records)
     _write_csv(out_dir / "identity_audit.csv", (
         {"title": rec.title, "doi": rec.doi, "pmid": rec.pmid, "identity_status": rec.identity_status,
          "relevance_status": rec.relevance_status, "review_status": rec.review_status,
