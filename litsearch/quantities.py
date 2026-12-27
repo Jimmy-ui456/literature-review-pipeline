@@ -32,7 +32,8 @@ def render_numeric_superscripts(text: str) -> str:
 
 def normalize_scientific_text(text: str) -> str:
     """NFKC otherwise turns 10² into 102 and 1½ into 11⁄2."""
-    if text.isascii():
+    # All protected runs contain a compatibility character that NFKC would change.
+    if text.isascii() or unicodedata.is_normalized("NFKC", text):
         return text
     if not _PROTECTED.search(text):
         return unicodedata.normalize("NFKC", text)
