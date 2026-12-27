@@ -115,6 +115,16 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha
 - `preview` 是定位预览。引用、上下标和公式单独标记，不跨标记拼接检索。只在公式中出现的值、表格、图注、脚注和补充材料请另查原件。`references` 列出整个段落片段的交叉引用，最多 64 个。即使 `references_complete` 为真，也可能有引用落在预览外。为假时请回查全部引用。
 - 需要核对引用位置时，在以上单项或批量命令中加 `--preview-columns`，输出紧凑 JSON。`references` 中的 `preview_columns` 给出标记在 `preview` 内的起止列，包含两端。按 Unicode 码点从 1 数，开头若有 `…`，它占第 1 列。`null` 表示标记未完整显示，其中 `clipped: true` 表示只显示了一部分。多个引用可能共用一个 `〔上标〕` 或 `〔下标〕`。请回原文核对每个目标与论断的关系，位置本身不能证明引用支持论断。
 
+从表格回查正文时，用原报告的文件校验值按页列出带表格引用标记的片段，无须先知道表名和段落路径。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha256 "<原报告的完整校验值>" --table-mentions --preview-columns
+```
+
+`--table-mentions` 只查正文引用、上下标标记中的 `<xref ref-type="table">`，包括缺少标识或有多个目标的引用。普通文字中的表名仍用 `--find` 查找。结果按正文顺序排列，同一片段的多个引用只计一次命中。默认每页 20 个片段，`more` 为真时请翻页。
+
+每个片段的预览围绕首个表格引用标记展开，前后文及其他引用可能移出预览。若 `references_complete` 为假，命中的标记也可能未列入 `references`，请核对原件。
+
 正文提到表格时，先核对文章 DOI 和文件 SHA-256，再打开[同一份 XML 的表格复核页](ENGINEERING_TOOLS.md#本地-jats-全文-xml)。若 `references` 中的 `type` 是 `table` 且 `target` 只有一个标识，把它粘贴到查找框，点“按标识定位”。程序在已拆格的表中精确匹配原文 `source_id`，区分大小写。命中后会切到“全部位置”并选中该表首格。按回车仍按整格内容查找。
 
 多目标、无匹配或标识有歧义时请查原件。表格标识可能在不同文件中重复。定位后仍须核对引用对象、正文或附录归属、表题、行列、单位和脚注。

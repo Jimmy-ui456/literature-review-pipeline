@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree.ElementTree import Element
@@ -30,6 +30,8 @@ _FORMATTING = frozenset({"bold", "italic", "underline", "overline", "monospace",
 _MARKERS = {"xref": "引用", "sup": "上标", "sub": "下标", "inline-formula": "公式", "disp-formula": "公式",
             "tex-math": "公式", "{http://www.w3.org/1998/Math/MathML}math": "公式", "inline-graphic": "图片"}
 _SPACE = re.compile(r"\s+")
+_REFERENCE_MARKERS = frozenset({"xref", "sub", "sup"})
+_PREVIEW_SIZE = 560
 
 
 def _segments(chunks: list[str | Element]) -> Iterator[str | Element]:
@@ -80,11 +82,15 @@ class _Paragraph:
         if text:
             self.chunks.append(text)
 
-    def finish_run(self) -> Iterator[JatsPassage]:
-        segments = tuple(_segments(self.chunks))
+    def finish_run(self, table_mentions: bool) -> Iterator[JatsPassage]:
+        selected = not table_mentions or _mentions_table(self.chunks)
+        segments = tuple(_segments(self.chunks)) if selected else ()
+        # Even skipped runs count towards part numbers. Only normalize selected text.
+        nonempty = any(not isinstance(x, str) or not x.isspace() for x in (segments or self.chunks))
         self.chunks.clear()
-        if any(not isinstance(x, str) or x.strip() for x in segments):
+        if nonempty:
             self.part += 1
+        if selected and nonempty:
             yield JatsPassage(self.xml_path, self.source_anchor, self.node, self.part, segments)
 
 
@@ -107,7 +113,7 @@ class _Frame:
     closes_paragraph: bool = False
 
 
-def iter_jats_passages(body: Element) -> Iterator[JatsPassage]:
+def iter_jats_passages(body: Element, *, table_mentions: bool = False) -> Iterator[JatsPassage]:
     """Yield nonempty prose in document order from an unnamespaced JATS body.
 
     XML paths count siblings of the same tag. The remote reader's anchor
@@ -116,6 +122,7 @@ def iter_jats_passages(body: Element) -> Iterator[JatsPassage]:
     preceding and following runs have the same anchor and distinct part values.
     Titles, captions, tables and note bodies belong to separate reading paths.
     Inline text is whitespace-normalized. The XML path resolves to the original element.
+    The optional table filter selects explicit markers without resolving their targets.
     """
     if body.tag != "body":
         raise ValueError("Expected a JATS body element")
@@ -126,7 +133,7 @@ def iter_jats_passages(body: Element) -> Iterator[JatsPassage]:
         child = next(frame.children, None)
         if child is None:
             if frame.closes_paragraph and paragraph is not None:
-                yield from paragraph.finish_run()
+                yield from paragraph.finish_run(table_mentions)
             stack.pop()
             if stack and (parent := stack[-1].paragraph) is not None:
                 parent.add(frame.tail)
@@ -141,7 +148,7 @@ def iter_jats_passages(body: Element) -> Iterator[JatsPassage]:
         excluded = tag in _NON_PROSE or _excluded(element)
         if excluded or tag in _CONTAINERS or tag == "p":
             if paragraph is not None:
-                yield from paragraph.finish_run()
+                yield from paragraph.finish_run(table_mentions)
             if excluded:
                 if paragraph is not None:
                     paragraph.add(element.tail)
@@ -214,8 +221,8 @@ def _align(body: Element, reading: bytes) -> _Alignment | None:
 
 def _marker(element: Element) -> str:
     label = _MARKERS.get(element.tag, "嵌入内容")
-    if element.tag in ("xref", "sub", "sup") and not len(element):
-        value = _text(element)
+    if element.tag in _REFERENCE_MARKERS and not len(element):
+        value = " ".join((element.text or "").split())
         if value and len(value) <= 48:
             return f"〔{label} {value}〕"
     return f"〔{label}〕"
@@ -234,6 +241,24 @@ def _match(passage: JatsPassage, terms: dict[str, str]) -> tuple[list[str], tupl
                 if first is None or (i, pos) < first:
                     first = (i, pos)
     return [terms[t] for t in terms if t in found], first
+
+
+def _marker_refs(item: Element) -> Iterable[Element]:
+    """Use the same reference scope for selection and for display."""
+    if not len(item):
+        return (item,) if item.tag == "xref" else ()
+    return item.iter("xref") if item.tag in _REFERENCE_MARKERS else ()
+
+
+def _mentions_table(chunks: list[str | Element]) -> bool:
+    """Find a marker, even when its reference will not fit in the returned list."""
+    for item in chunks:
+        if isinstance(item, str):
+            continue
+        for ref in _marker_refs(item):
+            if ref.get("ref-type") == "table":
+                return True
+    return False
 
 
 def _original_offset(text: str, pos: int) -> int:
@@ -271,11 +296,14 @@ def _expand_positions(rows: list[dict]) -> None:
             row["references"] = list(row["references"])
 
 
-def _details(passage: JatsPassage, match: tuple[int, int] | None, *, reference_positions: bool = False) -> dict:
+def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
+             reference_positions: bool = False, table_mentions: bool = False) -> dict:
     refs = []
     parts = []
     cursor = 0
     start = 0
+    first_table = None
+    last_reference = 0
     count = 0
     if len(passage.id or "") > 1024:
         raise ValueError("段落标识过长，请查阅原件")
@@ -290,19 +318,29 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *, reference_p
         parts.append(marker)
         marker_start = cursor
         cursor += len(marker)
-        if item.tag not in {"xref", "sub", "sup"}:
-            continue
-        for ref in item.iter("xref"):
+        for ref in _marker_refs(item):
             count += 1
+            last_reference = cursor
+            if table_mentions and first_table is None and ref.get("ref-type") == "table":
+                first_table = marker_start
+            if len(refs) == 64:
+                continue
             kind, target = ref.get("ref-type", ""), ref.get("rid", "")
-            if len(refs) < 64 and len(kind) <= 64 and len(target) <= 1024:
+            if len(kind) <= 64 and len(target) <= 1024:
                 if reference_positions:
                     refs.append(_ReferenceSpan(kind, target, marker_start, cursor))
                 else:
                     refs.append({"type": kind, "target": target})
     text = "".join(parts)
-    left = max(0, start - 160)
-    right = left + 560
+    if first_table is not None:
+        # Leave context before the first table mention. Include later references
+        # when possible and reclaim unused space at the end of the paragraph.
+        margin = 80
+        end = min(len(text), last_reference + margin)
+        left = max(0, min(first_table - margin, end - _PREVIEW_SIZE))
+    else:
+        left = max(0, start - 160)
+    right = left + _PREVIEW_SIZE
     window = text[left:right]
     visible = window.strip()
     prefix = "…" if left else ""
@@ -342,27 +380,35 @@ def _check_position(position: str, local: bool, expected: str, checksum: str) ->
 
 
 def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str],
-              match: tuple[int, int] | None, *, reference_positions: bool) -> dict:
+              match: tuple[int, int] | None, *, reference_positions: bool, table_mentions: bool = False) -> dict:
     return {"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
             "part": passage.part, "id": passage.id, "terms": found,
             "reading_line": aligned.line(passage) if aligned else None,
-            **_details(passage, match, reference_positions=reference_positions)}
+            **_details(passage, match, reference_positions=reference_positions, table_mentions=table_mentions)}
 
 
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
            source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
-           offset: int = 0, limit: int = 20, reference_positions: bool = False) -> dict:
-    """Find phrases or replay one numbered location. No evidence or approval is produced."""
+           offset: int = 0, limit: int = 20, reference_positions: bool = False,
+           table_mentions: bool = False) -> dict:
+    """Find phrases, table markers or a numbered location. No evidence or approval is produced."""
     checksum = _input_digest(raw, reading, offset, limit)
     if source_anchor and xml_path:
         raise ValueError("远程编号和 XML 路径计数方式不同，请只提供一种")
     position = xml_path or source_anchor
-    if position:
+    if table_mentions:
+        if position or terms or source_sha256 != checksum:
+            raise ValueError("请单独查找正文中的表格引用，并提供同一原件的 source_sha256")
+        selection = "table_mentions"
+    elif position:
         if terms:
             raise ValueError("请单独提供正文段落的 xml_path" if xml_path else "请单独提供远程解析结果中正文段落的 anchor")
         _check_position(position, bool(xml_path), source_sha256, checksum)
-    elif source_sha256 or not 1 <= len(terms) <= 16:
-        raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
+        selection = "xml_path" if xml_path else "source_anchor"
+    else:
+        if source_sha256 or not 1 <= len(terms) <= 16:
+            raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
+        selection = "text"
     needles = {}
     for term in terms:
         if not isinstance(term, str) or not term.strip() or len(term) > 200:
@@ -371,7 +417,7 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
         needles.setdefault(text.casefold(), text)
     article_type, body, aligned, status = _source(raw, doi, reading)
     matches, rows = 0, []
-    for passage in iter_jats_passages(body):
+    for passage in iter_jats_passages(body, table_mentions=table_mentions):
         if source_anchor and source_anchor != passage.source_anchor:
             continue
         if xml_path and xml_path != passage.xml_path:
@@ -382,14 +428,15 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
         matches += 1
         if not offset < matches <= offset + limit:
             continue
-        rows.append(_location(passage, aligned, found, match, reference_positions=reference_positions))
+        rows.append(_location(passage, aligned, found, match, reference_positions=reference_positions,
+                              table_mentions=table_mentions))
     if reference_positions:
         del body, aligned
         _expand_positions(rows)
     return {"status": "pending_review" if matches else "no_matching_passages",
             "science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
             "source_bytes": len(raw), "scope": "body_prose",
-            "selection": "xml_path" if xml_path else "source_anchor" if source_anchor else "text",
+            "selection": selection,
             "source_sha256": checksum, "reading_status": status,
             "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
 
@@ -462,13 +509,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--doi", required=True, action=_SingleSourceValue, help="待核对文献的 DOI")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
+    mode.add_argument("--table-mentions", action="store_true", help="列出正文中带表格引用标记的片段，需提供原件校验值")
     mode.add_argument("--source-anchor", action=_SingleSourceValue, help="literature-parse-remote 输出的正文段落 anchor")
     mode.add_argument("--xml-path", action=_SingleSourceValue, help="正文段落的 xml_path，同名元素从 1 开始计数")
     mode.add_argument("--batch-source-anchors", nargs="+", action=_SingleSourceValue, metavar="ANCHOR",
                       help="同一原件的 2 至 16 个远程段落编号，按输入顺序返回")
     mode.add_argument("--batch-xml-paths", nargs="+", action=_SingleSourceValue, metavar="PATH",
                       help="同一原件的 2 至 16 个 XML 正文路径，按输入顺序返回")
-    parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号或路径定位时必填，来自同一报告的 source_sha256")
+    parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号、路径或表格引用定位时必填，来自同一报告的 source_sha256")
     parser.add_argument("--reading", type=Path, action=_SingleSourceValue, help="可选。核对同一篇文章的 reading.txt 行号")
     parser.add_argument("--preview-columns", action="store_true", help="标注交叉引用所在标记在预览中的列号，输出紧凑 JSON")
     parser.add_argument("--offset", type=int, default=0, help="跳过前几条匹配")
@@ -485,7 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             data = locate(raw, args.doi, args.find, offset=args.offset, limit=20 if args.limit is None else args.limit,
                           source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
-                          xml_path=args.xml_path or "", reading=reading, reference_positions=args.preview_columns)
+                          xml_path=args.xml_path or "", reading=reading, reference_positions=args.preview_columns,
+                          table_mentions=args.table_mentions)
         del raw, reading
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
