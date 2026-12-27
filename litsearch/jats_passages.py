@@ -245,13 +245,21 @@ def _original_offset(text: str, pos: int) -> int:
     return pos
 
 
-def _positioned_refs(spans: list[tuple[str, str, int, int]], first: int, end: int, shift: int) -> Iterator[dict]:
+@dataclass(slots=True)
+class _ReferenceSpan:
+    kind: str
+    target: str
+    start: int
+    stop: int
+
+
+def _positioned_refs(spans: list[_ReferenceSpan], first: int, end: int, shift: int) -> Iterator[dict]:
     """Convert half-open passage offsets to inclusive, one-based preview columns."""
-    for kind, target, start, stop in spans:
-        ref = {"type": kind, "target": target, "preview_columns": None}
-        if first <= start and stop <= end:
-            ref["preview_columns"] = [start + shift + 1, stop + shift]
-        elif start < end and stop > first:
+    for span in spans:
+        ref = {"type": span.kind, "target": span.target, "preview_columns": None}
+        if first <= span.start and span.stop <= end:
+            ref["preview_columns"] = [span.start + shift + 1, span.stop + shift]
+        elif span.start < end and span.stop > first:
             ref["clipped"] = True
         yield ref
 
@@ -289,7 +297,7 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *, reference_p
             kind, target = ref.get("ref-type", ""), ref.get("rid", "")
             if len(refs) < 64 and len(kind) <= 64 and len(target) <= 1024:
                 if reference_positions:
-                    refs.append((kind, target, marker_start, cursor))
+                    refs.append(_ReferenceSpan(kind, target, marker_start, cursor))
                 else:
                     refs.append({"type": kind, "target": target})
     text = "".join(parts)
@@ -406,9 +414,12 @@ def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | N
         _check_position(position, local, source_sha256, checksum)
         if position in groups:
             raise ValueError("正文位置重复，请每个位置只提供一次")
-        groups[position] = {"requested": position, "matches": 0, "locations": []}
+        groups[position] = None
 
+    # Validate positions first, but keep result buffers out of the XML parsing peak.
     article_type, body, aligned, status = _source(raw, doi, reading)
+    for position in groups:
+        groups[position] = {"requested": position, "matches": 0, "locations": []}
     for passage in iter_jats_passages(body):
         group = groups.get(passage.xml_path if local else passage.source_anchor)
         if group is None:
