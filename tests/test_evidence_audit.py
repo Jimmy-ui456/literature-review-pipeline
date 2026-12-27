@@ -111,6 +111,54 @@ class EvidenceAuditTests(unittest.TestCase):
                 row = json.loads(out.buffer.getvalue())["unbound"][0]
             self.assertEqual(row["locator"], locator)
             self.assertEqual(row["draft_lines"], {"2": 2400})
+            with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as out, redirect_stdout(out):
+                args = ["review-map", "--draft", str(draft), "--evidence", str(evidence), "--columns"]
+                self.assertEqual(main(args), 0)
+                out.flush()
+                entry = json.loads(out.buffer.getvalue())["unbound"][0]
+            self.assertEqual(entry["locator"], locator)
+            self.assertEqual(entry["draft_columns"], {"2": list(range(2, 14402, 6))})
+
+    def test_columns_point_to_each_identifier_in_raw_unicode_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            first = {**CARD, "source_sha256": "ab" * 32}
+            write_json(evidence, {"evidence": [first, {**CARD, "id": "E02"}]})
+            text = "中😀\t[E01，E02] [E01]\r\ne\u0301[E01;\r E02]\n[E01]"
+            draft.write_bytes(text.encode("utf-8-sig"))
+            original = evidence_audit.review_map(evidence, draft)
+            result = evidence_audit.review_map(evidence, draft, columns=True)
+            self.assertEqual(result["gate"], original["gate"])
+            self.assertEqual(result["science_approval"], "none")
+            bound, = result["sources"][0]["cards"]
+            other, = result["unbound"]
+            self.assertEqual(bound["draft_columns"], {"1": [5, 15], "2": [4], "4": [2]})
+            self.assertEqual(other["draft_columns"], {"1": [9], "3": [2]})
+            self.assertNotIn("draft_lines", bound)
+            self.assertEqual(original["sources"][0]["cards"][0]["draft_lines"], {"1": 2, "2": 1, "4": 1})
+
+    def test_column_mode_reports_missing_card_positions_without_authorizing_a_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            write_json(evidence, {"evidence": [CARD]})
+            draft.write_bytes(b"[E01 hint](link) [E01, E99]\r[E99]")
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(["review-map", "--draft", str(draft), "--evidence", str(evidence), "--columns"])
+            self.assertEqual(code, 2)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["draft_columns"], {"E01": {"1": [19]}, "E99": {"1": [24], "2": [2]}})
+            self.assertEqual(result["gate"], gate(evidence, draft))
+            self.assertNotIn("sources", result)
+
+    def test_invalid_evidence_prevents_reading_a_large_draft_for_the_map(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary) / "evidence.json"
+            write_json(evidence, {"evidence": [CARD, CARD]})
+            for columns in (False, True):
+                with self.assertRaisesRegex(ValueError, "duplicate evidence ID"):
+                    evidence_audit.review_map(evidence, evidence.with_name("absent.md"), columns=columns)
 
     def test_explicit_groups_check_each_card_once_even_when_mixed_with_single_ids(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -78,7 +78,33 @@ class _DraftLines:
         counts[self.line_key] = counts.get(self.line_key, 0) + 1
 
 
-def _references(draft: str, lines: _DraftLines | None = None) -> set[str]:
+class _DraftColumns:
+    """Collect 1-based code point positions only when explicitly requested."""
+
+    def __init__(self) -> None:
+        self.by_id: dict[str, dict[str, list[int]]] = {}
+        self.line = 1
+        self.line_key = "1"
+        self.start = 0
+        self.last_break = -1
+
+    def record(self, draft: str, key: str, offset: int) -> None:
+        if breaks := _line_breaks(draft, self.start, offset):
+            self.line += breaks
+            self.line_key = str(self.line)
+            # Search only the interval since the previous use, including a lone CR.
+            self.last_break = max(draft.rfind("\n", self.start, offset),
+                                  draft.rfind("\r", self.start, offset))
+        self.start = offset
+        uses = self.by_id.setdefault(key, {})
+        columns = uses.get(self.line_key)
+        if columns is None:
+            uses[self.line_key] = [offset - self.last_break]
+        else:
+            columns.append(offset - self.last_break)
+
+
+def _references(draft: str, lines: _DraftLines | _DraftColumns | None = None) -> set[str]:
     """Count explicit IDs, never infer a range or silently discard a malformed group."""
     references = set()
     for match in _MARKER.finditer(draft):
@@ -110,9 +136,13 @@ def gate(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
     return _gate(evidence, digest, draft)
 
 
-def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
-          checked: set[str] | None = None, *, lines: _DraftLines | None = None) -> dict[str, Any]:
-    references = _references(draft_bytes.decode("utf-8-sig"), lines)
+def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes, checked: set[str] | None = None, *,
+          lines: _DraftLines | _DraftColumns | None = None) -> dict[str, Any]:
+    text = draft_bytes.decode("utf-8-sig")
+    draft_hash = hashlib.sha256(draft_bytes).hexdigest()
+    del draft_bytes
+    references = _references(text, lines)
+    del text
     faults = []
     last_doi = last_url = None
     for key in sorted(references):
@@ -160,27 +190,28 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes,
     return {
         "status": "fail" if faults else "structural_pass",
         "evidence_sha256": digest,
-        "draft_sha256": hashlib.sha256(draft_bytes).hexdigest(),
+        "draft_sha256": draft_hash,
         "linked_evidence": len(references),
         "issues": faults,
     }
 
 
-def review_map(evidence_file: Path, draft_file: Path) -> dict[str, Any]:
+def review_map(evidence_file: Path, draft_file: Path, *, columns: bool = False) -> dict[str, Any]:
     """Order manual checks by declared document version. Never infer an XML numbering scheme."""
-    draft = draft_file.read_bytes()
+    # Finish indexing cards before loading a potentially large draft. Let the gate
+    # release the original bytes before collecting per-use coordinates.
     evidence, digest = _evidence_index(evidence_file)
-    lines = _DraftLines()
-    report = _gate(evidence, digest, draft, lines=lines)
-    del draft
+    lines = _DraftColumns() if columns else _DraftLines()
+    location = "draft_columns" if columns else "draft_lines"
+    report = _gate(evidence, digest, draft_file.read_bytes(), lines=lines)
     if report["status"] != "structural_pass":
-        return {"status": "fail", "gate": report, "draft_lines": lines.by_id, "science_approval": "none"}
+        return {"status": "fail", "gate": report, location: lines.by_id, "science_approval": "none"}
 
     groups = {}
     unbound = []
-    for key, counts in lines.by_id.items():
+    for key, uses in lines.by_id.items():
         card = evidence.pop(key)
-        entry = {"id": key, "draft_lines": counts, "url": card["url"], "locator": card["locator"]}
+        entry = {"id": key, location: uses, "url": card["url"], "locator": card["locator"]}
         doi, version = card["doi"], card.get("source_sha256")
         if not isinstance(version, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", version):
             reason = "invalid_source_sha256" if "source_sha256" in card else "missing_source_sha256"
@@ -396,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     gate_command = commands.add_parser("gate", help="Check evidence links in a draft")
     map_command = commands.add_parser("review-map", help="Locate every use of a card and group checks by source")
+    map_command.add_argument("--columns", action="store_true",
+                             help="List 1-based Unicode columns of each E identifier instead of line counts")
     for command in (gate_command, map_command):
         command.add_argument("--evidence", type=Path, required=True)
         command.add_argument("--draft", type=Path, required=True)
@@ -408,16 +441,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "gate":
             result = gate(args.evidence, args.draft)
         elif args.command == "review-map":
-            result = review_map(args.evidence, args.draft)
+            result = review_map(args.evidence, args.draft, columns=args.columns)
         else:
             result = verify_round(args.round_dir, reader_copy=args.reader_copy)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = {"status": "fail", "issues": [str(exc)]}
     if args.command == "review-map":
+        layout = {"separators": (",", ":")} if args.columns else {"indent": 1}
         try:
-            print(json.dumps(result, ensure_ascii=False, indent=1))
+            print(json.dumps(result, ensure_ascii=False, **layout))
         except UnicodeEncodeError:
-            print(json.dumps(result, indent=1))
+            print(json.dumps(result, **layout))
     else:
         print(json.dumps(result, indent=2))
     return 2 if result["status"] == "fail" else 0
