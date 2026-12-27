@@ -22,6 +22,31 @@ from litsearch.topics import keyword_topic
 
 
 class OutputSafetyTests(unittest.TestCase):
+    def test_csv_projects_columns_and_keeps_quoting_and_formula_guards(self):
+        columns = ["id", "题名", "count", "flag", "id"]
+        rows = [{"count": -2, "id": " =3", "题名": 'A,"B"\nC', "extra": "private"},
+                {"题名": "\x00@name", "id": None, "flag": False, "count": "+9"}]
+        expected = ("id,题名,count,flag,id\r\n"
+                    "' =3,\"A,\"\"B\"\"\nC\",-2,,' =3\r\n"
+                    ",'@name,'+9,False,\r\n")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.csv"
+            outputs._write_csv(path, iter(rows), columns)
+            self.assertEqual(path.read_bytes(), expected.encode("utf-8-sig"))
+
+    def test_csv_does_not_replace_previous_file_if_row_generation_fails(self):
+        def incomplete():
+            yield {"id": "first"}
+            raise OSError("incomplete data")
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.csv"
+            path.write_bytes(b"previous")
+            with self.assertRaisesRegex(OSError, "incomplete data"):
+                outputs._write_csv(path, incomplete(), ["id"])
+            self.assertEqual(path.read_bytes(), b"previous")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_provenance_batches_match_the_original_compact_json_bytes(self):
         row = {"title": "测量 𝛼\nΔ", "source": 'a\\b"c', "fields": [None, -1.5, {"x": True}]}
         with tempfile.TemporaryDirectory() as directory:
