@@ -5,10 +5,12 @@ import io
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from litsearch import claim_links
+from litsearch.library_actions import screen
 from litsearch.synthesis_sources import load_catalog
 from tests.synthesis_fixture import Record, fixture, read
 from tests.test_claim_links import CLAIM, DOI
@@ -117,6 +119,54 @@ class SourceGuidanceTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertIn("review_ready.json", notice)
         self.assertEqual(report["counts"], {"matched": 0, "needs_review": 0, "unassessed": 1})
+
+    def test_offline_verification_hint_points_to_the_citation_not_the_candidate(self):
+        source = self.root / "pending.ris"
+        source.write_text(f"TY  - JOUR\nTI  - Machine learning validation\nDO  - {DOI}\nER  - \n", encoding="utf8")
+        with patch("socket.socket.connect", side_effect=AssertionError):
+            pending = screen((str(source),), "machine learning", str(self.root), keyword_hints=True).report.parent
+        draft = f"{CLAIM} [1]\nReferences\n[1] {DOI}"
+        for runs in ([self.other, pending], [pending, self.other]):
+            result, (row,), _ = self.run_check(runs, draft)
+            self.assertFalse(result["claim_index"])
+            self.assertFalse(row["claim_id"])
+            self.assertTrue(row["候选编号"])
+            self.assertEqual(row["审核批次"], str(runs.index(self.other) + 1))
+            self.assertIn(f"第 {runs.index(pending) + 1} 批", row["核对提示"])
+            self.assertIn("review_queue.csv", row["核对提示"])
+            self.assertIn("审核批次来自候选文献", row["核对提示"])
+        result, (row,), _ = self.run_check([pending], draft)
+        self.assertEqual(result["sentences"][0]["issues"], ["unapproved_source"])
+        self.assertIn("待核验", row["核对提示"])
+        self.assertFalse(any(row[k] for k in ("审核批次", "候选编号", "原句")))
+        _, (row,), _ = self.run_check([pending, self.held], draft)
+        self.assertIn("第 2 批", row["核对提示"])
+        self.assertIn("review_claim_checks.csv", row["核对提示"])
+        self.assertNotIn("review_queue.csv", row["核对提示"])
+
+    def test_verification_batches_require_a_whole_reference_on_one_record(self):
+        catalog = load_catalog([self.pair])
+        lead = next(item for item in catalog.leads if item.step == "recheck_quantity")
+        pair = replace(lead, step="verify", caution="")
+        catalog.leads = [replace(pair, pmid=""), replace(pair, doi="", run=2)]
+        doc = self.root / "pending.txt"
+
+        def hint(entry, marker="[1]"):
+            doc.write_text(f"{CLAIM} {marker}\nReferences\n[1] {entry}", encoding="utf8")
+            result = claim_links.audit(doc, catalog)
+            row, = claim_links._rows(result, catalog)
+            self.assertFalse(result["claim_index"])
+            return row["核对提示"]
+
+        both = DOI + " PMID: 12345678"
+        self.assertNotIn("review_queue.csv", hint(both))
+        self.assertIn("第 2 批", hint("PMID: 12345678"))
+        catalog.leads.extend([replace(pair, run=10), pair, pair])
+        self.assertIn("第 1、10 批", hint(both))
+        self.assertNotIn("review_queue.csv", hint(both, "[1,2]"))
+        self.assertNotIn("review_queue.csv", hint(both + "X"))
+        catalog.leads = [replace(pair, caution="另有风险")]
+        self.assertNotIn("review_queue.csv", hint(both))
 
     def test_ambiguous_and_multiple_references_do_not_name_a_single_suspect(self):
         catalog = load_catalog([self.held])

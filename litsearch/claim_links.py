@@ -451,35 +451,63 @@ def _unapproved_ids(row: dict) -> tuple[str, ...]:
     return ()
 
 
-def _quantity_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ...], str]:
+def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ...], str]:
     """Index only the cited identifiers, without promoting a lead to a claim."""
-    batches = defaultdict(set)
-    wanted = None
-    for lead in catalog.leads:
-        if lead.step != "recheck_quantity":
+    if not any(lead.step in ("recheck_quantity", "verify") for lead in catalog.leads):
+        return {}
+    # _Index.inspect sorts each reference (DOI first). Index the few cited
+    # keys once so a large review queue can be scanned without reformatting it.
+    by_doi, by_pmid, pairs = {}, {}, {}
+    for row in sentences:
+        if not (ids := _unapproved_ids(row)):
             continue
-        if wanted is None:
-            wanted = {ids for row in sentences if (ids := _unapproved_ids(row))}
-        # _Index.inspect sorts identifiers. A pair must occur on one record.
-        keys = tuple(k + v for k, v in (("doi:", lead.doi), ("pmid:", lead.pmid)) if v)
-        for key in keys:
-            if (key,) in wanted:
-                batches[(key,)].add(lead.run)
-        if len(keys) == 2 and keys in wanted:
-            batches[keys].add(lead.run)
-    return {ids: "、".join(map(str, sorted(runs))) for ids, runs in batches.items()}
+        if len(ids) == 2:
+            doi, pmid = ids
+            pairs[doi.removeprefix("doi:"), pmid.removeprefix("pmid:")] = ids
+        elif ids[0].startswith("doi:"):
+            by_doi[ids[0].removeprefix("doi:")] = ids
+        else:
+            by_pmid[ids[0].removeprefix("pmid:")] = ids
+
+    held, pending = defaultdict(set), defaultdict(set)
+    for lead in catalog.leads:
+        if lead.step == "recheck_quantity":
+            batches = held
+        elif lead.step == "verify" and not lead.caution:
+            batches = pending
+        else:
+            continue
+        if ids := by_doi.get(lead.doi):
+            batches[ids].add(lead.run)
+        if ids := by_pmid.get(lead.pmid):
+            batches[ids].add(lead.run)
+        # A DOI and PMID in one reference must occur on the same record.
+        if pairs and (ids := pairs.get((lead.doi, lead.pmid))):
+            batches[ids].add(lead.run)
+    del by_doi, by_pmid, pairs
+
+    def numbers(runs: set[int]) -> str:
+        return "、".join(map(str, sorted(runs)))
+
+    # Always show the more specific quantity hold when both queues match.
+    hints = {ids: (f"第 {numbers(runs)} 批有与所引编号相同的记录，因数值或归属存疑暂缓使用。"
+                   "请查看对应批次的 review_claim_checks.csv。")
+             for ids, runs in held.items()}
+    for ids, runs in pending.items():
+        if ids not in hints:
+            hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
+                          "若有 review_queue.csv，可按编号查看“下一步”。")
+    return hints
 
 
 def _rows(report, catalog):
-    holds = None
+    sources = None
     for row in report["sentences"]:
         notice = ""
         if ids := _unapproved_ids(row):
-            if holds is None:
-                holds = _quantity_hints(catalog, report["sentences"])
-            if runs := holds.get(ids):
-                notice = (f"第 {runs} 批有与所引编号相同的记录，因数值或归属存疑暂缓使用。"
-                          "请查看对应批次的 review_claim_checks.csv。")
+            if sources is None:
+                sources = _source_hints(catalog, report["sentences"])
+            notice = sources.get(ids, "")
         hints = [k for k in row["issues"] if k != "unapproved_source"] if notice else row["issues"]
         if row["candidate_ids"] and "source_mismatch" in row["issues"]:
             notice += "本行的文献信息和审核批次来自候选文献。"
