@@ -76,10 +76,14 @@ const originalIds=new Set(points.map(p=>p.id));
 let nextNumber=points.length+1;
 let current=points[0], dirty=false;
 const originalTitle=outline.title;
+const fieldError=node('small');
+fieldError.className='wip';
+fieldError.role='alert';
 $('title').value=originalTitle;
 $('title-lock-ids').textContent=locked.join(' ');
 for(const [k,label] of Object.entries(roles)) $('role').add(new Option(label,k));
 function changed(){
+  fieldError.remove();
   dirty=true;
   $('notice').textContent='改动尚未下载。';
   $('edit-open').textContent='继续编辑 · 未下载';
@@ -197,6 +201,7 @@ function redrawChoices(){
 const pointMenu=$('point');
 const pointLabel=(p,i)=>(i+1)+' · '+p.section+' · '+p.question;
 function show(point,rebuildMenu=false){
+  fieldError.remove();
   current=point;
   if(rebuildMenu||!pointMenu.options.length){
     pointMenu.replaceChildren(...points.map((p,i)=>new Option(pointLabel(p,i),p.id)));
@@ -263,12 +268,40 @@ document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
   show(points.find(p=>p.id===b.dataset.edit)||current); $('edit').showModal();
 });
 $('close').onclick=()=>$('edit').close();
+function pointProblem(p){
+  if(!p.section.trim()) return ['section','请填写章节。'];
+  if(!p.question.trim()) return ['question','请填写拟回答的问题。'];
+  if(!Number.isInteger(p.min_papers)||p.min_papers<1||p.min_papers>500)
+    return ['min_papers','篇数须为 1 至 500 的整数。'];
+  if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。'];
+  if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。'];
+  if(p.claims.length>500) return ['filter','已关联论点超过 500 项，请先取消多余的关联。'];
+}
+function showProblem(id,message){
+  const field=$(id);
+  field.after(fieldError);
+  fieldError.textContent=message;
+  field.focus();
+  field.scrollIntoView({block:'center'});
+  if(id!=='terms'&&id!=='dois') return;
+  // The stored list omits blank lines. Locate the first excess entry in the original text.
+  let count=0;
+  for(const line of field.value.matchAll(/[^\n]+/g)){
+    if(line[0].trim() && ++count===101){
+      field.setSelectionRange(line.index,line.index+line[0].length);
+      break;
+    }
+  }
+}
 $('planner').onsubmit=e=>{
   e.preventDefault();
-  const problem=points.find(p=>!p.section.trim()||!p.question.trim()||!Number.isInteger(p.min_papers)
-    ||p.min_papers<1||p.min_papers>500||p.terms.length>100||p.dois.length>100||p.claims.length>500);
-  if(problem){show(problem);$('notice').textContent='请核对章节、问题、篇数和条数限制。';return}
-  if(!outline.title.trim()){$('title').focus();return}
+  for(const [i,p] of points.entries()){
+    const problem=pointProblem(p);
+    if(!problem) continue;
+    if(p!==current) show(p);
+    return showProblem(problem[0],'第 '+(i+1)+' 个问题 · '+problem[1]);
+  }
+  if(!outline.title.trim()) return showProblem('title','请填写综述题目。');
   const link=node('a');
   link.href=URL.createObjectURL(new Blob([JSON.stringify(outline,null,2)],{type:'application/json'}));
   link.download='outline.next.json'; link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),5000);

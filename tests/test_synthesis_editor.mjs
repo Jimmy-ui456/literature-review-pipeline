@@ -16,6 +16,14 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
   function element() {
     return {
       children: [], add() {}, focus(options) { focused = this; this.focusOptions = options },
+      setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end },
+      scrollIntoView() {},
+      after(item) {
+        item.remove()
+        this.hint = item
+        item.remove = () => { delete this.hint }
+      },
+      remove() {},
       matches(selector) { return selector === ':focus-visible' && !!this.keyboard },
       showModal() {}, click() {},
       addEventListener(name, fn) { this['on' + name] = fn },
@@ -65,6 +73,10 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
   return {
     get, buttons, css,
     active: () => focused,
+    submit() {
+      get('planner').onsubmit({ preventDefault() {} })
+      return downloads.length
+    },
     open(id) { buttons.find(b => b.dataset.edit === id).onclick() },
     typeQuestion(value) {
       const field = get('question')
@@ -243,6 +255,80 @@ test('editing search criteria keeps report suggestions distinct from explicit li
   assert.deepEqual(point.terms, ['external evaluation'])
   assert.deepEqual(point.dois, ['10.1234/new'])
   assert.deepEqual(point.claims, [choices[0].id])
+})
+
+test('an invalid field keeps the current filter, expanded sources and original list text', async () => {
+  for (const key of ['terms', 'dois']) {
+    const choices = sameTitleChoices(121)
+    choices[0].quotes = [{ id: 'card', quote: '已打开的原句' }]
+    const e = editor(['q1'], [], choices, [choices[0].id])
+    e.open('q1')
+    const field = e.get(key), filter = e.get('filter'), box = e.get('candidates')
+    field.tagName = 'TEXTAREA'
+    const entries = Array.from({ length: 100 }, (_, i) => '10.1234/example-' + i)
+    const raw = '  ' + entries.join('\n') + '\n　\n  10.1234/extra  \n'
+    field.value = raw
+    e.get('fields').oninput({ target: field })
+    filter.value = '相同'
+    filter.oninput()
+    e.get('choice-more').onclick()
+    const panel = box.children[1]
+    panel.open = true
+    panel.ontoggle()
+    box.scrollTop = 137
+    assert.equal(e.submit(), 0)
+    assert.equal(e.active(), field)
+    assert.match(field.hint.textContent, key === 'terms' ? /补检索词/ : /必读 DOI/)
+    assert.match(field.hint.textContent, /101.*100/)
+    assert.equal(field.value, raw)
+    assert.equal(raw.slice(field.selectionStart, field.selectionEnd).trim(), '10.1234/extra')
+    assert.equal(filter.value, '相同')
+    assert.equal(box.children.length, 122)
+    assert.equal(box.children[1], panel)
+    assert.equal(box.scrollTop, 137)
+    field.value = entries.join('\n')
+    e.get('fields').oninput({ target: field })
+    assert.equal(field.hint, undefined)
+    const [point] = await e.download()
+    assert.deepEqual(point[key], entries)
+    assert.deepEqual(point.claims, [choices[0].id])
+  }
+})
+
+test('the first invalid question receives focus even when submitting from a locked question', async () => {
+  const e = editor(['first', 'second', 'fixed'], ['fixed'])
+  e.open('first')
+  e.typeQuestion('　')
+  e.open('second')
+  const count = e.get('min_papers')
+  count.type = 'number'
+  count.value = '501'
+  e.get('fields').oninput({ target: count })
+  e.open('fixed')
+  assert.equal(e.get('fields').disabled, true)
+  assert.equal(e.submit(), 0)
+  assert.equal(e.get('point').value, 'first')
+  assert.equal(e.active(), e.get('question'))
+  assert.equal(e.get('fields').disabled, false)
+  e.typeQuestion('明确问题')
+  assert.equal(e.submit(), 0)
+  assert.equal(e.get('point').value, 'second')
+  assert.equal(e.active(), count)
+  assert.match(count.hint.textContent, /第 2 个问题.*500/)
+  count.value = '500'
+  e.get('fields').oninput({ target: count })
+  const title = e.get('title')
+  title.value = '　'
+  title.oninput()
+  assert.equal(e.submit(), 0)
+  assert.equal(e.active(), title)
+  assert.match(title.hint.textContent, /综述题目/)
+  title.value = '机器学习'
+  title.oninput()
+  const [first, second, fixed] = await e.download()
+  assert.equal(first.question, '明确问题')
+  assert.equal(second.min_papers, 500)
+  assert.equal(fixed.question, '问题 fixed')
 })
 
 test('browse past 60 matching claims without changing links or forgetting the expanded view', async () => {
