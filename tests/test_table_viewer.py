@@ -388,6 +388,48 @@ class OfflineReviewTests(unittest.TestCase):
             group, = payload(review_html(changed, raw, ".png", 1_000_000, 1_000_000))["groups"]
             self.assertEqual(len(group.get("gaps", [])), int(case == "duplicate"))
 
+    def test_html_review_keeps_explicit_spans_and_anchor_positions(self):
+        rows = (b'<tr><th rowspan="2">ID</th><th colspan="2">Count</th></tr>'
+                b'<tr><th>A</th><th>B</th></tr>'
+                b'<tr><td rowspan="2" colspan="2">Group</td><td>01</td></tr>'
+                b'<tr><td>02</td></tr>'
+                b'<tr><td>End</td><td></td></tr>')
+        source = DocumentBytes(b"<table>" + rows + b"</table>", ".htm")
+        view = io.BytesIO()
+        report = parse_document(source, html_review=view)
+        self.assertEqual(report, parse_document(source))
+        html = view.getvalue()
+        group, = payload(html)["groups"]
+        self.assertEqual(group["headerDepth"], 2)
+        cells = group["cells"]
+        self.assertEqual([(c["r"], c["c"], c.get("rows", 1), c.get("cols", 1), c["value"])
+                          for c in cells], [
+            (1, 1, 2, 1, "ID"), (1, 2, 1, 2, "Count"),
+            (2, 2, 1, 1, "A"), (2, 3, 1, 1, "B"),
+            (3, 1, 2, 2, "Group"), (3, 3, 1, 1, "01"), (4, 3, 1, 1, "02"),
+            (5, 1, 1, 1, "End"), (5, 2, 1, 1, ""), (5, 3, 1, 1, None),
+        ])
+        self.assertTrue(cells[-2]["notes"])
+        self.assertTrue(cells[-1]["notes"])
+        self.assertIn("（缺格）".encode(), html)
+        self.assertIn("（空白）".encode(), html)
+        self.assertNotIn(b"getContext('2d')", html)
+        self.assertIsNone(report["human_review"])
+        self.assertEqual(report["science_approval"], "none")
+
+    def test_html_review_never_promotes_later_sections_or_row_labels_to_column_headings(self):
+        raw = (b'<table><tr><th>Name</th><th>Rate</th></tr>'
+               b'<tr><th scope="row">X</th><td>01</td></tr>'
+               b'<tr><th colspan="2">Section B</th></tr>'
+               b'<tr><td>Y</td><td>02</td></tr></table>'
+               b'<table><tr><td>Caption candidate</td></tr>'
+               b'<tr><th>Block A</th></tr><tr><th>Block B</th></tr><tr><td>20</td></tr></table>')
+        view = io.BytesIO()
+        report = parse_document(DocumentBytes(raw, ".html"), html_review=view)
+        self.assertEqual([t["header_rows"] for t in report["tables"]], [[0, 2], [1, 2]])
+        for group in payload(view.getvalue())["groups"]:
+            self.assertNotIn("headerDepth", group)
+
     def test_html_values_are_inert_and_only_an_explicit_flag_creates_a_view(self):
         malicious = '</script><img src="https://example.invalid/x" onerror="bad()">'
         with tempfile.TemporaryDirectory() as folder:
