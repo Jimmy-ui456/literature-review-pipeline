@@ -441,6 +441,102 @@ class LocationTests(unittest.TestCase):
             self.assertEqual(len(row["references"]), 64)
             self.assertEqual(row["references"][0]["preview_columns"], [8, 11])
 
+    def test_table_mentions_select_markers_not_names_or_resolved_targets(self):
+        ref = '<xref ref-type="table" rid="T1 T2">1–2</xref>'
+        raw = article('<p>Table 1 <xref ref-type="bibr" rid="T1"/>'
+                      '<xref ref-type="Table" rid="T1"/></p><p>' + 'x' * 700 +
+                      ref + ' and <sup><xref ref-type="table"/></sup>.</p>'
+                      '<table-wrap id="T1"><caption><p>' + ref + '</p></caption></table-wrap>'
+                      '<fig id="T1"/><p><inline-formula>' + ref + '</inline-formula></p>')
+        result = locate(raw, DOI, [], table_mentions=True, source_sha256=hashlib.sha256(raw).hexdigest(),
+                        reference_positions=True)
+        self.assertEqual(result["selection"], "table_mentions")
+        self.assertEqual((result["matches"], result["status"], result["science_approval"]),
+                         (1, "pending_review", "none"))
+        row, = result["locations"]
+        self.assertEqual((row["xml_path"], row["terms"]), ("body/p[2]", []))
+        self.assertTrue(row["preview"].startswith("…"))
+        self.assertEqual([ref["target"] for ref in row["references"]], ["T1 T2", ""])
+        for ref, label in zip(row["references"], ("〔引用 1–2〕", "〔上标〕"), strict=True):
+            first, last = ref["preview_columns"]
+            self.assertEqual(row["preview"][first - 1:last], label)
+
+    def test_table_mentions_share_marker_text_and_nested_reference_scope_with_phrase_lookup(self):
+        raw = article('<p>Read <xref ref-type="table" rid="T"> A&#xA0;  β\n1 </xref>'
+                      '<xref ref-type="bibr" rid="B"><xref ref-type="table" rid="T2"/></xref>'
+                      '<sub> 3 </sub><sup/><xref ref-type="table" rid="T3">' + 'a' * 49 + '</xref></p>')
+        row, = locate(raw, DOI, [], table_mentions=True,
+                      source_sha256=hashlib.sha256(raw).hexdigest())["locations"]
+        self.assertEqual(row["preview"], "Read 〔引用 A β 1〕〔引用〕〔下标 3〕〔上标〕〔引用〕")
+        self.assertEqual([r["target"] for r in row["references"]], ["T", "B", "T2", "T3"])
+        self.assertEqual(dict(row, terms=["Read"]), locate(raw, DOI, ["Read"])["locations"][0])
+
+    def test_table_mentions_keep_short_paragraphs_and_fit_nearby_references(self):
+        table = '<xref ref-type="table" rid="T">1</xref>'
+        cite = '<xref ref-type="bibr" rid="B">2</xref>'
+        raw = article('<p>' + 'x' * 460 + table + '</p><p>' + 'y' * 700 + table +
+                      'z' * 220 + cite + 'a' * 600 + '</p>')
+        result = locate(raw, DOI, [], table_mentions=True, source_sha256=hashlib.sha256(raw).hexdigest(),
+                        reference_positions=True)
+        short, long = result["locations"]
+        self.assertEqual(short["preview"], 'x' * 460 + "〔引用 1〕")
+        self.assertLessEqual(len(long["preview"]), 562)
+        self.assertTrue(long["preview"].startswith("…") and long["preview"].endswith("…"))
+        for ref, label in zip(long["references"], ("〔引用 1〕", "〔引用 2〕"), strict=True):
+            first, last = ref["preview_columns"]
+            self.assertEqual(long["preview"][first - 1:last], label)
+
+    def test_table_filter_skips_formatting_but_preserves_unfiltered_part_numbers(self):
+        body = ET.fromstring(
+            '<body><p>Before <bold>other</bold> text.<table-wrap/> &#xA0; '
+            '<fig/><xref ref-type="bibr"/><list><list-item><p>Note</p></list-item></list>'
+            'See <italic><xref ref-type="table" rid="t1"/></italic> now.</p></body>'
+        )
+        all_parts = list(iter_jats_passages(body))
+        with patch.object(jats_passages, "_segments", wraps=jats_passages._segments) as normalize:
+            selected, = iter_jats_passages(body, table_mentions=True)
+        self.assertEqual(normalize.call_count, 1)
+        self.assertEqual(selected, all_parts[-1])
+        self.assertEqual((selected.xml_path, selected.part), ("body/p[1]", 3))
+
+    def test_table_mentions_can_follow_the_reference_limit_and_paginate_parts(self):
+        ref = '<xref ref-type="table" rid="T1">A</xref>'
+        raw = article('<p>' + '<xref rid="r"/>' * 64 + ref + '<table-wrap/>' + ref + '</p>')
+        opts = dict(table_mentions=True, source_sha256=hashlib.sha256(raw).hexdigest(), limit=1)
+        first = locate(raw, DOI, [], **opts)
+        self.assertEqual((first["matches"], first["more"]), (2, True))
+        row, = first["locations"]
+        self.assertEqual((row["part"], len(row["references"]), row["reference_count"]), (1, 64, 65))
+        self.assertFalse(row["references_complete"])
+        self.assertIn("〔引用 A〕", row["preview"])
+        second = locate(raw, DOI, [], offset=1, **opts)
+        self.assertFalse(second["more"])
+        row, = second["locations"]
+        self.assertEqual((row["part"], row["references_complete"]), (2, True))
+        self.assertEqual(row["references"], [{"type": "table", "target": "T1"}])
+
+    def test_table_mention_lookup_requires_one_selector_and_the_same_source(self):
+        raw = article("<p>Table 1.</p>")
+        digest = hashlib.sha256(raw).hexdigest()
+        for doi, terms, checksum, path in ((DOI, [], "", ""), (DOI, [], "0" * 64, ""),
+                                          ("10.1234/different", [], digest, ""), (DOI, ["Table"], digest, ""),
+                                          (DOI, [], digest, "body/p[1]")):
+            with self.assertRaises(ValueError):
+                locate(raw, doi, terms, table_mentions=True, xml_path=path, source_sha256=checksum)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            args = [str(path), "--doi", DOI, "--table-mentions", "--source-sha256", digest]
+            with patch.object(jats_passages, "_read", wraps=jats_passages._read) as load:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(args), 0)
+                result = json.loads(out.getvalue())
+                self.assertEqual((result["status"], result["locations"]), ("no_matching_passages", []))
+                self.assertEqual(result["source_sha256"], digest)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(args + ["--find", "Table"])
+                load.assert_called_once_with(path)
+
     def test_hidden_blocks_never_make_matches_or_join_numbers(self):
         raw = article('<p>Left 1<table-wrap><caption><p>Hidden 998</p></caption><table><tr><td>Hidden 24</td>'
                       '</tr></table></table-wrap>9 right.</p>'
