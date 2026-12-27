@@ -80,7 +80,7 @@ _TEX_SETUP = re.compile(
     r"usepackage\{[a-zA-Z0-9,-]{1,100}\}|setlength\{\\[a-zA-Z]{1,48}\}\{[-+.\d]{1,16}[a-z]{2}\})")
 
 
-def _tex_label(node):
+def _tex_label(node, *, isolated=False):
     literal = (node.text or "").strip()
     if len(node) or not literal or len(literal) > 4096:
         raise ValueError
@@ -94,6 +94,11 @@ def _tex_label(node):
         expr = expr[2:-2].strip()
     if not expr or len(expr) > 256:
         raise ValueError
+    if isolated and not (node.attrib.keys() - {"id"}):
+        if expr == r"\checkmark":
+            return "", r"〔TeX \checkmark〕", "check_jats_content"
+        if expr == r"\times":
+            return "", r"〔TeX \times〕", "check_jats_content"
 
     def symbol(match):
         if match[1] not in _TEX_NAMES:
@@ -112,12 +117,37 @@ def _tex_label(node):
             raise ValueError
     if stack:
         raise ValueError
-    return literal, value
+    return literal, f"〔TeX {value}〕", "check_jats_tex"
+
+
+def _only_child(node):
+    return len(node) == 1 and not (node.text or "").strip() and not (node[0].tail or "").strip()
+
+
+_FORMULAS = frozenset(("inline-formula", "disp-formula"))
+_CELL_FORMULAS = _FORMULAS | {_MATH + "math"}
+_UNKNOWN = "〔原文含未能展开的内容，请核对原表〕"
+
+
+def _math_mark(root):
+    """Only copy a single original MathML glyph. Its meaning is left for review."""
+    if root.attrib.keys() - {"id", "display"} or not _only_child(root):
+        return None
+    row = root[0]
+    if row.tag != _MATH + "mrow" or row.attrib or not _only_child(row):
+        return None
+    token = row[0]
+    if token.tag in (_MATH + "mo", _MATH + "mi") and not token.attrib and not len(token):
+        if token.text == "×":
+            return "〔MathML ×〕"
+        if token.text == "✓":
+            return "〔MathML ✓〕"
+    return None
 
 
 def _math_text(formula):
     """Represent an explicit MathML symbol with scripts as inert text. Do not evaluate or infer it."""
-    if len(formula) != 1 or (formula.text or "").strip() or (formula[0].tail or "").strip():
+    if not _only_child(formula):
         raise ValueError
     root = formula[0]
     if root.tag == "alternatives":
@@ -150,11 +180,17 @@ def _math_text(formula):
             return base + ("_{" if tag == "msub" else "^{") + render(node[1]) + "}"
         raise ValueError
 
-    return "".join(root.itertext()), render(root)
+    try:
+        return "".join(root.itertext()), render(root)
+    finally:
+        del render  # Release the recursive callback without waiting for cyclic GC.
 
 
 def _clean_lines(text: str) -> str:
-    lines = (" ".join(line.split()) for line in text.splitlines())
+    rows = text.splitlines()
+    if len(rows) <= 1:
+        return " ".join(rows[0].split()) if rows else ""
+    lines = (" ".join(line.split()) for line in rows)
     return "\n".join(line for line in lines if line)
 
 
@@ -167,19 +203,28 @@ def _content(node: ET.Element) -> tuple[str, str, list[str]]:
     if not len(node) and node.tag in ("td", "th"):
         value = _clean_lines(node.text or "")
         return value, _display(value), []
+    if len(node) == 1 and node[0].tag in _CELL_FORMULAS and node.tag in ("td", "th") and _only_child(node):
+        formula = node[0]
+        if formula.tag == _MATH + "math":
+            return "", _math_mark(formula) or _UNKNOWN, ["check_jats_content"]
+        if _only_child(formula) and formula[0].tag == "tex-math":
+            try:
+                literal, label, flag = _tex_label(formula[0], isolated=not (formula.attrib.keys() - {"id"}))
+            except ValueError:
+                return "", _UNKNOWN, ["check_jats_content"]
+            return _clean_lines(literal), label, [flag]
 
     flags = []
     raw, view = [], []
 
     def walk(part):
         tag = part.tag
-        if tag in {"disp-formula", "inline-formula"}:
-            if (len(part) == 1 and part[0].tag == "tex-math" and not (part.text or "").strip()
-                    and not (part[0].tail or "").strip()):
-                literal, label = _tex_label(part[0])
+        if tag in _FORMULAS:
+            if _only_child(part) and part[0].tag == "tex-math":
+                literal, label, flag = _tex_label(part[0])
                 raw.append(literal)
-                view.append(f"〔TeX {label}〕")
-                flags.append("check_jats_tex")
+                view.append(label)
+                flags.append(flag)
                 return
             literal, markup = _math_text(part)
             raw.append(literal)
@@ -243,7 +288,9 @@ def _content(node: ET.Element) -> tuple[str, str, list[str]]:
     try:
         walk(node)
     except ValueError:
-        return "", "〔原文含未能展开的内容，请核对原表〕", ["check_jats_content"]
+        return "", _UNKNOWN, ["check_jats_content"]
+    finally:
+        del walk  # Otherwise this closure can keep a source cell and both readings alive.
 
     def clean(parts):
         chunks, gap = [], False
