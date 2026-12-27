@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.etree.ElementTree import Element
@@ -49,6 +49,14 @@ def _segments(chunks: list[str | Element]) -> Iterator[str | Element]:
         yield _SPACE.sub(" ", "".join(words))
 
 
+def _has_content(items: Iterable[str | Element]) -> bool:
+    """A marker counts as content even if it has no visible text."""
+    for item in items:
+        if not isinstance(item, str) or not item.isspace():
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class JatsPassage:
     """The XML path and the remote reader count different kinds of siblings."""
@@ -75,6 +83,7 @@ class _Paragraph:
     xml_path: str
     source_anchor: str
     node: Element
+    requested: bool = True
     chunks: list[str | Element] = field(default_factory=list)
     part: int = 0
 
@@ -83,10 +92,13 @@ class _Paragraph:
             self.chunks.append(text)
 
     def finish_run(self, table_mentions: bool) -> Iterator[JatsPassage]:
+        if not self.requested:
+            self.chunks.clear()
+            return
         selected = not table_mentions or _mentions_table(self.chunks)
         segments = tuple(_segments(self.chunks)) if selected else ()
-        # Even skipped runs count towards part numbers. Only normalize selected text.
-        nonempty = any(not isinstance(x, str) or not x.isspace() for x in (segments or self.chunks))
+        # Within a requested paragraph, runs without table mentions still count towards part numbers.
+        nonempty = _has_content(segments or self.chunks)
         self.chunks.clear()
         if nonempty:
             self.part += 1
@@ -113,7 +125,8 @@ class _Frame:
     closes_paragraph: bool = False
 
 
-def iter_jats_passages(body: Element, *, table_mentions: bool = False) -> Iterator[JatsPassage]:
+def iter_jats_passages(body: Element, *, table_mentions: bool = False,
+                       positions: Collection[str] | None = None, local_paths: bool = False) -> Iterator[JatsPassage]:
     """Yield nonempty prose in document order from an unnamespaced JATS body.
 
     XML paths count siblings of the same tag. The remote reader's anchor
@@ -123,9 +136,13 @@ def iter_jats_passages(body: Element, *, table_mentions: bool = False) -> Iterat
     Titles, captions, tables and note bodies belong to separate reading paths.
     Inline text is whitespace-normalized. The XML path resolves to the original element.
     The optional table filter selects explicit markers without resolving their targets.
+    Optional positions select whole paragraphs by source anchor or, with local_paths,
+    by XML path. A single string is one exact position.
     """
     if body.tag != "body":
         raise ValueError("Expected a JATS body element")
+    if isinstance(positions, str):
+        positions = (positions,)
     stack = [_Frame(_children(body, "body", "body"))]
     while stack:
         frame = stack[-1]
@@ -153,7 +170,9 @@ def iter_jats_passages(body: Element, *, table_mentions: bool = False) -> Iterat
                 if paragraph is not None:
                     paragraph.add(element.tail)
             elif tag == "p":
-                scoped = _Paragraph(path, source, element)
+                # A skipped paragraph can contain a requested one. Keep walking its children.
+                requested = positions is None or (path if local_paths else source) in positions
+                scoped = _Paragraph(path, source, element, requested)
                 scoped.add(element.text)
                 stack.append(_Frame(_children(element, path, source), scoped, element.tail, True))
             else:
@@ -432,11 +451,8 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     focus = _needles([near_text]) if near_text is not None else None
     article_type, body, aligned, status = _source(raw, doi, reading)
     matches, rows = 0, []
-    for passage in iter_jats_passages(body, table_mentions=table_mentions):
-        if source_anchor and source_anchor != passage.source_anchor:
-            continue
-        if xml_path and xml_path != passage.xml_path:
-            continue
+    for passage in iter_jats_passages(body, table_mentions=table_mentions, positions=position or None,
+                                      local_paths=bool(xml_path)):
         found, match = _match(passage, needles) if needles else ([], None)
         if needles and not found:
             continue
@@ -484,10 +500,8 @@ def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | N
     article_type, body, aligned, status = _source(raw, doi, reading)
     for position in groups:
         groups[position] = {"requested": position, "matches": 0, "locations": []}
-    for passage in iter_jats_passages(body):
-        group = groups.get(passage.xml_path if local else passage.source_anchor)
-        if group is None:
-            continue
+    for passage in iter_jats_passages(body, positions=groups, local_paths=local):
+        group = groups[passage.xml_path if local else passage.source_anchor]
         group["matches"] += 1
         if offset < group["matches"] <= offset + limit:
             group["locations"].append(_location(passage, aligned, [], None, reference_positions=reference_positions,
