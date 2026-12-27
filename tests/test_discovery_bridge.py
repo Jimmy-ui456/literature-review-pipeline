@@ -10,7 +10,7 @@ import unittest
 
 from litsearch.cli import _load_records
 from litsearch.core import merge_records
-from litsearch.discovery_bridge import bridge, convert_discovery, main
+from litsearch.discovery_bridge import _bounded_shape, bridge, convert_discovery, main
 from litsearch.models import Record
 from litsearch.topics import keyword_topic
 from scripts.run_synthetic_demo import network_blocked
@@ -736,6 +736,34 @@ class DiscoveryBridgeTests(unittest.TestCase):
     def test_normalized_rows_are_valid_records_without_unknown_fields(self):
         rows, _ = convert_discovery(self.save(report()))
         self.assertEqual(Record.from_dict(rows[0]).to_dict(), rows[0])
+
+    def test_shape_budget_counts_root_and_each_occurrence_of_a_shared_list(self):
+        # Each appearance of the same list costs 1,000 nodes including its container.
+        item = [None] * 999
+        data = [item] * 999 + [None] * 999
+        _bounded_shape(data)  # One million, including the root.
+        data.append(None)
+        with self.assertRaisesRegex(ValueError, "node budget"):
+            _bounded_shape(data)
+
+    def test_shape_budget_checks_depth_before_requesting_another_sibling(self):
+        class WideList(list):
+            def __iter__(self):
+                yield None
+                raise AssertionError("read past the first node over the depth limit")
+
+        def wrap(value):
+            for i in range(64):
+                value = [value] if i % 2 else {"item": value}
+            return value
+
+        for leaf in (None, [], {}):
+            _bounded_shape(wrap(leaf))
+        cycle = []
+        cycle.append(cycle)
+        for data in (wrap(WideList()), wrap({"child": 1}), cycle):
+            with self.assertRaisesRegex(ValueError, "nesting"):
+                _bounded_shape(data)
 
     def test_excessively_nested_provenance_is_rejected_before_writing(self):
         data = report()

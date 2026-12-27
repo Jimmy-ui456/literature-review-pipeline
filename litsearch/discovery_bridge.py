@@ -47,17 +47,24 @@ def _strings(item: dict, key: str) -> list[str]:
 
 
 def _bounded_shape(data) -> None:
-    stack = [(data, 0)]
+    # Keep one iterator per level, even for a very wide list. The root is at depth zero.
+    stack = [iter((data,))]
     nodes = 0
     while stack:
-        value, depth = stack.pop()
-        nodes += 1
-        if depth > 64 or nodes > 1_000_000:
-            raise ValueError("Discovery JSON nesting or node budget exceeded")
-        if isinstance(value, dict):
-            stack.extend((item, depth + 1) for item in value.values())
-        elif isinstance(value, list):
-            stack.extend((item, depth + 1) for item in value)
+        depth = len(stack) - 1
+        for value in stack[-1]:
+            nodes += 1
+            if depth > 64 or nodes > 1_000_000:
+                raise ValueError("Discovery JSON nesting or node budget exceeded")
+            if isinstance(value, dict):
+                stack.append(iter(value.values()))
+            elif isinstance(value, list):
+                stack.append(iter(value))
+            else:
+                continue
+            break  # Visit the child container before resuming its siblings.
+        else:
+            stack.pop()
 
 
 def _record(payload: dict) -> tuple[Record, list[str]]:
