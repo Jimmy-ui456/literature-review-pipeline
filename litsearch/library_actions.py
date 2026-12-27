@@ -104,7 +104,8 @@ def assess(results: tuple[str, ...], parent: str, *, limit: str = "20", seed: st
     cases, context = prepare_sample(runs, int(limit), int(seed))
     if not labels:
         page, filename, attention = write_assignment(_destination(parent, "blind"), cases, context)
-        return Result(f"已抽 {len(cases):,} 条。请在 {filename} 第一列填写判断，保存后选为“已填表格”。",
+        hint = "请用保留原始换行的工具按 UTF-8 编辑。" if filename.endswith(".csv") else ""
+        return Result(f"已抽 {len(cases):,} 条。请在 {filename} 第一列填写判断，保存后选为“已填表格”。{hint}",
                       page, attention)
     try:
         answers = _labels(Path(labels), cases)

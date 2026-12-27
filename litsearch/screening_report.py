@@ -55,28 +55,31 @@ def write_assignment(out: Path, cases: dict[str, _Case], context: dict) -> tuple
     sampling = context["sampling"]
     _atomic_write_text(out / "sampling.json", json.dumps(context, ensure_ascii=False, indent=2) + "\n")
     warnings = _warnings(context)
-    body = [f'<p>共 {len(names)} 个课题。程序已隐藏初筛判断，待你独立阅读。</p></header>', *warnings]
+    body = [f'<p>{len(names)} 个课题，初筛判断已隐藏。</p></header>', *warnings]
     if csv:
         body.append('<aside>内容超过 Excel 上限，已改用 CSV 保存完整字段。'
-                    '请用支持长文本的工具编辑，按 UTF-8 保存，不要用 Excel 截断摘要。</aside>')
+                    '请用能保留原始换行和长文本的工具按 UTF-8 编辑，避免用 Excel 打开后另存。</aside>')
+    body.append(f'<section><h2>填写 <a href="{sheet.name}">{sheet.name}</a></h2>')
+    if not csv:
+        body.append('<details><summary>用 CSV 保护易被改写的原文</summary>'
+                    '如回车符、_x0041_。每个目录用一个 --run。保留换行，存为 UTF-8。'
+                    '<p><code>python -m litsearch.screening_benchmark --run "结果目录" '
+                    f'--per-topic {sampling["per_topic"]:d} --seed {sampling["seed"]:d} --template blind.csv</code></p></details>')
     body += [
-        f'<section><h2>先填第一列</h2><p>在结果文件夹打开 <strong>{sheet.name}</strong>。'
-        '先定好纳入条件，再根据研究问题、题名和摘要独立选择。请保留其他列和全部记录。</p>'
-        '<ul><li><strong>纳入</strong>　值得继续读全文。</li>'
-        '<li><strong>排除</strong>　不符合研究问题。</li>'
-        '<li><strong>待定或留空</strong>　信息还不够，暂不计入比例。</li></ul>'
-        f'<nav><a href="{sheet.name}">打开待填表格</a></nav></section>',
-        '<section><h2>填完后看结果</h2><p>先保存表格。回到“抽样评测”，保留原来的结果目录、'
-        f'每个课题最多 {sampling["per_topic"]:,} 条、抽样组号 {sampling["seed"]}。'
-        '在“已填表格”中选择保存好的文件，再点“计算评测结果”。</p>'
-        '<p>复测用相同组号。换组号可重新抽取，样本可能重叠。</p>'
+        '<p>按研究问题定纳入条件，独立读题名和摘要。只填第一列，勿删行。</p>'
+        '<ul><li><strong>纳入</strong>　值得读全文</li>'
+        '<li><strong>排除</strong>　不符合研究问题</li>'
+        '<li><strong>待定或留空</strong>　信息不足，暂不计入比例</li></ul></section>',
+        '<section><h2>保存后回到“抽样评测”</h2>'
+        f'<p>复测保留原目录、每题上限 {sampling["per_topic"]:,} 条和组号 {sampling["seed"]:d}。'
+        '选“已填表格”，点“计算评测结果”。换组重抽可能重叠。</p>'
         '<table class="terms"><thead><tr><th scope="col">课题</th><th scope="col">可抽取</th>'
         '<th scope="col">本次抽到</th></tr></thead><tbody>']
     for key, row in sampling["topics"].items():
         body.append(f'<tr><th scope="row">{escape(names[key][:160])}</th>'
                     f'<td>{row["available"]:,}</td><td>{row["selected"]:,}</td></tr>')
-    body.append('</tbody></table><small>同一课题下，样本编号相同的条目只计一次。表格含原始题名与摘要，请妥善保存。</small></section>')
-    return _page(out, "blind_guide.html", f'抽到 {len(cases):,} 条，等你判断', body), sheet.name, bool(warnings) or csv
+    body.append('</tbody></table><small>同课题同编号只计一次。表含原题名与摘要，请妥善保管。</small></section>')
+    return _page(out, "blind_guide.html", f'抽到 {len(cases):,} 条', body), sheet.name, bool(warnings) or csv
 
 
 def _rate(value: float | None) -> str:
