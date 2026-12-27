@@ -454,6 +454,9 @@ class SelectedCheckTests(unittest.TestCase):
         self.assertEqual(len(records), 7)
         self.assertEqual([r["pmid"] for r in records if r["identity_checks"]], ["1002"])
         self.assertEqual({r["identity_status"] for r in records if r["pmid"] != "1002"}, {"unverified"})
+        with (result.report.parent / "review_queue.csv").open(encoding="utf-8-sig", newline="") as handle:
+            unselected = [row["PMID"] for row in csv.DictReader(handle) if "未选入本次核验" in row["下一步"]]
+        self.assertCountEqual(unselected, [r["pmid"] for r in records if r["pmid"] != "1002"])
         self.assertEqual({r["review_status"] for r in records}, {"pending"})
         self.assertEqual(before, {p: p.read_bytes() for p in self.original.directory.rglob("*") if p.is_file()})
         # A normal replay of the new directory still has no implicit network or trust.
@@ -834,6 +837,10 @@ class SelectedCheckTests(unittest.TestCase):
         self.assertEqual(len(urls), 1)
         self.assertEqual(result.checked, 0)
         self.assertTrue(all("已停止" in row["核验待查项"] for row in rows))
+        with (result.report.parent / "review_queue.csv").open(encoding="utf-8-sig", newline="") as handle:
+            stopped = [r for r in csv.DictReader(handle) if "已停止" in r["核验待查项"]]
+        self.assertEqual(len(stopped), 3)
+        self.assertTrue(all("identity_audit.csv" in row["下一步"] for row in stopped))
         def paused(url, **kwargs):
             if "api.crossref.org" in url:
                 raise NetworkError("busy", status=429)

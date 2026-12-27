@@ -180,6 +180,34 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("仍需逐条核验", html)
         self.assertNotIn("PRIVATE", html)
 
+    def test_only_unselected_rows_with_no_diagnostics_can_skip_an_empty_audit(self):
+        picked = Record("Same paper", doi="10.5555/same")
+        rows = [picked, copy.deepcopy(picked), Record("Version", pmid="123", publication_types=["Preprint"]),
+                Record("Warning", pmid="234", processing_warnings=["Review the input"]),
+                Record("Patent", pmid="345", source_ids=["EuropePMC:PAT:XX34"]),
+                Record("Stopped", pmid="456", identity_checks=[
+                    {"source": "europepmc", "status": "unavailable", "failure_category": "cancelled"}])]
+        summary, ordinary = self.queue(rows, rows)
+        self.assertEqual(self.queue(rows, rows, check_selection=[]), (summary, ordinary))
+        selected, actual = self.queue(rows, rows, check_selection=[picked])
+        self.assertEqual(summary, selected)
+        self.assertTrue(all("identity_audit.csv" in r["下一步"] for r in ordinary))
+        self.assertIn("未选入本次核验", actual[1]["下一步"])
+        self.assertIn("版本提示", actual[2]["下一步"])
+        self.assertIn("预印本", actual[2]["版本提示"])
+        for i in (1, 2):
+            self.assertNotIn("identity_audit.csv", actual[i]["下一步"])
+            ordinary[i]["下一步"] = actual[i]["下一步"]
+        self.assertEqual(actual, ordinary)
+        with self.assertRaisesRegex(ValueError, "当前批次"):
+            self.queue(rows, rows, check_selection=[picked, copy.deepcopy(rows[1])])
+
+    def test_malformed_warning_list_cannot_be_treated_as_no_warnings(self):
+        picked, invalid = Record("Chosen", pmid="123"), Record("Invalid", pmid="456")
+        invalid.processing_warnings = None
+        with self.assertRaises(TypeError):
+            self.queue([picked, invalid], [picked, invalid], check_selection=[picked])
+
     def test_only_missing_snapshots_give_the_next_step_without_a_second_lookup(self):
         checks = [{"source": source, "status": "unavailable", "failure_category": "cache_miss",
                    "reason": "private address"}

@@ -727,6 +727,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
                               f"{differing} 条合并记录存在字段差异，见 library_field_changes.csv"))
         snapshot_ranges = SnapshotRanges()
         manifest["review_queue"] = write_review_queue(out_dir, merged, candidates, library_groups=library_groups,
+                                                     check_selection=to_verify if selection is not None else None,
                                                      versions=versions, snapshot_ranges=snapshot_ranges)
         if selection is not None:
             manifest["selected_checks"] = selection.report(out_dir, to_verify, candidates)
