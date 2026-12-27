@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from litsearch.evidence import _REVIEW_CONTEXT_FIELDS
 from litsearch.synthesis import prepare
-from litsearch.synthesis_draft import _line, read_previous
+from litsearch.synthesis_draft import _contexts, _line, read_previous
 from litsearch.synthesis_sources import Claim, load_catalog
 from tests.synthesis_fixture import fixture, outline, save
 
@@ -21,6 +22,47 @@ def result(uid: str, subject: str, number: str) -> Claim:
     return Claim(uid * 24, {}, data, [1])
 
 
+class ComparisonNotesTests(unittest.TestCase):
+    @staticmethod
+    def row(uid, **fields):
+        claim = result(uid, "A", "82.1")
+        defaults = dict.fromkeys(_REVIEW_CONTEXT_FIELDS, "not_applicable")
+        claim.data["context"] = {**defaults, **claim.data["context"], **fields}
+        return claim
+
+    def test_equal_readings_can_have_different_conditions_or_metric_names(self):
+        for key in ("model", "dataset", "split", "group", "subject", "condition", "metric_name",
+                    "product", "intervention", "strain", "temperature", "duration", "geometry"):
+            with self.subTest(field=key):
+                note = _contexts([self.row("a", **{key: "left"}), self.row("b", **{key: "right"})])
+                self.assertIn(key, note)
+                self.assertIn("勿直接排名", note)
+                self.assertNotIn("left", note)
+                self.assertNotIn("right", note)
+
+    def test_optional_fields_and_existing_warnings_survive_reordering(self):
+        a = self.row("a", time="start")
+        b = self.row("b", time="end", dataset="evaluation")
+        c = self.row("c", time="start", group="test")
+        note = _contexts([a, b, c])
+        self.assertEqual(note, _contexts([c, a, b]))
+        for key in ("time", "dataset", "group"):
+            self.assertEqual(note.count(key), 1)
+
+    def test_numerical_result_and_unrecognized_notes_do_not_determine_comparability(self):
+        first = self.row("a", value="82.1", limitations="first")
+        other = self.row("b", value="78.6", limitations="second", private_note=["internal"])
+        plain = Claim("c" * 24, {}, {"kind": "qualitative"}, [1])
+        self.assertIsNone(_contexts([plain, first]))
+        self.assertEqual(_contexts([first, plain, other]), "同字段不保证可比，请核对研究对象、样本和对照")
+
+    def test_missing_optional_condition_differs_from_an_explicit_status(self):
+        unknown = self.row("a", dataset="not_reported")
+        self.assertIn("dataset", _contexts([self.row("b"), unknown]))
+        self.assertEqual(_contexts([unknown, self.row("c", dataset="not_reported")]),
+                         "同字段不保证可比，请核对研究对象、样本和对照")
+
+
 class SentenceTests(unittest.TestCase):
     def setUp(self):
         self.a, self.b = result("a", "A", "82.1"), result("b", "B", "78.6")
@@ -32,6 +74,19 @@ class SentenceTests(unittest.TestCase):
 
     def blocked(self, *args):
         return [message for level, message in self.issues(*args) if level == "阻止"]
+
+    def test_rewrite_matching_its_exact_quote_still_checks_conditions_and_ambiguity(self):
+        quote = "Model A achieved a test accuracy of 82.1%."
+        self.a.data["evidence"][0]["quote"] = quote
+        self.assertFalse(self.blocked(quote))
+        for mismatch in ({"metric": "precision"}, {"model": "Model B"}):
+            with self.subTest(mismatch=mismatch), patch.dict(self.a.data["context"], mismatch):
+                self.assertTrue(self.blocked(quote))
+        for phrase in ("Models A and B achieved a test accuracy of 82.1%.",
+                       "Training set and test set accuracy reached 82.1%."):
+            with self.subTest(phrase=phrase):
+                self.a.data["evidence"][0]["quote"] = phrase
+                self.assertTrue(self.blocked(phrase))
 
     def test_preserve_value_but_switch_metric_split_or_model(self):
         self.assertFalse(self.issues(self.a.text))

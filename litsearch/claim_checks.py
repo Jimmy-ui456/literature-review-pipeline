@@ -38,6 +38,7 @@ _CONTEXT_FIELDS = (
     "product", "host", "strain", "intervention", "comparator", "cultivation", "medium", "time", "scale",
     "target_material", "protected_material", "composition", "chemistry", "temperature", "duration", "geometry",
 )
+CHECKED_CONTEXT_FIELDS = (*_LITERAL_FIELDS, *_CONTEXT_FIELDS)
 # Explicit labels only. Do not infer ownership from word distance, especially
 # when the label is missing or there are several possible owners.
 _NAME = r"(?:[A-Z0-9][A-Za-z0-9_-]{0,35}|[a-z]|[a-z]{1,18}[-_]?\d{1,6})"
@@ -347,18 +348,28 @@ def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subje
 def _context_checks(text: str, quote: str, context: dict, local: set, parse: _Reader) -> tuple[list, list, list, bool]:
     conflicts, unchecked, missing = [], [], []
     text, quote = normalize_scientific_text(text), normalize_scientific_text(quote)
-    given, source = _labels(text), _labels(quote)
+    # Identical wording still needs ambiguity, metric and context checks.
+    same = text == quote
+    given = _labels(text)
+    source = given if same else _labels(quote)
     ambiguous = any(len(labels) > 1 for group in (given, source) for labels in group.values())
     for kind, labels in given.items():
         if source.get(kind) != labels:
             conflicts.append(kind)
     # Alphanumeric product/model codes can appear without a label. Require
     # the same complete code, never a substring (for example X-10 vs X-100).
-    if set(_CODE.findall(text)) - set(_CODE.findall(quote)):
+    if not same and set(_CODE.findall(text)) - set(_CODE.findall(quote)):
         conflicts.append("identifier")
     for field, names in _QUALIFIERS.items():
-        expected = {k for k, pattern in names.items() if re.search(pattern, text, re.I)}
-        present = {k for k, pattern in names.items() if re.search(pattern, quote, re.I)}
+        expected, present = set(), set()
+        for name, pattern in names.items():
+            qualifier = re.compile(pattern, re.I)
+            if qualifier.search(text):
+                expected.add(name)
+            if not same and qualifier.search(quote):
+                present.add(name)
+        if same:
+            present = expected
         if field in ("arm", "split") and max(len(expected), len(present)) > 1:
             ambiguous = True
         if expected and present and expected != present:
@@ -368,7 +379,7 @@ def _context_checks(text: str, quote: str, context: dict, local: set, parse: _Re
         if field == "metric" and context.get("metric") in names and any(
                 labels and context["metric"] not in labels for labels in (expected, present)):
             conflicts.append(field)
-    for field in (*_LITERAL_FIELDS, *_CONTEXT_FIELDS):
+    for field in CHECKED_CONTEXT_FIELDS:
         if field not in context:
             continue
         value = context[field]
