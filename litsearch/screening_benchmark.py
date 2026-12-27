@@ -169,6 +169,12 @@ def _input_check_files(manifest: dict) -> list[str]:
             or issues.get("file") != "import_issues.csv"
             or type(issues.get("rows")) is not int or issues["rows"] < held):
         return []
+    batch = manifest.get("batch_changes")
+    if (source.get("kind") == "combined_captures" and isinstance(batch, dict)
+            and batch.get("file") == "batch_changes.csv"):
+        removed, withheld = batch.get("removed"), batch.get("withheld")
+        if type(removed) is int and type(withheld) is int and 0 < withheld <= removed:
+            return ["batch_changes.csv", "import_issues.csv"]
     files = []
     for key in ("page_changes", "source_changes"):
         change = manifest.get(key)

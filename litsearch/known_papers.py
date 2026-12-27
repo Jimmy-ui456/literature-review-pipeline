@@ -21,6 +21,9 @@ _STATES = {
 def input_check_note(run: dict) -> str:
     """Treat a batch conflict as a reason to look locally before repeating a search."""
     files = run.get("input_check_files", [])
+    if "batch_changes.csv" in files:
+        return (f"本批冲突不一定涉及未见的 {len(run['not_in_input']):,} 个 DOI。"
+                "按 DOI 查 batch_changes.csv 的“合并后未入选”和 import_issues.csv。")
     changes = [name for name in ("page_changes.csv", "source_changes.csv") if name in files]
     hint = f"先在{'、'.join(changes)} 查看“仅第一轮”的核对原因，再" if changes else "先"
     return (f"有 {len(run['not_in_input']):,} 个 DOI 在输入中未见。本批书目冲突不一定涉及这些 DOI。"
@@ -149,6 +152,8 @@ def write_coverage(out: Path, report: dict) -> tuple[Path, bool]:
     lines.append(f'<section><h2>接下来查什么</h2><p>按{names[-1]}结果分组，点击展开查看 DOI 和核对建议。</p>')
     for key, (label, action) in _STATES.items():
         if ids := last[key]:
+            if key == "not_in_input" and last.get("input_check_files"):
+                action = "先按上方提示核对，再决定是否补检索。"
             lines.append(f'<details><summary>{label}　{len(ids):,}</summary><p>{action}</p>'
                          f'<small>{_preview(ids)}</small></details>')
     lines.append('</section><footer>查漏只比较清单中的 DOI，不代表全部文献的召回率，也不改变审核状态。'
