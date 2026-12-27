@@ -58,13 +58,10 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
     top = Alignment(wrap_text=True, vertical="top")
     center = Alignment(horizontal="center", vertical="center")
 
-    def append(number, values):
+    def formatted_row(number, size):
         cells = []
-        sheet.row_dimensions[number].height = 28 if number == 1 else 132
-        for index, text in enumerate(values):
-            cell = WriteOnlyCell(sheet, value=text)
-            if text is not None:
-                cell.data_type = "s"
+        for index in range(size):
+            cell = WriteOnlyCell(sheet)
             cell.alignment = center if number == 1 or index == 0 else top
             if number == 1:
                 cell.font, cell.fill = ink, heading
@@ -73,12 +70,30 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
             elif number % 2 == 0:
                 cell.fill = stripe
             cells.append(cell)
+        return cells
+
+    # The write-only sheet serializes each row on append. Keep styles fixed
+    # and replace every value, including blanks, before writing the next row.
+    templates = {}
+
+    def append(number, values):
+        sheet.row_dimensions[number].height = 28 if number == 1 else 132
+        style = (number == 1, number % 2)
+        cells = templates.get(style)
+        if cells is None or len(cells) != len(values):
+            cells = templates[style] = formatted_row(number, len(values))
+        for cell, text in zip(cells, values, strict=True):
+            cell.value = text
+            if text is not None:
+                cell.data_type = "s"
         sheet.append(cells)
+        del sheet.row_dimensions[number]  # Its height is already in the streamed row.
 
     try:
         append(1, headers)
         for i, row in enumerate(rows, 2):
             append(i, (None, *row))
+        templates.clear()
         buffer = BytesIO()
         book.save(buffer)
         payload = buffer.getvalue()
