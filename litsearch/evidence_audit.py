@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -17,10 +18,30 @@ from .jsonio import JSONReader, _unique_object
 
 _ID = re.compile(r"E\d+")
 _SOURCE_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
-# Match ordinary [E01] directly. Leave non-citations such as [E01 result](file) alone.
+
+# Consume the entire number and trailing whitespace before testing a separator.
+# Avoid retrying shorter prefixes in prose. Python 3.10 lacks possessive quantifiers.
+if sys.version_info >= (3, 11):
+    _DIGITS = r"\d++"
+    _GROUP_NUMBER = r"\d++\s*+"
+else:
+    _DIGITS = r"\d+"
+    _GROUP_NUMBER = r"(?=(?P<number>\d+\s*))(?P=number)"
+
+# Quickly skip prose such as [E02 to E03 title]. Then require a second ID
+# and, for a range leading a list, only further IDs and separators.
+_RANGE_SIGNS = "‥~～〜至到−‐‑‒﹣－"
+_RANGE_OP = rf"(?:(?i:to)|[{_RANGE_SIGNS}]" r"|\.{2,3}|…{1,2})"
+_RANGE_CHARS = rf"(?=[\s\dE.,、，;；{_RANGE_SIGNS}…–—tToO-]+\])"
+_MORE_IDS = rf"E\d+\s*(?:(?:[,，、;；–—-]|{_RANGE_OP})\s*E\d+\s*)*"
+_RANGE = rf"{_RANGE_CHARS}{_RANGE_OP}\s*E\d+\s*(?:\]|[,，、;；]\s*(?:{_MORE_IDS})?\])"
+
+# Only [E01] takes the direct path. The explicit-list check rereads every
+# other group from its opening bracket and never expands a range.
+_LEADING = r"(?:\s+(?:[,，、;；]\s*)?|[,，、;；]\s*)"
 _MARKER = re.compile(
-    r"\[(E\d+)\]|\[\s*(?:[,，、;；]\s*)?E\d+"
-    r"(?=\s*(?:[\[\],，、;；/–—-]|E\d|\Z))"
+    rf"\[(E{_DIGITS})\]|\[(?:E|{_LEADING}E){_GROUP_NUMBER}"
+    rf"(?:[\[\],，、;；/–—-]|E\d|\Z|{_RANGE})"
 )
 _GROUP_ITEM = re.compile(r"\s*(E\d+)\s*([,，、;；\]])")
 # Count CRLF once, at its LF. A lone CR also ends a line.
