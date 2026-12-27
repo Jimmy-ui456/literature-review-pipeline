@@ -1,4 +1,4 @@
-"""Locate ordinary prose in a local JATS body. A match is a reading aid only."""
+"""Locate prose or figure and table captions in a local JATS body. Reading aids only."""
 from __future__ import annotations
 
 import argparse
@@ -36,7 +36,7 @@ _MAX_REFERENCES = 64
 _MAX_RID = 1024
 
 
-def _segments(chunks: list[str | Element]) -> Iterator[str | Element]:
+def _segments(chunks: Iterable[str | Element]) -> Iterator[str | Element]:
     """Join transparent formatting, but keep semantic markup as a search boundary."""
     words = []
     for item in chunks:
@@ -524,6 +524,112 @@ def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str]
     return result
 
 
+def _caption_chunks(field: Element) -> Iterator[str | Element]:
+    """Keep semantic elements opaque even inside nested font changes."""
+    if field.text:
+        yield field.text
+    for child in field:
+        if child.tag in _FORMATTING:
+            yield from _caption_chunks(child)
+        else:
+            yield child
+        if child.tail:
+            yield child.tail
+
+
+def _caption_blocks(node: Element, path: str) -> Iterator[JatsPassage]:
+    # Some publishers put text directly in the caption. A title, paragraph
+    # or list interrupts that text and has its own path for separate matches.
+    if (node.tag in ("p", "title") or (node.text or "").strip()
+            or any(c.tag in _FORMATTING or (c.tail or "").strip() for c in node)):
+        yield JatsPassage(path, "", node, 1, tuple(_segments(_caption_chunks(node))))
+    counts: dict[str, int] = {}
+    for child in node:
+        if child.tag in ("title", "p", "list", "list-item", "disp-quote"):
+            counts[child.tag] = counts.get(child.tag, 0) + 1
+            yield from _caption_blocks(child, f"{path}/{child.tag}[{counts[child.tag]}]")
+
+
+def _caption_fields(parent: Element, path: str) -> Iterator[tuple[Element, str, JatsPassage]]:
+    # The remote reader stops at the figure or table. Only local paths can
+    # identify individual caption fields. Count even excluded sibling sections.
+    counts: dict[str, int] = {}
+    for obj in parent:
+        tag = obj.tag
+        if tag not in _CONTAINERS and tag not in ("p", "fig", "table-wrap", "fig-group", "table-wrap-group"):
+            continue
+        counts[tag] = counts.get(tag, 0) + 1
+        here = f"{path}/{tag}[{counts[tag]}]"
+        if tag not in ("fig", "table-wrap"):
+            if tag in ("fig-group", "table-wrap-group") or not _excluded(obj):
+                yield from _caption_fields(obj, here)
+            continue
+        for i, caption in enumerate(obj.iterfind("caption"), 1):
+            for field in _caption_blocks(caption, f"{here}/caption[{i}]"):
+                yield obj, here, field
+
+
+def _caption_label(obj: Element) -> str | None:
+    labels = obj.iterfind("label")
+    first = next(labels, None)
+    if first is None or len(first) or next(labels, None) is not None:
+        return None
+    text = first.text or ""
+    return (text.strip() or None) if len(text) <= 128 else None
+
+
+def _check_caption_ids(article: Element, rows: list[dict]) -> None:
+    # Count just the displayed identifiers, including collisions outside this page.
+    counts = {row["object_id"]: 0 for row in rows if row["object_id"]}
+    if counts:
+        for node in article.iter():
+            if (key := node.get("id")) in counts:
+                counts[key] += 1
+        for row in rows:
+            if counts.get(row["object_id"], 0) > 1:
+                row.update(object_id=None, object_id_ambiguous=True)
+
+
+def locate_captions(raw: bytes, doi: str, terms: list[str], *, source_sha256: str = "",
+                    offset: int = 0, limit: int = 20, reference_positions: bool = False) -> dict:
+    """Find caption titles and paragraphs, without reading graphics or assigning their values."""
+    checksum = _input_digest(raw, None, offset, limit)
+    if source_sha256 not in ("", checksum):
+        raise ValueError("请提供与本地原件一致的 source_sha256")
+    if not isinstance(terms, list) or not 1 <= len(terms) <= 16:
+        raise ValueError("请提供 1 至 16 个图表说明检索词")
+    needles = _needles(terms)
+    article = _checked_article(raw, doi)
+    article_type = article.get("article-type")
+    matches, rows = 0, []
+    last_object = label = None
+    for obj, path, field in _caption_fields(article.find("body"), "body"):
+        found, match = _match(field, needles)
+        if not found:
+            continue
+        matches += 1
+        if not offset < matches <= offset + limit:
+            continue
+        if obj is not last_object:
+            if len(obj.get("id", "")) > _MAX_RID:
+                raise ValueError("图表标识过长，请查阅原件")
+            label = _caption_label(obj)
+            last_object = obj
+        rows.append({"kind": obj.tag, "object_path": path, "object_id": obj.get("id") or None,
+                     "label": label, "xml_path": field.xml_path, "terms": found,
+                     **_details(field, match, reference_positions=reference_positions,
+                                context=found if reference_positions else None)})
+    _check_caption_ids(article, rows)
+    if reference_positions:
+        del article, last_object
+        _expand_positions(rows)
+    return {"status": "pending_review" if matches else "no_matching_captions",
+            "science_approval": "none", "visual_check_required": True, "scope": "body_captions",
+            "doi": norm_doi(doi), "article_type": article_type,
+            "source_sha256": checksum, "source_bytes": len(raw),
+            "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+
+
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
            source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
            offset: int = 0, limit: int = 20, reference_positions: bool = False,
@@ -663,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--doi", required=True, action=_SingleSourceValue, help="待核对文献的 DOI")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--find", action="append", default=[], help="文字片段，可重复，命中任一个即可")
+    mode.add_argument("--caption", action="append", help="查图表说明的标题和段落，可重复。读数须回原图表核对")
     mode.add_argument("--table-mentions", action="store_true", help="列出正文中带表格引用标记的片段，需提供原件校验值")
     mode.add_argument("--source-anchor", action=_SingleSourceValue, help="literature-parse-remote 输出的正文段落 anchor")
     mode.add_argument("--xml-path", action=_SingleSourceValue, help="正文段落的 xml_path，同名元素从 1 开始计数")
@@ -690,10 +797,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--context-terms 只能与正文位置一起使用，不能同时使用 --near-text")
     if args.match_rid is not None and not args.table_mentions:
         parser.error("--match-rid 只能与 --table-mentions 一起使用")
+    if args.caption and args.reading:
+        parser.error("图表说明不对应 reading.txt 行号，请去掉 --reading")
     try:
         raw = _read(args.article)
         reading = _read(args.reading) if args.reading else None
-        if batch:
+        if args.caption:
+            data = locate_captions(raw, args.doi, args.caption, source_sha256=args.source_sha256 or "",
+                                   offset=args.offset, limit=20 if args.limit is None else args.limit,
+                                   reference_positions=args.preview_columns)
+        elif batch:
             data = locate_batch(raw, args.doi, source_sha256=args.source_sha256 or "", reading=reading,
                                 source_anchors=args.batch_source_anchors, xml_paths=args.batch_xml_paths,
                                 offset=args.offset, limit=args.limit, reference_positions=args.preview_columns,
@@ -706,9 +819,10 @@ def main(argv: list[str] | None = None) -> int:
                           match_rid=args.match_rid, context_terms=args.context_terms)
         del raw, reading
     except (OSError, ValueError) as exc:
-        print(f"无法定位正文。{exc}", file=sys.stderr)
+        task = "图表说明" if args.caption else "正文"
+        print(f"无法定位{task}。{exc}", file=sys.stderr)
         return 1
-    if args.context_terms is not None:
+    if args.context_terms is not None or args.caption:
         # A dense page can include 100 parts and 16 matches per part.
         json.dump(data, sys.stdout, ensure_ascii=False, separators=(",", ":"))
         print()
