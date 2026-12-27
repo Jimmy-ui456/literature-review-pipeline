@@ -629,6 +629,98 @@ class LocationTests(unittest.TestCase):
         self.assertEqual((row["part"], row["references_complete"]), (2, True))
         self.assertEqual(row["references"], [{"type": "table", "target": "T1"}])
 
+    def test_match_rid_keeps_the_full_reference_and_focuses_the_requested_marker(self):
+        first = '<xref ref-type="table" rid="T10">10</xref>'
+        target = '<xref ref-type="table" rid="T1&#9;T2">1–2</xref>'
+        raw = article('<p>' + first + '<xref ref-type="bibr" rid="T2"/><xref ref-type="table" rid="t2"/></p>'
+                      '<p>' + first + 'x' * 800 + target + target + '<table-wrap id="T2"/>'
+                      '<sup>' + target + '</sup></p><fig id="T2"/><p>Table T2</p>')
+        opts = dict(source_sha256=hashlib.sha256(raw).hexdigest(),
+                    table_mentions=True, reference_positions=True)
+        all_rows = locate(raw, DOI, [], **opts)["locations"]
+        self.assertEqual(len(all_rows), 3)
+        self.assertNotIn("1–2", all_rows[1]["preview"])
+        found = locate(raw, DOI, [], match_rid="T2", **opts)
+        self.assertEqual((found["match_rid"], found["matches"], found["rid_unresolved"]), ("T2", 2, 0))
+        self.assertEqual((found["selection"], found["rid_matches"]), ("table_rid", 2))
+        self.assertEqual(found["science_approval"], "none")
+        one, two = found["locations"]
+        self.assertEqual([(r["xml_path"], r["part"], r["rid_status"]) for r in (one, two)],
+                         [("body/p[2]", 1, "matched"), ("body/p[2]", 2, "matched")])
+        self.assertEqual([r["target"] for r in one["references"]], ["T10", "T1\tT2", "T1\tT2"])
+        left, right = one["references"][1]["preview_columns"]
+        self.assertEqual(one["preview"][left - 1:right], "〔引用 1–2〕")
+        self.assertEqual(locate(raw, DOI, [], match_rid="T", **opts)["status"], "no_matching_passages")
+
+    def test_visible_table_target_does_not_displace_earlier_context(self):
+        raw = article('<p><xref ref-type="table" rid="A">A</xref>' + 'x' * 220 +
+                      '<xref ref-type="table" rid="B">B</xref>' + 'y' * 700 +
+                      '<xref ref-type="table" rid="C">C</xref></p>')
+        opts = dict(source_sha256=hashlib.sha256(raw).hexdigest(),
+                    table_mentions=True, reference_positions=True)
+        original, = locate(raw, DOI, [], **opts)["locations"]
+        selected, = locate(raw, DOI, [], match_rid="B", **opts)["locations"]
+        self.assertEqual(selected, dict(original, rid_status="matched"))
+
+    def test_match_rid_keeps_unresolved_parts_and_counts_them_across_pages(self):
+        target = '<xref ref-type="table" rid="T2"/>'
+        raw = article('<p><xref ref-type="table"/></p><p><xref ref-type="table" rid="T1"/></p>'
+                      '<p>' + '<xref ref-type="bibr" rid="B"/>' * 64 + target + '</p>'
+                      '<p><xref ref-type="table" rid="' + 'x' * 1025 + '"/></p><p>' + target + '</p>')
+        opts = dict(source_sha256=hashlib.sha256(raw).hexdigest(),
+                    table_mentions=True, match_rid="T2", limit=2)
+        first = locate(raw, DOI, [], **opts)
+        last = locate(raw, DOI, [], offset=2, **opts)
+        for page in (first, last):
+            self.assertEqual((page["matches"], page["rid_unresolved"], page["status"]),
+                             (4, 3, "pending_review"))
+            self.assertEqual(page["rid_matches"], 1)
+        self.assertTrue(first["more"])
+        self.assertFalse(last["more"])
+        rows = first["locations"] + last["locations"]
+        self.assertEqual([r["xml_path"] for r in rows], [f"body/p[{i}]" for i in (1, 3, 4, 5)])
+        self.assertEqual([r["rid_status"] for r in rows], ["unresolved"] * 3 + ["matched"])
+        self.assertEqual([r["references_complete"] for r in rows], [True, False, False, True])
+        absent = locate(raw, DOI, [], **dict(opts, match_rid="T3"))
+        self.assertEqual((absent["matches"], absent["rid_matches"], absent["rid_unresolved"]), (3, 0, 3))
+        self.assertEqual(absent["status"], "pending_review")
+
+    def test_match_rid_requires_one_target_and_the_same_checked_source(self):
+        raw = article('<p><xref ref-type="table" rid="T.1"/></p>')
+        digest = hashlib.sha256(raw).hexdigest()
+        for rid in ("", " T1", "T1 T2", "T1\u00a0T2", "A\n", "a" * 1025, 1):
+            with self.subTest(rid=rid), self.assertRaises(ValueError):
+                locate(raw, DOI, [], table_mentions=True, source_sha256=digest, match_rid=rid)
+        with self.assertRaises(ValueError):
+            locate(raw, DOI, [], match_rid="T.1", table_mentions=True, source_sha256="0" * 64)
+        with self.assertRaises(ValueError):
+            locate(raw, DOI, ["text"], match_rid="T.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "article.xml"
+            path.write_bytes(raw)
+            args = [str(path), "--doi", DOI, "--source-sha256", digest, "--match-rid", "T.1"]
+            with patch.object(jats_passages, "_read", wraps=jats_passages._read) as load:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main([*args, "--table-mentions"]), 0)
+                self.assertEqual(json.loads(out.getvalue())["locations"][0]["rid_status"], "matched")
+                for extra in (["--table-mentions", "--match-rid", "T.2"],
+                              ["--batch-xml-paths", "body/p[1]", "body/p[2]"]):
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        main(args + extra)
+                load.assert_called_once_with(path)
+
+    def test_table_page_counts_omitted_runs_without_formatting_them(self):
+        raw = article('<p>Introduction<table-wrap/>' +
+                      '<fig/>'.join(f'Row {i} <xref ref-type="table" rid="T{i % 2}"/>'
+                                    for i in range(100)) + '</p>')
+        options = dict(source_sha256=hashlib.sha256(raw).hexdigest(), table_mentions=True, offset=2, limit=1)
+        for rid, total, part in ((None, 100, 4), ("T0", 50, 6), ("T1", 50, 7)):
+            with patch.object(jats_passages, "_segments", wraps=jats_passages._segments) as formatted:
+                result = locate(raw, DOI, [], match_rid=rid, **options)
+            row, = result["locations"]
+            self.assertEqual((result["matches"], row["part"], result["more"]), (total, part, True))
+            self.assertEqual(formatted.call_count, 1)
+
     def test_table_mention_lookup_requires_one_selector_and_the_same_source(self):
         raw = article("<p>Table 1.</p>")
         digest = hashlib.sha256(raw).hexdigest()
