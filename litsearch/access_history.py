@@ -273,9 +273,10 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict, *, inclu
             or row.get("status") != data.get("status") or list(files) != row.get("files")
             or row.get("reason") != data.get("reason", "")):
         return failed
-    def verified(state: str, names: tuple[str, ...], reason: str = "", pdf_reason: str = "") -> Checked:
+    def verified(state: str, names: tuple[str, ...], reason: str = "", pdf_reason: str = "",
+                 caveat: str = "") -> Checked:
         hashes = tuple(files[name]["sha256"] for name in names)
-        return Checked(number, state, names, reason, pdf_reason, hashes)
+        return Checked(number, state, names, reason, pdf_reason, hashes, caveat)
 
     if data["status"] == _MATCH:
         # A success flag cannot clear a contradictory publication warning, even
@@ -316,11 +317,13 @@ def _status(directory: Path, row: dict, choice: Choice, manifest: dict, *, inclu
         reason = data.get("reason")
         if type(count) is not int or count < 0 or row.get("requests") != count or not isinstance(reason, str):
             return failed
+        from .access_report import publication_caveat
+
         if files:
             if count and (copies := _alternate_files(paper, data, row, manifest)):
-                return verified("alternate", copies, reason)
+                # _alternate_files also requires matching attempt histories.
+                return verified("alternate", copies, reason, caveat=publication_caveat(data))
             return failed
-        from .access_report import publication_caveat
 
         caveat = publication_caveat(data) if data.get("attempts") == row.get("attempts") else ""
         if reason in {"cancelled", "provider_paused", "outside_selection"}:

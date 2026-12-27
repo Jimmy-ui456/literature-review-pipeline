@@ -329,6 +329,33 @@ class DepositTests(unittest.TestCase):
                 self.assertFalse(result["files"])
                 c.request.assert_not_called()
 
+    def test_archive_does_not_clear_an_earlier_publication_caveat(self):
+        from litsearch import access_history, access_report, access_shelf
+
+        save(self.root / "search/screen", [RECORD.to_dict()])
+        cat = batch.catalog(self.root / "search")
+        c = client(work(), inventory())
+        c.request.return_value = response(PUBLIC)
+        with patch.object(batch, "ReadingClient", return_value=c):
+            dest = batch.run(cat.select([1], check_archives=True), self.root, online=True).directory
+        receipt = dest / "paper-0001/access.json"
+        data = json.loads(receipt.read_bytes())
+        summary = json.loads((dest / "summary.json").read_bytes())
+        row, = summary["items"]
+        for record in (row, data):
+            record["attempts"].insert(0, dict(stage="article", status="unconfirmed", reason="license_unconfirmed"))
+        receipt.write_text(json.dumps(data), encoding="utf8")
+        row["receipt_sha256"] = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        (dest / "summary.json").write_text(json.dumps(summary), encoding="utf8")
+        note = access_report.publication_caveat(row)
+        self.assertTrue(note)
+        result = access_shelf.build(access_shelf.Request(cat, (dest,)))
+        item, = json.loads((result.directory / "shelf.json").read_bytes())["items"]
+        self.assertEqual(item["group"], "alternate")
+        self.assertIn(note, item["note"])
+        self.assertIn("比对正式版本", item["note"])
+        self.assertEqual(access_history.inspect(cat, dest).archives, {1})
+
     def test_bad_xml_does_not_trigger_pdf_or_save_files(self):
         for n, (listed, body) in enumerate(((PUBLIC, PUBLIC + b" "), (PUBLIC, PUBLIC[:-1] + b"?"),
                                            (with_meta(LICENSE),) * 2, (PUBLIC.replace(TITLE.encode(), b"other"),) * 2)):
