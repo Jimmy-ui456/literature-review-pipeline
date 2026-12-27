@@ -13,8 +13,9 @@ from unittest.mock import patch
 from litsearch.library_actions import screen
 from litsearch.models import IDENTIFIER_CONFLICT, Record
 from litsearch.synthesis import prepare
-from litsearch.synthesis_plan import assign, find_leads, normalize_outline
+from litsearch.synthesis_plan import LEAD_GROUPS, assign, find_leads, normalize_outline
 from litsearch.synthesis_repeats import _groups, write_check_index
+from litsearch.synthesis_report import _reading
 from litsearch.synthesis_sources import Catalog, Claim, Lead, _copy_key, load_catalog
 from tests.synthesis_fixture import outline, read, save
 
@@ -39,6 +40,12 @@ def example(*rows: Lead, target=True):
 def table(path: Path):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+def reading(catalog, leads, **summary):
+    counts = {key: sum(row["复核分组"] == label for row in leads) for key, label in LEAD_GROUPS.items()}
+    info = {"lead_groups": counts, "lead_matches": sum(len(r["涉及问题"].split()) for r in leads), **summary}
+    return _reading(leads, info, catalog)
 
 
 class RepeatTests(unittest.TestCase):
@@ -135,6 +142,80 @@ class RepeatTests(unittest.TestCase):
             with self.subTest(attr=attr):
                 third = pointer(3, replace(same, **{attr: value}), signature=b"b" * 32)
                 self.assertFalse(_groups(*example(pointer(1, same), pointer(2, same), third)))
+
+    def test_report_locates_same_looking_rows_with_different_saved_references(self):
+        different = replace(BOOK, doi="10.1234/else", pmid="")
+        for field, value in (("authors", ["Other"]), ("abstract", "Private changes"),
+                             ("verified_abstract", "Private changes"), ("pmcid", "PMC1234567")):
+            with self.subTest(field=field):
+                last = pointer(3, replace(BOOK, **{field: value}), n=25, signature=b"c" * 32)
+                catalog, leads = example(pointer(2), last, pointer(1, different, n=7), pointer(1), target=False)
+                self.assertEqual(len(leads), 4)
+                original = [row.copy() for row in leads]
+                self.assertFalse(_groups(catalog, leads))
+                page = reading(catalog, leads)
+                self.assertIn("跨批对照 · 1 组", page)
+                self.assertIn("L1 与 L4", page)
+                self.assertIn("同组另见 L3", page)
+                self.assertIn('href="reading_leads.csv"', page)
+                self.assertNotIn("reading_checks.csv", page)
+                self.assertNotIn("Private changes", page)
+                self.assertNotIn("PMC1234567", page)
+                self.assertEqual(original, leads)
+
+    def test_report_does_not_infer_differences_from_a_doi_or_a_changed_log(self):
+        other = pointer(2, replace(BOOK, authors=["Other"]), signature=b"b" * 32)
+        for row in (pointer(2, signature=b"d" * 32), replace(other, title="Changed"),
+                    replace(other, pmid="7654321"), replace(other, doi="10.1234/other"),
+                    replace(other, run=1, number=7),
+                    replace(other, step="review_pdf"), replace(other, candidate=None),
+                    replace(other, copy_key=None), replace(other, caution="警告")):
+            self.assertNotIn("跨批对照", reading(*example(pointer(1), row)))
+        catalog, leads = example(pointer(1), other)
+        for field in ("涉及问题", "指定 DOI 的问题", "原复核清单操作", "按问题核对", "本地阅读"):
+            self.assertNotIn("跨批对照", reading(catalog, [leads[0], {**leads[1], field: "另查"}]))
+        catalog.runs[1]["topic_hash"] = "2" * 64
+        self.assertNotIn("跨批对照", reading(catalog, leads))
+
+    def test_report_respects_other_batches_even_outside_the_reading_list(self):
+        other = pointer(2, replace(BOOK, year="2023"), signature=b"b" * 32)
+        for warning in ("excluded", "retracted", "publication_update", "metadata_conflict"):
+            hold = replace(pointer(3, step=warning), title="Unrelated", doi="")
+            for rows in permutations([pointer(1), other, hold]):
+                catalog, leads = example(*rows)
+                self.assertEqual(len(leads), 2)
+                self.assertNotIn("跨批对照", reading(catalog, leads))
+        catalog, leads = example(pointer(1), other)
+        catalog.claims["id"] = Claim("id", {"doi": DOI, "pmid": ""}, {}, [3])
+        self.assertNotIn("跨批对照", reading(catalog, leads))
+
+    def test_report_keeps_the_differing_pair_in_a_bounded_preview(self):
+        many = [pointer(i) for i in range(1, 31)]
+        last = pointer(31, replace(BOOK, journal="Other"), signature=b"b" * 32)
+        page = reading(*example(*many, last))
+        self.assertIn("L1 与 L31", page)
+        self.assertIn("L15，还有 15 条未列出", page)
+        self.assertNotIn("L16", page)
+        self.assertEqual(page.count("表头不计"), 1)
+
+    def test_many_comparisons_preserve_the_exact_index_and_label_the_preview(self):
+        batch = []
+        for i in range(34):
+            book = replace(BOOK, doi=f"10.1234/study-{i}", pmid="")
+            changed = replace(book, year="2025") if i < 33 else book
+            batch.extend([pointer(1, book, n=i+2), pointer(2, changed, n=i+2)])
+        catalog, leads = example(*batch, target=False)
+        with tempfile.TemporaryDirectory() as directory:
+            stats = write_check_index(Path(directory), catalog, leads)
+            checks = table(Path(directory) / "reading_checks.csv")
+        self.assertEqual(stats, {"check_rows": 67, "repeat_groups": 1, "repeat_rows": 1})
+        self.assertEqual(checks[33]["线索表记录序号"], "L34 L68")
+        page = reading(catalog, leads, **stats)
+        self.assertIn("跨批对照 · 33 组", page)
+        self.assertIn("这里只列出前 32 组", page)
+        self.assertIn("L32 与 L66", page)
+        self.assertNotIn("L33 与 L67", page)
+        self.assertEqual(page.count("表头不计"), 1)
 
     def test_flagged_or_unidentified_rows_are_never_copies(self):
         for values in (dict(doi="", pmid=""), dict(doi="invalid"), dict(pmid="0"), dict(source_notices=[{}]),
