@@ -31,10 +31,11 @@ else:
 # Quickly skip prose such as [E02 to E03 title]. Then require a second ID
 # and, for a range leading a list, only further IDs and separators.
 _RANGE_SIGNS = "‥~～〜至到−‐‑‒﹣－"
-_RANGE_OP = rf"(?:(?i:to)|[{_RANGE_SIGNS}]" r"|\.{2,3}|…{1,2})"
-_RANGE_CHARS = rf"(?=[\s\dE.,、，;；{_RANGE_SIGNS}…–—tToO-]+\])"
-_MORE_IDS = rf"E\d+\s*(?:(?:[,，、;；–—-]|{_RANGE_OP})\s*E\d+\s*)*"
-_RANGE = rf"{_RANGE_CHARS}{_RANGE_OP}\s*E\d+\s*(?:\]|[,，、;；]\s*(?:{_MORE_IDS})?\])"
+_RANGE_OP = r"(?:(?i:to)|[" + _RANGE_SIGNS + r"]|\.{2,3}|…{1,2})"
+_RANGE_CHARS = rf"(?=[\s\dE.,、，;；/{_RANGE_SIGNS}…–—tToO-]+\])"
+# Broken separators must not hide a range. Keep adjacent codes like E03E04 intact.
+_RANGE_TOKEN = rf"(?:[,，、;；/–—-]|(?<!\d)E\d+|{_RANGE_OP}\s*E\d+)"
+_RANGE = rf"{_RANGE_CHARS}{_RANGE_OP}\s*E\d+(?:\s*{_RANGE_TOKEN})*\s*\]"
 
 # Only [E01] takes the direct path. The explicit-list check rereads every
 # other group from its opening bracket and never expands a range.

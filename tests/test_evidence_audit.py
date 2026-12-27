@@ -348,14 +348,16 @@ class EvidenceAuditTests(unittest.TestCase):
                            "[ E2 TO\r\nE120 ](file)", "[E02至E03]", "[E02 到 E03]", "[E02~E03]",
                            "[E02～E03]", "[E02〜E03]", "[E02−E03]", "[E02‑E03]", "[E02－E03]",
                            "[E02‥E03]", "[E02toE03]", "[E02 to E03, E04]", "[E04, E02 to E03]",
-                           "[E02..E03、E04 至 E06；E08]", "[E02 to E03,]"):
+                           "[E02..E03、E04 至 E06；E08]", "[E02 to E03,]", "[E02 to E03, E04,]",
+                           "[E02到E03,,E04]", "[E02..E03/E04]", "[E02～E03、E04 E05]", "[E02…E03, E04/E05]"):
                 with self.subTest(marker=marker):
                     draft.write_bytes(("[E01]\r\nLater " + marker).encode())
                     with self.assertRaisesRegex(ValueError, "explicitly on line 2,"):
                         gate(evidence, draft)
 
             draft.write_bytes(b"[E01]\r[E02 to E03 title](file) [E04..csv] [E05 to study] [E06 to E07x] "
-                              b"[E02 to E03, see appendix](link) [E02..E04, E05 index]\r[E08]")
+                              b"[E02 to E03, see appendix](link) [E02..E04, E05 index] "
+                              b"[E02 to E03, 2026] [E02 to E03E04]\r[E08]")
             report = evidence_audit.review_map(evidence, draft, columns=True)
             self.assertEqual(report["draft_columns"], {"E01": {"1": [2]}, "E08": {"3": [2]}})
             self.assertEqual(report["gate"]["issues"], ["E08: missing evidence"])
