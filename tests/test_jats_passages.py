@@ -120,6 +120,78 @@ def article(body, *, doi=DOI, extra=""):
 
 
 class LocationTests(unittest.TestCase):
+    def test_near_text_moves_only_the_bound_preview_and_recomputes_columns(self):
+        raw = article('<sec><title>Title</title><p id="chosen">' + "ß " * 400
+                      + 'Test <italic>score</italic> 0.93 <xref ref-type="bibr" rid="r1">1</xref>.</p>'
+                      + '<p id="other">Test score 0.93 in another condition.</p></sec>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), source_anchor="body/sec[1]/p[2]",
+                    reference_positions=True)
+        default = locate(raw, DOI, [], **args)
+        self.assertNotIn("0.93", default["locations"][0]["preview"])
+        focused = locate(raw, DOI, [], near_text=" TEST  score 0.93 ", **args)
+        row, = focused["locations"]
+        self.assertEqual((focused["matches"], focused["science_approval"]), (1, "none"))
+        self.assertEqual((row["id"], row["part"], row["terms"]), ("chosen", 1, ["TEST score 0.93"]))
+        self.assertTrue(row["focus_matched"])
+        self.assertIn("Test score 0.93", row["preview"])
+        self.assertNotIn("another", row["preview"])
+        self.assertEqual(row, {**locate(raw, DOI, ["TEST score 0.93"], reference_positions=True)["locations"][0],
+                               "focus_matched": True})
+        miss = locate(raw, DOI, [], near_text="another condition", **args)
+        self.assertIs(miss["locations"][0].pop("focus_matched"), False)
+        self.assertEqual(miss, default)
+
+    def test_bound_focus_does_not_filter_split_parts_or_search_hidden_text(self):
+        raw = article('<p>Start<table-wrap><caption>focus</caption></table-wrap>focus after</p>'
+                      '<p>fo<xref ref-type="bibr" rid="r2">cus</xref>cus</p>')
+        args = dict(source_sha256=hashlib.sha256(raw).hexdigest(), limit=1, near_text="focus",
+                    xml_paths=["body/p[2]", "body/p[1]", "body/p[9]"])
+        result = jats_passages.locate_batch(raw, DOI, **args)
+        other, first, missing = result["results"]
+        self.assertFalse(other["locations"][0]["focus_matched"])
+        self.assertFalse(first["locations"][0]["focus_matched"])
+        self.assertTrue(first["more"])
+        self.assertEqual(first["matches"], 2)
+        self.assertEqual((missing["status"], missing["locations"]), ("no_matching_passages", []))
+        after = jats_passages.locate_batch(raw, DOI, offset=1, **args)["results"][1]
+        self.assertEqual(after["locations"][0]["part"], 2)
+        self.assertTrue(after["locations"][0]["focus_matched"])
+        self.assertEqual(after["locations"][0]["terms"], ["focus"])
+
+    def test_preview_focus_requires_a_valid_position_and_same_file(self):
+        raw = article("<p>measurement</p>")
+        h = hashlib.sha256(raw).hexdigest()
+        for term in ("", " \n", "x" * 201, 0):
+            with self.subTest(term=term), self.assertRaises(ValueError):
+                locate(raw, DOI, [], xml_path="body/p[1]", source_sha256=h, near_text=term)
+        for params in ({}, {"table_mentions": True, "source_sha256": h},
+                       {"xml_path": "body/p[1]", "source_sha256": "0" * 64}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                locate(raw, DOI, [], near_text="measurement", **params)
+        with self.assertRaises(ValueError):
+            locate(raw, DOI, ["measurement"], near_text="measurement")
+
+    def test_focus_cli_keeps_find_abbreviation_and_rejects_ambiguous_modes_before_io(self):
+        raw = article("<p>First.</p><p>Second.</p>")
+        args = ["input.xml", "--doi", DOI]
+        bound = ["--source-sha256", hashlib.sha256(raw).hexdigest()]
+        with patch.object(jats_passages, "_read", return_value=raw) as read:
+            for mode in (["--find", "First"], ["--table-mentions", *bound],
+                         ["--xml-path", "body/p[1]", *bound, "--near-text", "other"]):
+                with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(args + mode + ["--near-text", "First"])
+            read.assert_not_called()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + ["--f", "First"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["matches"], 1)
+            read.reset_mock()
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + bound + ["--batch-source-anchors", "body/p[2]", "body/p[1]",
+                                                      "--near-text", "Second"]), 0)
+            self.assertEqual(read.call_count, 1)
+            groups = json.loads(out.getvalue())["results"]
+            self.assertEqual([g["locations"][0]["focus_matched"] for g in groups], [True, False])
+
     def setUp(self):
         offline = patch("socket.socket.connect", side_effect=AssertionError("unexpected network"))
         offline.start()

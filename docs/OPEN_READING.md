@@ -115,6 +115,16 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha
 - `preview` 是定位预览。引用、上下标和公式单独标记，不跨标记拼接检索。只在公式中出现的值、表格、图注、脚注和补充材料请另查原件。`references` 列出整个段落片段的交叉引用，最多 64 个。即使 `references_complete` 为真，也可能有引用落在预览外。为假时请回查全部引用。
 - 需要核对引用位置时，在以上单项或批量命令中加 `--preview-columns`，输出紧凑 JSON。`references` 中的 `preview_columns` 给出标记在 `preview` 内的起止列，包含两端。按 Unicode 码点从 1 数，开头若有 `…`，它占第 1 列。`null` 表示标记未完整显示，其中 `clipped: true` 表示只显示了一部分。多个引用可能共用一个 `〔上标〕` 或 `〔下标〕`。请回原文核对每个目标与论断的关系，位置本身不能证明引用支持论断。
 
+已知段落很长、要核对的读数在预览外时，在单段或批量位置命令中加一次 `--near-text`。例如要看原段中首次出现 `0.93` 的上下文，可以运行下面的命令。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --xml-path "body/sec[1]/p[2]" --source-sha256 "<原报告的完整校验值>" --near-text "0.93" --preview-columns
+```
+
+短语最多 200 个字符，忽略大小写并合并空白。每个返回片段单独查找，找到时 `focus_matched` 为真，未找到时为假并保留原预览。位置、片段数和分页不变，若 `more` 为真请继续查后页。该选项输出紧凑 JSON，不能与 `--find` 或 `--table-mentions` 合用。
+
+这是文字匹配。`0.93` 也会命中 `0.938`，请比对完整读数、单位、条件和对应结论。其他段落中的命中不会移到这里。
+
 从表格回查正文时，用原报告的文件校验值按页列出带表格引用标记的片段，无须先知道表名和段落路径。
 
 ```powershell
