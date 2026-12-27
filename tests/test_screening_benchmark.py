@@ -613,6 +613,23 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         self.assertIn("不一定涉及", messages.getvalue())
         self.assertIn("import_issues.csv", messages.getvalue())
 
+    def test_combined_check_requires_actual_held_removals_and_fixed_filenames(self):
+        from litsearch.screening_benchmark import _input_check_files
+
+        good = {"file": "batch_changes.csv", "removed": 2, "withheld": 1}
+        data = {"kind": "combined_captures", "counts": {"withheld_conflicting_candidates": 1}}
+        manifest = {"input": data, "import_issues": {"file": "import_issues.csv", "rows": 3},
+                    "batch_changes": good}
+        self.assertEqual(_input_check_files(manifest), ["batch_changes.csv", "import_issues.csv"])
+        for invalid in (None, [], {}, {**good, "file": "../batch_changes.csv"},
+                        {**good, "removed": True}, {**good, "removed": "2"}, {**good, "removed": 0},
+                        {**good, "withheld": True}, {**good, "withheld": 0}, {**good, "withheld": 3}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(_input_check_files({**manifest, "batch_changes": invalid}), ["import_issues.csv"])
+        self.assertEqual(_input_check_files({**manifest, "input": {**data, "kind": "other"}}),
+                         ["import_issues.csv"])
+        self.assertEqual(_input_check_files({**manifest, "import_issues": None}), [])
+
     def test_known_input_hints_reject_untrusted_paths_counts_and_unrelated_cases(self):
         from litsearch.screening_benchmark import known_coverage
 

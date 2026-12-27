@@ -102,6 +102,32 @@ class CollectionTests(unittest.TestCase):
         self.assertIn("核对原因", result.report.read_text(encoding="utf8"))
         self.assertEqual(result.network, 0)
 
+    def test_known_check_routes_merged_holds_without_guessing_which_dois_are_affected(self):
+        from litsearch import known_papers, screening_benchmark
+
+        issue = self.search("photonic fibre", [crossref_article("one", "Unrelated photonic fibre")], journal=True)
+        screen = self.join(self.first, issue).report.parent
+        known = self.root / "known.csv"
+        known.write_text("DOI\n10.1234/one\n10.1234/unseen\n", encoding="utf8")
+        out = self.root / "audit"
+        out.mkdir()
+        with network_blocked(), contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(screening_benchmark.main([
+                "--run", str(screen), "--known-dois", str(known), "--output", str(out / "cli.json")]), 0)
+            report = read(out / "cli.json")
+            page, _ = known_papers.write_coverage(out, report)
+        run, = report["runs"]
+        self.assertEqual(run["not_in_input"], ["10.1234/one", "10.1234/unseen"])
+        self.assertEqual(run["input_check_files"], ["batch_changes.csv", "import_issues.csv"])
+        html = page.read_text(encoding="utf8")
+        for text in (log.getvalue(), html):
+            self.assertIn("batch_changes.csv", text)
+            self.assertIn("合并后未入选", text)
+            self.assertIn("import_issues.csv", text)
+            self.assertIn("不一定涉及", text)
+            self.assertNotIn("仅第一轮", text)
+        self.assertNotIn("在原数据库用 DOI 查找", html)
+
     def test_hidden_title_space_is_locatable_without_unlocking_the_doi(self):
         extra = self.search("photonic fibre", [crossref_article("one", "Photonic\u00a0fiber for sensing")],
                             journal=True)
