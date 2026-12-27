@@ -93,6 +93,56 @@ class IdentifierPicks(unittest.TestCase):
                 patch.object(ui, "_confirm", side_effect=AssertionError):
             return ui._pick(parent, catalog)
 
+    def test_single_queue_key_is_exact_but_still_needs_a_manual_pick(self):
+        rows = (*self.rows, paper(4, "ß"), paper(5, "ss"))
+        checks = tuple(selected_checks.Choice(c.number, c.title, c.year, c.doi, c.pmid, "a" * 64, True)
+                       for c in rows)
+
+        def exercise(entry, buttons, filters, visible):
+            for value, number in (("doi:10.5555/A", 1), (" doi:10.5555/a#b\r\n", 3),
+                                  ("pmid:123", 1), ("pmid:1234\n", 2),
+                                  ("doi:10.5555/ß", 4), ("doi:10.5555/SS", 5)):
+                entry.set(value)
+                self.assertEqual(len(visible), 1, value)
+                self.assertIn(f"Paper {number}", visible[0])
+                self.assertNotIn("已选", visible[0])
+            entry.set("10.5555/a")
+            self.assertEqual(len(visible), 3)  # Bare identifiers remain substring searches.
+            entry.set("Paper")
+            self.assertEqual(len(visible), 5)
+            entry.set("pmid:1234")
+            buttons[None]()
+            self.assertFalse(filters["只看已选"].get())
+            self.assertIn("已选", visible[0])
+            buttons[None]()
+            self.assertNotIn("已选", visible[0])
+            entry.set("doi:10.5555/a#b")
+            buttons[None]()
+
+        for catalog in (selected_checks.Catalog(Mock(), "0" * 64, checks),
+                        access_batch.Catalog(Path("screen"), "0" * 64, rows, 0)):
+            with self.subTest(catalog=type(catalog)):
+                self.assertEqual(self.pick(catalog, exercise).choices, catalog.choices[2:3])
+
+    def test_single_key_cannot_match_a_title_or_ignore_a_hidden_collision(self):
+        rows = (replace(self.rows[0], title="doi:10.5555/missing pmid:444"),
+                self.rows[1], replace(paper(3, "a", "1234"), abstract_gap=True))
+        catalog = access_batch.Catalog(Path("screen"), "0" * 64, rows, 0)
+
+        def exercise(entry, buttons, filters, visible):
+            buttons[None]()
+            for value in ("doi:10.5555/missing", "pmid:444", "doi:10.5555/a", "pmid:1234"):
+                entry.set(value)
+                self.assertFalse(visible, value)
+                buttons[None]()
+            buttons["只看已选"]()
+            entry.set("doi:10.5555/aa")
+            self.assertFalse(visible)
+            entry.set("")
+            self.assertEqual(len(visible), 1)
+
+        self.assertEqual(self.pick(catalog, exercise).choices, rows[:1])
+
     def test_rejected_edit_cannot_apply_the_previous_group_or_drop_a_pick(self):
         papers = tuple(paper(i, f"a{i}", str(100 + i)) for i in range(1, 6))
         checks = tuple(selected_checks.Choice(c.number, c.title, c.year, c.doi, c.pmid, "a" * 64, True)
