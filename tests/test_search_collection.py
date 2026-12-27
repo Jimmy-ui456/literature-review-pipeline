@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from litsearch import access_batch, public_search as search, search_assistant, search_collection as combined
+from litsearch.models import Record
 from litsearch.net import NetworkError
 from scripts.run_synthetic_demo import network_blocked
 from tests.test_discovery import FakeClient, article, crossref_article, crossref_page, page
@@ -141,6 +142,65 @@ class CollectionTests(unittest.TestCase):
         self.assertTrue(any("不换行空格" in r["下一步"] for r in rows))
         self.assertNotIn("10.1234/one", {item.doi for item in access_batch.catalog(root).choices})
         self.assertEqual(result.network, 0)
+
+    def test_earlier_hold_keeps_the_fields_to_check_when_combined(self):
+        issue = self.search("photonic fibre", [
+            article("593", "Photonic fiber for sensing", doi="10.1234/one"),
+            article("594", "Unrelated photonic fibre", doi="10.1234/one"),
+            article("450", "Photonic fibre at sea", doi="10.1234/three")])
+        counts = read(issue / "screen/run_manifest.json")["input"]["counts"]
+        self.assertEqual(counts["withheld_conflicting_candidates"], 1)
+        screen = self.join(self.first, issue).report.parent
+        with (screen / "batch_changes.csv").open(encoding="utf-8-sig", newline="") as f:
+            row, = (r for r in csv.DictReader(f) if r["DOI"] == "10.1234/one")
+        self.assertEqual((row["变化"], row["原始批次"]), ("合并后未入选", "1"))
+        self.assertIn("原批", row["核对原因"])
+        self.assertIn("PMID", row["核对原因"])
+        self.assertIn("题名", row["核对原因"])
+        self.assertEqual(row["核对文件"], "import_issues.csv")
+        self.assertEqual(read(screen / "run_manifest.json")["batch_changes"]["withheld"], 1)
+        self.assertNotIn("10.1234/one", {item.doi for item in access_batch.catalog(screen).choices})
+
+    def test_prior_hold_keeps_notice_priority_and_uses_only_known_labels(self):
+        entry = {"candidate_id": "id", "identifiers": ["doi:10.1234/one"], "withheld": True,
+                 "previously_withheld": True, "conflicts": {"other": []}, "computed_conflicts": {}}
+        info = {"candidates": [entry], "observations": []}
+        self.assertEqual(combined._held_reasons(info)["10.1234/one"], "原批次已有未解决的冲突")
+        entry["computed_conflicts"] = {"pages": [], "title": [], "author_count": []}
+        entry["conflicts"]["title"] = []
+        label = combined._held_reasons(info)["10.1234/one"]
+        self.assertIn("题名、页码、作者条目数", label)
+        self.assertEqual(label.count("题名"), 1)
+        self.assertNotIn("other", label)
+        entry["withheld_unresolved_id_or_notice"] = True
+        self.assertEqual(combined._held_reasons(info)["10.1234/one"], "标识符或更新通知待核对")
+        info["observations"].append({"candidate_id": "id", "observation": {"payload": {"doaj_hold": "notice"}}})
+        self.assertIn("撤稿或更正", combined._held_reasons(info)["10.1234/one"])
+
+    def test_batch_report_counts_distinct_dois_without_dropping_or_reordering_rows(self):
+        with network_blocked():
+            collection = combined.load([str(self.first), str(self.other)])
+        candidates = [Record(title="First", doi="10.1234/ONE"),
+                      Record(title="No identifier"),
+                      Record(title="Same DOI", doi="https://doi.org/10.1234/one")]
+        report = collection.report(self.root, candidates)
+        with (self.root / report["file"]).open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(report["distinct"], 1)
+        self.assertEqual([r["题名"] for r in rows[:3]], ["First", "No identifier", "Same DOI"])
+        self.assertEqual([r["变化"] for r in rows[:3]], ["首批已入选", "无 DOI", "首批已入选"])
+        self.assertEqual([r["DOI"] for r in rows[:3]], ["10.1234/one", "", "10.1234/one"])
+        self.assertEqual(len(rows[3:]), report["removed"])
+        self.assertTrue(rows[3:])
+        self.assertTrue(all(r["核对文件"] == "screening_decisions.csv" for r in rows[3:]))
+
+        # A late failure must not publish just the retained rows.
+        previous = (self.root / report["file"]).read_bytes()
+        collection.first_seen.clear()
+        with self.assertRaises(KeyError):
+            collection.report(self.root, candidates)
+        self.assertEqual((self.root / report["file"]).read_bytes(), previous)
+        self.assertFalse(list(self.root.glob("*.part")))
 
     def test_batch_checks_show_notice_before_display_differences(self):
         case = {"candidate_id": "doi:10.1234/one", "identifiers": ["doi:10.1234/one"],

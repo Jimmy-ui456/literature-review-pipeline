@@ -23,7 +23,7 @@ def _held_reasons(provenance: dict) -> dict[str, str]:
     for entry in provenance["candidates"]:
         if not entry["withheld"]:
             continue
-        fields = set(entry["conflicts"]) | set(entry["computed_conflicts"])
+        fields = entry["conflicts"] | entry["computed_conflicts"]
         labels = [v for k, v in CONFLICT_FIELDS.items() if k in fields]
         if "author_count" in fields:
             labels.append("作者条目数")
@@ -32,7 +32,7 @@ def _held_reasons(provenance: dict) -> dict[str, str]:
         elif entry.get("withheld_unresolved_id_or_notice"):
             reason = "标识符或更新通知待核对"
         elif entry.get("previously_withheld"):
-            reason = "原批次已有未解决的冲突"
+            reason = "原批次暂扣，查" + "、".join(labels) if labels else "原批次已有未解决的冲突"
         else:
             reason = "来源不一致，请核对" + ("、".join(labels) or "题录与版本")
         for key in entry["identifiers"]:
@@ -72,28 +72,32 @@ class Collection:
             manifest["input"]["openaire_attribution"] = CREDIT
 
     def report(self, directory: Path, candidates: list[Record]) -> dict:
-        links = {v["source_id"]: v["observation"]["batch"] for v in self.provenance["observations"]}
         union = set().union(*self.original)
-        current = {d for r in candidates if (d := norm_doi(r.doi))}
-        rows = []
-        for n, r in enumerate(candidates, 1):
-            sources = sorted({links[s] for s in r.source_ids if s in links})
-            doi = norm_doi(r.doi)
-            state = ("无 DOI" if not doi else "首批已入选" if doi in self.original[0] else
-                     "后续批次补入" if doi in union else "合并后新命中")
-            rows.append({"合并序号": n, "变化": state, "原始批次": " / ".join(map(str, sources)),
-                         "DOI": doi, "题名": r.title, "年份": r.year})
+        dois = [norm_doi(r.doi) for r in candidates]
+        current = set(dois)
+        current.discard("")
         missing = union - current
         reasons = _held_reasons(self.provenance) if missing else {}
-        for doi in sorted(missing):
-            title, year = self.first_seen[doi]
-            parts = [str(i) for i, ds in enumerate(self.original, 1) if doi in ds]
-            rows.append({"合并序号": "", "变化": "合并后未入选", "原始批次": " / ".join(parts),
-                         "DOI": doi, "题名": title, "年份": year,
-                         "核对原因": reasons.get(doi, "请按 DOI 核对合并后的筛选结果与更新提示"),
-                         "核对文件": "import_issues.csv" if doi in reasons else "screening_decisions.csv"})
+
+        def rows():
+            links = {v["source_id"]: v["observation"]["batch"] for v in self.provenance["observations"]}
+            for n, (r, doi) in enumerate(zip(candidates, dois, strict=True), 1):
+                sources = sorted({links[s] for s in r.source_ids if s in links})
+                state = ("无 DOI" if not doi else "首批已入选" if doi in self.original[0] else
+                         "后续批次补入" if doi in union else "合并后新命中")
+                yield {"合并序号": n, "变化": state, "原始批次": " / ".join(map(str, sources)),
+                       "DOI": doi, "题名": r.title, "年份": r.year}
+            batches = [(str(i), ds) for i, ds in enumerate(self.original, 1)]
+            for doi in sorted(missing):
+                title, year = self.first_seen[doi]
+                parts = [number for number, ds in batches if doi in ds]
+                yield {"合并序号": "", "变化": "合并后未入选", "原始批次": " / ".join(parts),
+                       "DOI": doi, "题名": title, "年份": year,
+                       "核对原因": reasons.get(doi, "请按 DOI 核对合并后的筛选结果与更新提示"),
+                       "核对文件": "import_issues.csv" if doi in reasons else "screening_decisions.csv"}
+
         name = "batch_changes.csv"
-        _write_csv(directory / name, rows, ["合并序号", "变化", "原始批次", "DOI", "题名", "年份", "核对原因", "核对文件"])
+        _write_csv(directory / name, rows(), ["合并序号", "变化", "原始批次", "DOI", "题名", "年份", "核对原因", "核对文件"])
         return {"file": name, "first": len(self.original[0]), "before": len(union), "distinct": len(current),
                 "added": len(current - self.original[0]), "lost_first": len(self.original[0] - current),
                 "removed": len(missing), "withheld": len(missing & reasons.keys()),
