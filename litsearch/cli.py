@@ -389,8 +389,22 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         previous_round: tuple[int, dict] | None = None, local_terms: tuple[str, ...] = (),
         source_baseline: dict | None = None, collection=None,
         snapshot_scope: SnapshotScope | None = None) -> dict[str, Any]:
+    local_pdf = selection.local_pdf if selection is not None else None
+    if local_pdf is not None and (
+        snapshot_scope is None or args.skip_pdf_extraction or args.download_pdfs
+        or args.cache_max_age_days > 7 or Path(args.pdf_dir) != local_pdf.root
+        or local_terms != selection.selection.search.local_terms or previous_round is not None
+        or source_baseline is not None
+    ):
+        raise ValueError("单篇 PDF 只能与原选篇和有效的本地核验快照一起核对。")
+    if local_pdf is not None:
+        # Reject network and redirected paths before the general output
+        # directory guard can resolve the library.
+        local_pdf.checked_path()
+    # A single, explicitly bound PDF never enables library discovery.
+    skip_library = args.skip_pdf_extraction or local_pdf is not None
     if snapshot_scope is not None and not (
-        args.from_discovery and args.skip_download and args.skip_pdf_extraction
+        args.from_discovery and args.skip_download and skip_library
         and not (args.verify_online or args.refresh_verification or args.review_decisions
                  or args.supplement_manifest or collection)
         and (selection is None or (selection.client is None
@@ -400,7 +414,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
     if selection is not None and not (
         args.from_discovery and (snapshot_scope is not None or
                                  (args.verify_online and args.refresh_verification and selection.client is not None))
-        and args.skip_download and args.skip_pdf_extraction and args.verification_workers == 1
+        and args.skip_download and skip_library and args.verification_workers == 1
         and not (args.from_library or args.from_json or args.review_decisions or args.supplement_manifest)
     ):
         raise ValueError("选篇核验仅适用于单次公开检索，不支持下载或导入审核决定。")
@@ -423,7 +437,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         from .local_spellings import expand
         if (not args.from_discovery or not isinstance(topic, KeywordTopic) or args.score_threshold
                 or args.review_decisions or args.supplement_manifest or args.merge_by_id_only
-                or not args.skip_download or not args.skip_pdf_extraction or (args.verify_online and selection is None)):
+                or not args.skip_download or not skip_library or (args.verify_online and selection is None)):
             raise ValueError("补筛仅适用于原始公开关键词检索。")
         original_topic = topic
         topic = expand(original_topic, local_terms)
@@ -661,9 +675,12 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
         # Re-screen authoritative abstracts. Keep ALL records and identity failures in
         # the audit instead of letting a conflict disappear behind relevance filtering.
         write_records_json(out_dir / "pre_download_records.json", candidates)
-        offline_pdf_recovery = offline and not args.skip_pdf_extraction and not active_pdf_download
+        offline_pdf_recovery = offline and not skip_library and not active_pdf_download
         pdf_text_cache = PdfTextCache() if active_pdf_download and not args.skip_pdf_extraction else None
-        if active_pdf_download:
+        if local_pdf is not None:
+            events.extend(local_pdf.extract(selection.selection, merged, candidates, args.max_pdf_pages))
+            manifest["selected_pdf"] = {"number": local_pdf.number, "doi": local_pdf.doi, "sha256": local_pdf.sha256}
+        elif active_pdf_download:
             verified = [rec for rec in candidates if rec.identity_status == "verified"]
             # download_pdfs validates serialized paths itself; preserve them until
             # that check so even undersized historical PDFs receive a rejection record.
@@ -678,7 +695,7 @@ def run(args: argparse.Namespace, *, selection: SelectedChecks | None = None,
                           log_path=out_dir / "pdf_download_log.csv"))
         elif not offline_pdf_recovery:
             link_existing_pdfs(candidates, pdf_dir)
-        if not args.skip_pdf_extraction:
+        if not skip_library:
             if offline_pdf_recovery:
                 events.extend(enrich_from_pdfs(candidates, max_pages=args.max_pdf_pages, offline_pdf_dir=pdf_dir))
             else:

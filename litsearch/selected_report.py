@@ -154,13 +154,20 @@ def _fields(record: Record) -> str:
     return table
 
 
-def _article(record: Record, row: dict, index: int) -> str:
+def _article(record: Record, row: dict, index: int, pdf_count: int | None = None) -> str:
     hold = row["身份核验"] != "verified" or bool(row["版本提示"]) or row["保留为候选"] != "是"
     ids = " · ".join(f"{key} {row[key]}" for key in ("DOI", "PMID") if row[key])
     notes = []
     for field in ("摘要补查", "核验待查项", "版本提示", "更新通知DOI", "新发现未转发的DOI"):
         if row.get(field):
             notes.append(f'<p>{field}　{_value(row[field], 1000)}</p>')
+    if pdf_count is not None:
+        status = (f"可送审的正文卡 {pdf_count} 张，仍需逐项复核。" if pdf_count
+                  else "未生成可送审的正文卡，请查看原件和提取提示。")
+        notes.append(f'<p>本次指定的 PDF 已通过身份和文件校验。{status}</p>'
+                     f'<p>文件 SHA-256　<code>{escape(record.pdf_sha256)}</code></p>'
+                     f'<p>在<a href="evidence_cards.json">证据卡</a>中查找本篇的 record_hash　'
+                     f'<code>{escape(row["record_hash"])}</code></p>')
     return f"""<article id="item-{index}" class="{'hold' if hold else 'matched'}">
 <header><span class="eyebrow">本次初筛编号 {row['编号']}</span>
 <span class="status">{escape(row['核验结果'])}</span><a href="#top">回到顶部</a></header>
@@ -169,10 +176,12 @@ def _article(record: Record, row: dict, index: int) -> str:
 {_lookup(record)}{_fields(record)}</article>"""
 
 
-def write_detail(out: Path, records: list[Record], rows: list[dict], compare: bool, *, offline: bool = False) -> str:
+def write_detail(out: Path, records: list[Record], rows: list[dict], compare: bool, *, offline: bool = False,
+                 pdf_cards: dict[int, int] | None = None) -> str:
     """The overview stays free of paper text. No abstracts, local paths or raw diagnostics here."""
     links = "".join(f'<a href="#item-{i}">编号 {r["编号"]}</a>' for i, r in enumerate(rows, 1)) if len(rows) > 1 else ""
-    articles = "".join(_article(r, row, i) for i, (r, row) in enumerate(zip(records, rows, strict=True), 1))
+    articles = "".join(_article(r, row, i, pdf_cards.get(row["编号"]) if pdf_cards else None)
+                       for i, (r, row) in enumerate(zip(records, rows, strict=True), 1))
     extra = '<a href="selected_comparison.csv">差异明细</a>' if compare else ""
     reminder = ("<p>本次只用原选篇的本地快照复核，没有联网。引用前请联网复查撤稿和更正。</p>"
                 if offline else "")

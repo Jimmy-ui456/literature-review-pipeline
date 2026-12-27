@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING
 
 from . import cli, discovery, public_search
 from .article_ids import valid_pmid
@@ -24,6 +25,9 @@ from .review_queue import CONFLICT_FIELDS, _STEPS, _check_issues, _notice_column
 from .selected_report import conflict_advice, write_detail
 from .topics import KeywordTopic
 from .verification import SnapshotScope, crossref_urls, epmc_lookups
+
+if TYPE_CHECKING:
+    from .selected_pdf import LocalPDF
 
 MAX_SELECTED = 5
 _DETAILS = ["编号", "DOI", "PMID", "核对字段", "来源", "初筛值", "来源值", "来源在线日期", "来源纸刊日期"]
@@ -309,6 +313,7 @@ class SavedSelection:
 class SelectedChecks:
     selection: Selection
     client: public_search.ConfirmedClient | None
+    local_pdf: LocalPDF | None = None
 
     def targets(self, merged: list[Record], candidates: list[Record], notices: list[Record]) -> list[Record]:
         # Compare the complete chosen set on a fresh replay before the very first request.
@@ -335,11 +340,16 @@ class SelectedChecks:
         headers = ["编号", "题名", "DOI", "PMID", "核验结果", "建议操作", "下一步", "核验待查项", "版本提示",
                    "核查DOI", "更新通知DOI", "更新类型", "新发现未转发的DOI", "保留为候选", "身份核验", "record_hash", "摘要补查"]
         rows, summary, comparisons = [], [], []
+        pdf_cards = {}
         retained = {id(r) for r in candidates}
         recovered = 0
         for choice, rec in zip(self.selection.choices, records, strict=True):
             cards = Counter(c.get("source_kind") for c in rec.evidence
                             if c.get("eligible") is True and rec.identity_status == "verified")
+            if self.local_pdf is not None and choice.number == self.local_pdf.number:
+                if rec.pdf_identity_status != "matched" or rec.pdf_sha256 != self.local_pdf.sha256:
+                    raise ValueError("指定 PDF 与本次核验记录不符。")
+                pdf_cards[choice.number] = cards["pdf_results"]
             kept = id(rec) in retained
             step = _step(rec, kept, cards)
             gap_note = _abstract_note(rec, kept) if choice.abstract_gap else ""
@@ -366,7 +376,7 @@ class SelectedChecks:
         _write_csv(out / "selected_checks.csv", rows, headers)
         if comparisons:
             _write_csv(out / "selected_comparison.csv", comparisons, _DETAILS)
-        detail = write_detail(out, records, rows, bool(comparisons), offline=self.client is None)
+        detail = write_detail(out, records, rows, bool(comparisons), offline=self.client is None, pdf_cards=pdf_cards)
         return {"records": summary, "file": "selected_checks.csv",
                 "requests": self.client.attempts if self.client is not None else 0,
                 "maximum_requests": self.client.total if self.client is not None else 0,
@@ -376,14 +386,18 @@ class SelectedChecks:
 
 
 def run(selection: Selection | SavedSelection, parent: Path, *, online: bool = False, cancelled: Event | None = None,
-        progress: Callable[[str], None] = lambda _: None) -> public_search.Result:
+        progress: Callable[[str], None] = lambda _: None, local_pdf: LocalPDF | None = None) -> public_search.Result:
     scope = None
+    if local_pdf is not None and not isinstance(selection, SavedSelection):
+        raise ValueError("单篇 PDF 只能在本机重放原选篇时指定。")
     if isinstance(selection, SavedSelection):
         if online is not False:
             raise ValueError("原选篇复核只能在本机使用。")
         if network_path(parent):
             raise ValueError("请在本机选择保存位置。")
         selection, scope = selection.restore()
+        if local_pdf is not None:
+            local_pdf.check_selection(selection)
     elif online is not True:
         raise ValueError("请先确认核验编号和联网范围。")
     target = _output_parent(str(parent)).resolve()
@@ -398,7 +412,7 @@ def run(selection: Selection | SavedSelection, parent: Path, *, online: bool = F
     discovery.execute(selection.search.plan(), directory / "capture", replay_dir=original,
                       online=False, preserve_failures=True, expected_index_hash=selection.search.index_hash)
     client = None if scope else public_search.ConfirmedClient(selection.outgoing(), stop, progress)
-    counts = public_search._screen(directory, SelectedChecks(selection, client),
+    counts = public_search._screen(directory, SelectedChecks(selection, client, local_pdf),
                                    local_terms=selection.search.local_terms, snapshot_scope=scope)
     rows = counts["selected_checks"]["records"]
     verified = sum(r["status"] == "verified" for r in rows)

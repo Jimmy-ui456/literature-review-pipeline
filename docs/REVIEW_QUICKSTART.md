@@ -71,6 +71,21 @@ Windows 安装依赖后双击 [Public-Search.cmd](../Public-Search.cmd)。已安
 
 在新的 `recheck-…` 文件夹查看复核首页和选篇核验对照单。重核不延长快照有效期，下次仍请选原来的 `verify-…` 文件夹。
 
+### 按原选篇补查一份本地 PDF
+
+如果已有可使用的本地 PDF，即使文件名只是 `article.pdf`，也可以在重核时指定这一个文件。只适用于原选篇中有 DOI 且初筛已保留的论文。先核对原件的来源、版本、题名与 DOI，再从原 `screen/selected_checks.csv` 的同一行复制编号和 DOI。请将 PowerShell 示例中的目录、文件名、编号和 DOI 换成自己的值。
+
+```powershell
+$library = ".\papers"
+$file = "article.pdf"
+$digest = (Get-FileHash -LiteralPath (Join-Path $library $file) -Algorithm SHA256).Hash
+python -m litsearch.selected_pdf ".\runs\verify-001" --number 2 --doi "10.1234/example.1" --pdf-dir $library --pdf-file $file --source-sha256 $digest --out-parent ".\runs"
+```
+
+有可信回执时请先比对回执中该 PDF 的 SHA-256。命令只在本机重放原选篇，不遍历文库，不改原始题录。只读取库内未重定向、最大 50 MiB 的普通 PDF，最多从前 80 页提取文字。程序按原选篇的快照范围和 7 天时限重新检查书目及更新。目标文章有冲突、版本提示或快照不足时，请先核实待查项。文件不匹配或校验失败时不会尝试其他文件。
+
+成功后打开新目录的 `screen/selected_review.html`，在对应编号下查看文件校验值和正文卡数。复制 `record_hash` 到证据卡中查找，核对同一 DOI、卡片来源、页码和上下文。文件匹配后仍可能没有可送审的正文卡。旧决定不会导入，所有新卡都需人工核对，引用前仍须复查撤稿和更正。
+
 ### 用上次选篇核验的快照复核另一批记录
 
 点击**快照复核**，先选要复核的公开检索结果，再选自己保存的可信 `verify-…` 文件夹。若你只想重算初筛，仍用**离线重放**。
