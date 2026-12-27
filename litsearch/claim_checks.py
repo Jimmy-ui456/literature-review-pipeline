@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable
 from functools import lru_cache
 
+from .core import PAGE_MARKER_RE
 from .quantities import SCORE_METRICS, Reading, normalize_scientific_text, reading_key, readings
 
 _Reader = Callable[[str], list[Reading]]
@@ -23,6 +25,7 @@ def claim_id(record_hash: str, claim: dict) -> str:
 
 ISSUE_TEXT = {
     "ambiguous_quantity": "检查疑似不完整的数值、计量单位或科学计数法",
+    "page_split_reading": "读数在换页处可能被截断，请对照相邻两页核实符号、数值和单位",
     "context_value_or_unit_not_in_claim": "结论未写出所填的完整数值和单位，核对正负号、范围与误差",
     "context_value_or_unit_not_in_quote": "同一条原文读数中找不到所填数值和单位",
     "numeric_hint_not_in_evidence_quote": "结论中的读数与所引原文不一致",
@@ -276,6 +279,61 @@ def _reports_meet_at_unit(quote: str, joint: re.Match, fragment: str, subject: s
     return True
 
 
+_PAGE_GAP = re.compile(rf"(?:{PAGE_MARKER_RE.pattern}\s*)+")
+_TIGHT_GAP = re.compile(
+    r"(?<=[\u3400-\u9fff])(?=[\u3400-\u9fff])|(?<=\d)(?=[.,，．]?\d)"
+    r"|(?<=\d[.．])(?=\d+(?!\d|[.．]\d))|(?<=[⁻⁺])(?=[\d⁰¹²³⁴⁵⁶⁷⁸⁹])"
+)
+
+
+class _PageContext:
+    """A comparison view of one quotation. Only raw readings may supply evidence."""
+
+    def __init__(self, quote: str, parse: _Reader):
+        pieces, joints = [], []
+        self.starts, self.stops, self.removed, self.resumed = [], [], [0], []
+        cursor = length = 0
+        for marker in _PAGE_GAP.finditer(quote):
+            left, right = marker.span()
+            while left > cursor and quote[left - 1].isspace():
+                left -= 1
+            pieces.append(quote[cursor:left])
+            length += left - cursor
+            joints.append(length)
+            self.starts.append(left)
+            self.stops.append(right)
+            cursor = right
+        pieces.append(quote[cursor:])
+        # Treat the gap as one word separator, except inside Chinese words
+        # or possible numeric tokens. Joining pages can veto a clipped "m"
+        # in "1.250 m [page] s", never supply a new reading of "1.250 ms".
+        joined = "".join(pieces)
+        tight = {i for i, pos in enumerate(joints) if _TIGHT_GAP.match(joined, pos)}
+        for r in parse(joined):
+            tight.update(range(bisect_right(joints, r.start), bisect_left(joints, r.end)))
+        for i, (start, stop) in enumerate(zip(self.starts, self.stops)):
+            gap = "" if i in tight else " "
+            pieces[i] += gap
+            self.removed.append(self.removed[-1] + stop - start - len(gap))
+            self.resumed.append(stop - self.removed[-1])
+        self.text = "".join(pieces)
+
+    def position(self, offset: int) -> int:
+        """Locate a raw boundary, mapping positions inside a gap to its start."""
+        i = bisect_right(self.stops, offset)
+        if i < len(self.starts):
+            offset = min(offset, self.starts[i])
+        return offset - self.removed[i]
+
+    def original(self, reading: Reading) -> Reading | None:
+        """Return a continuous original span, never a value made by joining two pages."""
+        i = bisect_right(self.resumed, reading.start)
+        delta = self.removed[i]
+        if i < len(self.starts) and reading.end + delta > self.starts[i]:
+            return None
+        return Reading(reading.text, reading.start + delta, reading.end + delta, reading.key)
+
+
 def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[str, int] | None:
     """Resolve a unique literal span, without turning the tail of a number into evidence."""
     fragment, subject = attribution.get("excerpt"), attribution.get("subject")
@@ -289,6 +347,14 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
         return None
     if not _intact_excerpt(quote, fragment, start, parse, subject):
         return None
+    if "[[PAGE " in quote:
+        view = _PageContext(quote, parse)
+        left, right = view.position(start), view.position(start + len(fragment))
+        piece = view.text[left:right]
+        if not _intact_excerpt(view.text, piece, left, parse, subject):
+            return None
+        if len(parse(piece)) < len(parse(fragment)):
+            return None
     return fragment, start
 
 
@@ -478,11 +544,27 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
     targets = []
     for uid, quote, offset in sources:
         values = claim if quote == text else parse(quote)
+        source, projected = quote, values
+        if "[[PAGE " in quote:
+            view = _PageContext(quote, parse)
+            source = view.text
+            # A named score can be on the other page from its metric. The
+            # number itself must still be verbatim on just one page.
+            projected, kept = [], []
+            for mapped in parse(source):
+                if raw := view.original(mapped):
+                    kept.append(raw)
+                    projected.append(mapped)
+            clipped = set(values).difference(kept)
+            if "page_split_reading" not in issues and any(r.key in keys for r in clipped):
+                issues.append("page_split_reading")
+            units.update(_dimension(r.key) for r in clipped)
+            values = kept
         local = {r.key for r in values}
         available.update(local)
         units.update(_dimension(r.key) for r in values)
         if primary in local:
-            targets.append((quote, local, values))
+            targets.append((source, local, projected))
         for r in values:
             if r.key in keys:
                 result["matches"].append({"evidence_id": uid, "reading": r.text,
