@@ -539,6 +539,35 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         metrics = json.loads(self.output.read_bytes())["pooled"]
         self.assertEqual((metrics["tp"], metrics["pending"]), (1, 5))
 
+    def test_blind_template_keeps_text_and_alternating_row_formats(self):
+        from openpyxl import load_workbook
+        from litsearch.screening_sheet import write_template
+
+        values = ("First", "中文\n第二行", "", "=2+3", "#N/A", "", "Final")
+        rows = [("Model", "Independent test?", f"Study {i}", text, "", "", f"00{i}", "2025", f"id-{i}")
+                for i, text in enumerate(values)]
+        path = self.root / "alternating.xlsx"
+        with network_blocked():
+            write_template(path, benchmark._FIELDS, rows)
+        book = load_workbook(path)
+        try:
+            sheet = book.active
+            self.assertEqual(tuple(c.value for c in sheet[1]), benchmark._FIELDS)
+            self.assertTrue(all(c.font.bold for c in sheet[1]))
+            self.assertEqual(sheet.row_dimensions[1].height, 28)
+            for number, expected in enumerate(rows, 2):
+                cells = sheet[number]
+                self.assertEqual(sheet.row_dimensions[number].height, 132)
+                self.assertIsNone(cells[0].value)
+                self.assertEqual(tuple(c.value or "" for c in cells[1:]), expected)
+                self.assertTrue(all(c.data_type == "s" for c in cells if c.value is not None))
+                self.assertEqual(cells[0].style_id, sheet["A2"].style_id)
+                self.assertNotEqual(cells[0].style_id, cells[1].style_id)
+                self.assertEqual(cells[4].fill.patternType, "solid" if number % 2 == 0 else None)
+                self.assertTrue(cells[4].alignment.wrap_text)
+        finally:
+            book.close()
+
     def test_excel_rejects_edited_data_formulas_corrupt_files_and_overlong_cells(self):
         from openpyxl import load_workbook
         path = self.root / "labels.xlsx"
