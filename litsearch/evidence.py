@@ -607,7 +607,21 @@ _READER_FIELDS = (
     "extractor_version", "reference_sha256", "source_text_sha256", "pdf_sha256", "material_dependencies",
 )
 _READER_KEYS = frozenset(_READER_FIELDS)
-_READER_LABELS = tuple((key, "        " + json.dumps(key) + ": ") for key in _READER_FIELDS)
+
+
+def _reader_labels() -> Iterator[tuple[str, str]]:
+    """Keep source and eligibility together, and group each pair of offsets."""
+    for index, key in enumerate(_READER_FIELDS):
+        if not index:
+            prefix = "        "
+        elif key in {"eligible", "page_hint", "pages", "end"}:
+            prefix = ", "
+        else:
+            prefix = ",\n        "
+        yield key, prefix + json.dumps(key) + ": "
+
+
+_READER_LABELS = tuple(_reader_labels())
 
 
 def _write_card_reader(path: Path, records: list[Record]) -> None:
@@ -616,12 +630,16 @@ def _write_card_reader(path: Path, records: list[Record]) -> None:
     def standard(cards: list[dict]) -> bool:
         return type(cards) is list and all(type(card) is dict and card.keys() == _READER_KEYS for card in cards)
 
-    if not all(standard(rec.evidence) for rec in records):
-        _write_json_array(path, (
-            {"record_key": key_for(rec), "record_hash": record_fingerprint(rec), "cards": rec.evidence}
-            for rec in records
-        ))
-        return
+    populated = False
+    for rec in records:
+        if not standard(rec.evidence):
+            _write_json_array(path, (
+                {"record_key": key_for(row), "record_hash": record_fingerprint(row), "cards": row.evidence}
+                for row in records
+            ))
+            return
+        if rec.evidence:
+            populated = True
 
     encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
 
@@ -641,7 +659,10 @@ def _write_card_reader(path: Path, records: list[Record]) -> None:
 
     # A single record can contain thousands of cards. Retain only one
     # formatted card and give each of its readings and dependencies a line.
-    with _atomic_text_writer(path) as handle:
+    # The text layer already batches small writes. Keep the underlying buffer
+    # small and avoid translating a second copy of each formatted card.
+    # With no cards, retain the original platform-dependent JSON bytes.
+    with _atomic_text_writer(path, buffering=1024, newline="\n" if populated else None) as handle:
         handle.write("[")
         for index, rec in enumerate(records):
             handle.write(",\n" if index else "\n")
@@ -651,7 +672,7 @@ def _write_card_reader(path: Path, records: list[Record]) -> None:
                 if number:
                     handle.write(",")
                 handle.write("\n      {\n")
-                handle.write(",\n".join(label + field(card[key]) for key, label in _READER_LABELS))
+                handle.write("".join(label + field(card[key]) for key, label in _READER_LABELS))
                 handle.write("\n      }")
             if rec.evidence:
                 handle.write("\n    ")
