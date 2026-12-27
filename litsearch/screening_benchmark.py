@@ -13,11 +13,12 @@ import hashlib
 import io
 import json
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from .cli import _load_records
 from .core import (VERSION_TYPES, classify_and_score, keyword_hits, norm_doi, passes_final_scope,
@@ -89,9 +90,44 @@ def _input_summary(topic: Topic, manifest: dict) -> dict:
     }
 
 
-def _cases(runs: list[Path], *, trial: KeywordTopic | None = None,
-           summaries: list[dict] | None = None) -> dict[str, _Case]:
+def _sample_rank(key: str, seed: int) -> bytes:
+    return hashlib.sha256(f"screen-sample/1|{seed}|{key}".encode()).digest()
+
+
+def _case_inputs(rows: list[Record], topic: Topic, limit: int | None, seed: int,
+                 cases: dict[str, _Case | None]) -> Iterator[tuple[str, str, Record]]:
+    """A key outside a batch's lowest K distinct ranks cannot enter the topic's lowest K."""
+    pending = {}
+    # Avoid the extra ranking pass when sampling most or all of a batch.
+    preselect = limit is not None and 0 < limit <= len(rows) // 2
+    # Consume this private import in file order, releasing rows as they are scored.
+    rows.reverse()
+    while rows:
+        row = rows.pop()
+        fingerprint = record_fingerprint(row)
+        identity = [topic.fingerprint, fingerprint, row.pmcid, sorted(row.publication_types)]
+        key = "case-" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        # Score possible HTML entities eagerly so decoding errors still surface
+        # outside the sample. A normalized title may undergo another markup pass.
+        if preselect and "&" not in row.abstract and "&" not in unicodedata.normalize("NFKC", row.title):
+            cases.setdefault(key, None)  # Count every distinct key in its original order.
+            pending[key] = fingerprint, row
+        else:
+            yield key, fingerprint, row
+    if pending and limit is not None:
+        # Include ties so the final sort can still break them by first appearance across runs.
+        cutoff = sorted(_sample_rank(k, seed) for k in pending)[limit - 1] if len(pending) > limit else None
+        while pending:
+            key, (fingerprint, row) = pending.popitem()
+            if cutoff is None or _sample_rank(key, seed) <= cutoff:
+                yield key, fingerprint, row
+
+
+def prepare_sample(runs: list[Path], limit: int | None, seed: int = 0, *, trial: KeywordTopic | None = None):
+    """Apply the same offline screening and blind selection in the window and on the command line."""
     result: dict[str, _Case] = {}
+    groups: dict[str, dict[str, _Case | None]] = defaultdict(dict)
+    summaries = []
     for folder in runs:
         topic, manifest = _run_info(folder)
         if trial is not None and (not isinstance(topic, KeywordTopic)
@@ -100,12 +136,10 @@ def _cases(runs: list[Path], *, trial: KeywordTopic | None = None,
         # Use all screened records, including rule negatives. This loader
         # removes previous judgments, verified text and other derived fields.
         rows = _records(folder, manifest, "deduplicated")
-        if summaries is not None:
-            summaries.append(_input_summary(topic, manifest))
+        summaries.append(_input_summary(topic, manifest))
         name = " | ".join(topic.products) if isinstance(topic, KeywordTopic) else topic.name
-        for row in rows:
-            identity = [topic.fingerprint, record_fingerprint(row), row.pmcid, sorted(row.publication_types)]
-            key = "case-" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        cases = result if limit is None else groups[topic.fingerprint]
+        for key, fingerprint, row in _case_inputs(rows, topic, limit, seed, cases):
             fields = (name, topic.question, row.title, row.abstract, " | ".join(sorted(row.publication_types)),
                       row.doi, row.pmid, row.year, key)
             other = copy.copy(row) if trial is not None else None
@@ -120,37 +154,29 @@ def _cases(runs: list[Path], *, trial: KeywordTopic | None = None,
                 matches = tuple(keyword_hits(trial.products[len(topic.products):], other.title, other.abstract))
                 kept = passes_final_scope(other)
                 cautions = trial_cautions(topic, matches, other) if kept and not retained else ()
-                alternative = _TrialRow(kept, matches, identity[1], cautions)
-            result[key] = _Case(topic.fingerprint, tuple(map(excel_safe, fields)), retained, alternative)
-    if not result:
+                alternative = _TrialRow(kept, matches, fingerprint, cautions)
+            cases[key] = _Case(topic.fingerprint, tuple(map(excel_safe, fields)), retained, alternative)
+    if not result and not any(groups.values()):
         raise ValueError("筛选总表没有可评测记录")
-    return result
-
-
-def _sample(cases: dict[str, _Case], limit: int, seed: int) -> tuple[dict[str, _Case], dict]:
-    """Take the lowest seeded hashes within each topic, without consulting predictions."""
-    groups = defaultdict(list)
-    for key, case in cases.items():
-        groups[case.topic].append(key)
-    selected, sizes = {}, {}
-    for topic, keys in sorted(groups.items()):
-        keys.sort(key=lambda k: hashlib.sha256(f"screen-sample/1|{seed}|{k}".encode()).digest())
-        chosen = keys[:limit]
-        selected.update((k, cases[k]) for k in chosen)
-        sizes[topic] = {"available": len(keys), "selected": len(chosen)}
-    return selected, {"method": "seeded_hash_per_topic/1", "seed": seed, "per_topic": limit,
-                      "available": len(cases), "selected": len(selected), "topics": sizes,
-                      "scope": "unweighted sample only, not population estimates"}
-
-
-def prepare_sample(runs: list[Path], limit: int | None, seed: int = 0, *, trial: KeywordTopic | None = None):
-    """Apply the same offline screening and blind selection in the window and on the command line."""
-    summaries = []
-    cases = _cases(runs, trial=trial, summaries=summaries)
     context = {"runs": summaries}
-    if limit is not None:
-        cases, context["sampling"] = _sample(cases, limit, seed)
-    return cases, context
+    if limit is None:
+        return result, context
+    selected, sizes = {}, {}
+    for topic_key, cases in sorted(groups.items()):
+        if not cases:
+            continue
+        chosen = sorted(cases, key=lambda k: _sample_rank(k, seed))[:limit]
+        for key in chosen:
+            case = cases[key]
+            assert case is not None
+            selected[key] = case
+        sizes[topic_key] = {"available": len(cases), "selected": len(chosen)}
+    context["sampling"] = {
+        "method": "seeded_hash_per_topic/1", "seed": seed, "per_topic": limit,
+        "available": sum(map(len, groups.values())), "selected": len(selected), "topics": sizes,
+        "scope": "unweighted sample only, not population estimates",
+    }
+    return selected, context
 
 
 def _version_hint(row: Record | BibliographyRow) -> bool:
