@@ -205,8 +205,8 @@ def trim_doi_punctuation(value: str) -> str:
     return text
 
 
-def bibliography_dois(token: str, known: Container[str]) -> set[str]:
-    """Resolve prose punctuation only if it does not create two known identities."""
+def bibliography_doi_forms(token: str) -> tuple[str, set[str]]:
+    """Return the prose reading and all possible normalized DOI spellings."""
     if URL_RE.match(token) and not DOI_RE.fullmatch(token):
         # Publisher URLs can embed a DOI in the path. Do not borrow one from
         # the host, a link to a related item in the query, or a fragment.
@@ -214,13 +214,21 @@ def bibliography_dois(token: str, known: Container[str]) -> set[str]:
         address = token.partition("#")[0].partition("?")[0]
         path = address.partition("://")[2].partition("/")[2]
         if not (match := DOI_RE.search(path)):
-            return set()
+            return "", set()
         token = match[0]
     prose = norm_doi(trim_doi_punctuation(token))
     possibilities = {norm_doi(token), prose}
     if token.endswith((".", "。")):
         # A real trailing dot may be followed by the bibliography's full stop.
         possibilities.add(norm_doi(token[:-1]))
+    return prose, possibilities
+
+
+def bibliography_dois(token: str, known: Container[str]) -> set[str]:
+    """Resolve prose punctuation only if it does not create two known identities."""
+    prose, possibilities = bibliography_doi_forms(token)
+    if not possibilities:
+        return set()
     return {doi for doi in possibilities if doi and doi in known} or {prose}
 
 

@@ -7,12 +7,12 @@ import json
 import re
 import sys
 from collections import Counter, OrderedDict, defaultdict
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
-from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_dois, bracket_matches,
+from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_doi_forms, bibliography_dois, bracket_matches,
                                markdown_citation_mask, markdown_content, rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
@@ -87,6 +87,28 @@ class _Reference(NamedTuple):
     identifiers: set[str]
     invalid_pmid: bool
     from_field: bool = False
+
+
+def _include_lead_dois(known: set[str], catalog: Catalog, refs: dict[str, str],
+                       static_parts: dict[str, list[str]]) -> None:
+    """A withheld record can reveal ambiguity, but can never supply a claim."""
+    if not refs or not catalog.leads:
+        return
+    # Up to three spellings per DOI. Index small queues directly. For much
+    # larger queues, keep only alternatives the displayed or static text uses.
+    if len(catalog.leads) <= 3 * (len(refs) + len(static_parts)):
+        known.update(lead.doi for lead in catalog.leads if lead.doi)
+        return
+    possible = set()
+    for entry in chain(refs.values(), (" ".join(parts) for parts in static_parts.values())):
+        for token in BIBLIOGRAPHY_TOKEN.finditer(entry):
+            _, forms = bibliography_doi_forms(token[0])
+            if len(forms) > 1:
+                possible.update(forms)
+    possible.difference_update(known)
+    possible.discard("")
+    if possible:
+        known.update(possible.intersection(lead.doi for lead in catalog.leads if lead.doi))
 
 
 def _identifiers(entry: str, known_dois: set[str]) -> _Reference:
@@ -375,11 +397,13 @@ def audit(document: Path, catalog: Catalog) -> dict:
         errors.append("unclosed_markdown_fence")
     index = _Index(catalog)
     known_dois = {k[4:] for k in index.by_source if k.startswith("doi:")}
+    _include_lead_dois(known_dois, catalog, refs, static_parts)
     references = {n: _identifiers(entry, known_dois) for n, entry in refs.items()}
     for n, parts in static_parts.items():
         plain = " ".join(parts)
         if n in field_labels or (plain != refs[n] and _identifiers(plain, known_dois) != references[n]):
             references[n] = references[n]._replace(from_field=True)
+    del known_dois
     uses = Counter(k for ref in references.values() for k in ref.identifiers)
     duplicate = {n for n, ref in references.items() if any(uses[k] > 1 for k in ref.identifiers)}
     duplicate.update(e.partition(":")[2] for e in errors if e.startswith("duplicate_reference_number:"))
