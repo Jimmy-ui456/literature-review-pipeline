@@ -71,6 +71,32 @@ literature-evidence-audit review-map --evidence evidence.json --draft draft.md -
 
 结构通过时，清单状态为 `pending_review`，仍需人工复核。若有缺卡或字段问题，命令返回 2，给出校验结果和各编号的引用行，不生成来源分组。文件无法解析或引用清单残缺时，请先按错误提示修正输入。
 
+### 用同一份证据清单核对前后两稿
+
+两份稿件确实使用同一版证据卡时，可一次生成复核清单。只核对一份稿件，或两稿的证据文件不同，仍分别使用 `review-map`。两份清单恰好用了相同编号，也不能据此认为证据相同。
+
+~~~sh
+literature-evidence-audit review-pair --evidence evidence.json --baseline before.md --draft after.md --columns
+~~~
+
+命令读取一次证据文件，再分别读取前稿和当前稿。请在输入文件稳定时运行，并按报告中的 SHA-256 核对手头版本。文件发生变化后需重新运行。结果为紧凑 JSON。
+
+- `baseline_gate` 和 `gate` 分别对应前稿和当前稿。两者的 `evidence_sha256` 指向同一份快照，各自保留稿件摘要和校验结果。任一稿缺卡或字段有误时，命令返回 2，列出两稿引用位置，停止来源分组。无法解析的输入须先修正。
+- 按卡号查 `baseline_lines` 和 `draft_lines` 可见各稿的行号和次数。加 `--columns` 后改查 `baseline_columns` 和 `draft_columns`，列号规则同单稿。只在前稿出现的编号也保留。即使坐标未变，也要核实两稿各处的实际表述。
+- `sources` 先按当前稿的首次引用顺序排列，再补前稿独有的卡。仅当 DOI、登记的原件摘要和原网址三者均相同才合看。每组的 `card_locators` 保留各卡的完整原始位置串。缺少有效原件摘要的卡单列在 `unbound`，不参与位置匹配。
+
+默认只在整条位置串逐字相同时提示共享。若制卡时统一用空格、分号、空格分隔多个位置，且正文中没有这个分隔符，可按原样指定它。
+
+~~~sh
+literature-evidence-audit review-pair --evidence evidence.json --baseline before.md --draft after.md --locator-separator " ; "
+~~~
+
+每组的 `shared` 只列出至少两张卡共有的位置。例如 `{"locators":["表 2","图 3"],"cards":["E01","E04"]}` 提示这两张卡都引用了表 2 和图 3。每张相关卡列一次，原始顺序和重复位置仍见 `card_locators`。工具不推断编号规则，不合并近似文字，不能确认定位正确或两卡支持同一结论。
+
+分隔符按字面匹配，保留各段空白。分隔符为空、产生空白段或一张卡拆出超过 64 段时，命令返回 2，避免误拆或截断。此时请检查分隔符，或去掉该选项看完整位置。密集引用的两稿合查会同时保留两份位置索引，内存紧张时可分开运行单稿命令。
+
+两稿均通过结构检查时，清单仍是 `pending_review`。请先对照原件，再逐卡核对两稿中的条件、读数和结论。合查不会继承审核意见，也不能代替 `verify-round` 对留档的复核。
+
 ### 核对审核意见的版本
 
 如需确认审核意见有没有变动，请在留档时把审核文件相对包根目录的路径及其原始字节的 SHA-256 写入 `run.json` 的 `additional` 对象。修订前后的审核意见各用自己的路径，例如 `independent-review.md` 和 `correction/independent-review.md`。旧包中的 `source_review` 仅指最终审核意见。同一文件只能登记一次。重复字段、等价路径重复登记、摘要格式错误或不匹配都会导致核验失败。即使正文看起来相同，换行或 BOM 变化也会影响摘要。

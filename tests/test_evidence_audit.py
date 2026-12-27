@@ -40,6 +40,149 @@ def make_version(directory: Path, *, alternate_names: bool = False) -> dict:
 
 
 class EvidenceAuditTests(unittest.TestCase):
+    def test_shared_locators_preserve_complete_cards_and_only_index_exact_cross_card_matches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            common = {**CARD, "source_sha256": "ab" * 32}
+            first = "表 3 | p.1 | 表 3 | p.2"
+            cards = [{**common, "locator": first},
+                     {**common, "id": "E02", "source_sha256": "AB" * 32, "locator": "p.2 | 表 3", "value": 2},
+                     {**common, "id": "E03", "locator": "表 3 "},
+                     {**common, "id": "E04", "locator": "表 3", "url": common["url"] + "?other"},
+                     {**common, "id": "E05", "locator": "表 3", "doi": "10.0000/other"},
+                     {**common, "id": "E06", "locator": "表 3", "source_sha256": "1" * 64},
+                     {**CARD, "id": "E07", "locator": "表 3"},
+                     {**common, "id": "E08", "locator": "p.1 | p.1"},
+                     {**common, "id": "E09", "locator": "p.2"}]
+            write_json(evidence, {"evidence": cards})
+            draft.write_bytes(b"[E02, E01] [E02]\r[E03, E04, E05, E06, E07]")
+            ordinary = evidence_audit.review_map(evidence, draft, columns=True)
+            baseline = root / "baseline.md"
+            baseline.write_text("[E08, E01] [E07]", encoding="utf-8")
+            args = ["review-pair", "--evidence", str(evidence), "--baseline", str(baseline),
+                    "--draft", str(draft), "--columns", "--locator-separator", " | "]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            report = json.loads(out.getvalue())
+            for key in ("status", "gate", "science_approval"):
+                self.assertEqual(report[key], ordinary[key])
+            self.assertEqual(report["baseline_gate"], gate(evidence, baseline))
+            self.assertEqual(report["baseline_columns"], {"E08": {"1": [2]}, "E01": {"1": [7]}, "E07": {"1": [13]}})
+            self.assertEqual(report["draft_columns"]["E07"], {"2": [22]})
+            self.assertEqual([c["id"] for c in report["unbound"]], ["E07"])
+            self.assertEqual(report["unbound"][0]["reason"], "missing_source_sha256")
+            self.assertEqual(report["locator_separator"], " | ")
+            self.assertEqual(len(report["sources"]), 4)
+            source, *others = report["sources"]
+            self.assertEqual(source["url"], common["url"])
+            self.assertEqual(source["source_sha256"], common["source_sha256"])
+            self.assertEqual(list(source["card_locators"]), ["E02", "E01", "E03", "E08"])
+            self.assertEqual(source["card_locators"]["E01"], first)
+            self.assertEqual(report["draft_columns"]["E02"], {"1": [2, 13]})
+            self.assertNotIn("E08", report["draft_columns"])
+            self.assertNotIn("E09", report["draft_columns"])
+            self.assertEqual(source["shared"], [
+                {"locators": ["p.2", "表 3"], "cards": ["E02", "E01"]},
+                {"locators": ["p.1"], "cards": ["E01", "E08"]},
+            ])
+            self.assertTrue(all(group["shared"] == [] for group in others))
+
+    def test_whole_locator_matches_never_infer_a_delimiter_or_hide_a_failed_gate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "evidence.json", root / "draft.md"
+            card = {**CARD, "source_sha256": "b" * 64, "locator": "A; B; B"}
+            write_json(evidence, {"evidence": [card, {**card, "id": "E02"}, {**card, "id": "E03", "locator": "B"}]})
+            draft.write_bytes(b"[E01][E02][E03][E01]")
+            baseline = root / "baseline.md"
+            baseline.write_bytes(b"[E01][E01]")
+            args = ["review-pair", "--evidence", str(evidence), "--baseline", str(baseline), "--draft", str(draft)]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            report = json.loads(out.getvalue())
+            self.assertIsNone(report["locator_separator"])
+            self.assertEqual(report["draft_lines"]["E01"], {"1": 2})
+            self.assertEqual(report["baseline_lines"], {"E01": {"1": 2}})
+            self.assertEqual(report["sources"][0]["shared"], [
+                {"locators": [card["locator"]], "cards": ["E01", "E02"]},
+            ])
+            draft.write_bytes(b"[E01][E02][E04]")
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 2)
+            failed = json.loads(out.getvalue())
+            self.assertEqual(failed["gate"], gate(evidence, draft))
+            self.assertEqual(failed["baseline_gate"], gate(evidence, baseline))
+            self.assertEqual(failed["draft_lines"]["E04"], {"1": 1})
+            self.assertNotIn("sources", failed)
+            draft.write_bytes(b"[E02-E03] [E02]")
+            with self.assertRaisesRegex(ValueError, "--draft"):
+                evidence_audit.review_pair(evidence, baseline, draft)
+            with self.assertRaisesRegex(ValueError, "--baseline"):
+                evidence_audit.review_pair(evidence, draft, baseline)
+
+    def test_pair_rejects_an_invalid_baseline_and_checks_shared_cards_in_both_gates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, baseline, draft = root / "cards.json", root / "a.md", root / "b.md"
+            write_json(evidence, {"evidence": [{**CARD, "method": "ocr"}, {**CARD, "id": "E02"}]})
+            baseline.write_bytes(b"[E01]")
+            for text in (b"[E02]", b"[E02, E01]"):
+                draft.write_bytes(text)
+                opened = []
+                read = Path.read_bytes
+
+                def record(path):
+                    opened.append(path)
+                    return read(path)
+
+                with patch.object(Path, "read_bytes", record):
+                    report = evidence_audit.review_pair(evidence, baseline, draft)
+                self.assertEqual(opened, [evidence, baseline, draft])
+                self.assertEqual(report["baseline_gate"], gate(evidence, baseline))
+                self.assertEqual(report["gate"], gate(evidence, draft))
+                self.assertEqual(report["status"], "fail")
+                self.assertEqual(report["science_approval"], "none")
+                self.assertNotIn("sources", report)
+
+    def test_pair_binds_both_reports_to_the_single_read_even_if_the_path_is_replaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, baseline, draft = root / "cards.json", root / "a.md", root / "b.md"
+            write_json(evidence, {"evidence": [CARD, {**CARD, "id": "E02", "source_sha256": "invalid"}]})
+            baseline.write_bytes(b"[E01]")
+            draft.write_bytes(b"[E02]")
+            expected = [gate(evidence, path) for path in (baseline, draft)]
+            read = Path.read_bytes
+
+            def replace(path):
+                if path == baseline:
+                    write_json(evidence, {"evidence": [{**CARD, "id": "E02", "check": "unchecked"}]})
+                return read(path)
+
+            with patch.object(Path, "read_bytes", replace):
+                report = evidence_audit.review_pair(evidence, baseline, draft)
+            self.assertEqual([report["baseline_gate"], report["gate"]], expected)
+            self.assertEqual([card["id"] for card in report["unbound"]], ["E02", "E01"])
+            self.assertEqual(report["unbound"][0]["reason"], "invalid_source_sha256")
+            self.assertEqual(report["sources"], [])
+            self.assertEqual(report["science_approval"], "none")
+            self.assertNotEqual(report["gate"]["evidence_sha256"], gate(evidence, draft)["evidence_sha256"])
+
+    def test_pair_does_not_truncate_ambiguous_or_excessive_splits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            evidence, draft = root / "cards.json", root / "b.md"
+            draft.write_bytes(b"[E01][E02]")
+            card = {**CARD, "source_sha256": "a" * 64}
+            for locator, separator, message in (("a", "", "non-empty"), ("x| |y", "|", "E01: empty"),
+                                                ("a|" * 64 + "b", "|", "E01: more than 64")):
+                write_json(evidence, {"evidence": [{**card, "locator": locator}, {**card, "id": "E02"}]})
+                with self.assertRaisesRegex(ValueError, message):
+                    evidence_audit.review_pair(evidence, draft, draft, locator_separator=separator)
+                whole = evidence_audit.review_pair(evidence, draft, draft)
+                self.assertEqual(whole["sources"][0]["card_locators"]["E01"], locator)
+
     def test_review_map_preserves_every_use_and_does_not_merge_versions_or_readings(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
