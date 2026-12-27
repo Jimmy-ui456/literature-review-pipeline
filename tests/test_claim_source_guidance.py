@@ -10,9 +10,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from litsearch import claim_links
+from litsearch.engineering import digest
 from litsearch.library_actions import screen
 from litsearch.synthesis_sources import load_catalog
-from tests.synthesis_fixture import Record, fixture, read
+from tests.synthesis_fixture import Record, fixture, read, save
 from tests.test_claim_links import CLAIM, DOI
 
 
@@ -143,6 +144,56 @@ class SourceGuidanceTests(unittest.TestCase):
         self.assertIn("第 2 批", row["核对提示"])
         self.assertIn("review_claim_checks.csv", row["核对提示"])
         self.assertNotIn("review_queue.csv", row["核对提示"])
+
+    def _pending_run(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source = Path(temp.name) / "pending.ris"
+        source.write_text(f"TY  - JOUR\nTI  - Machine learning validation\nDO  - {DOI}\n"
+                          "AB  - A synthetic abstract for a pending record.\nER  - \n", encoding="utf8")
+        with patch("socket.socket.connect", side_effect=AssertionError):
+            return screen((str(source),), "machine learning", temp.name, keyword_hints=True).report.parent
+
+    def test_draft_keeps_queue_locations_without_carrying_over_reading_material(self):
+        first, second = self._pending_run(), self._pending_run()
+        draft = f"{CLAIM} [1]\n{CLAIM} [2]\nReferences\n[1] {DOI}\n[2] 10.1234/other"
+        for runs in ([first], [first, second, self.other], [first, self.held, second, self.other]):
+            with self.subTest(batches=len(runs)):
+                full = load_catalog(runs)
+                self.assertTrue(full.leads[0].title and full.leads[0].abstract)
+                if second in runs:
+                    self.assertIsNotNone(full.leads[0].copy_key)
+                with patch.object(claim_links, "audit", wraps=claim_links.audit) as audit:
+                    report, (pending, other), _ = self.run_check(runs, draft)
+                actual = audit.call_args.args[1]
+                full.leads = [replace(lead, title="", abstract="", copy_key=None) for lead in full.leads]
+                self.assertEqual(actual, full)
+                self.assertFalse(pending["claim_id"])
+                self.assertEqual(bool(other["claim_id"]), self.other in runs)
+                self.assertFalse(report["scientific_approval"])
+                if self.held in runs:
+                    self.assertIn("review_claim_checks.csv", pending["核对提示"])
+                    self.assertNotIn("review_queue.csv", pending["核对提示"])
+                elif second in runs:
+                    self.assertIn("第 1、2 批", pending["核对提示"])
+
+    def test_draft_preserves_rejection_of_malformed_matched_registry_fields(self):
+        pending = self._pending_run()
+        manifest = read(pending / "run_manifest.json")
+        for name in ("literature_records.json", "all_screened_records.json"):
+            records = read(pending / name)
+            records[0]["identity_checks"] = [{"source": "crossref", "status": "matched", "remote_volume": True}]
+            manifest["record_files_sha256"][name] = digest(save(pending / name, records))
+        save(pending / "run_manifest.json", manifest)
+        runs = [self.other, pending]
+        doc = self.root / "invalid-volume.md"
+        doc.write_text(f"{CLAIM} [1]\nReferences\n[1] {DOI}", encoding="utf8")
+        out = self.root / "unexpected"
+        with self.assertRaisesRegex(ValueError, "第 2 组审核数据格式异常"):
+            load_catalog(runs)
+        with self.assertRaisesRegex(ValueError, "第 2 组审核数据格式异常"):
+            claim_links.run(doc, runs, out)
+        self.assertFalse(out.exists())
 
     def test_verification_batches_require_a_whole_reference_on_one_record(self):
         catalog = load_catalog([self.pair])
