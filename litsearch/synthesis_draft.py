@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .citation_numbers import BRACKETS, NUMERIC_GROUPS
-from .claim_checks import ISSUE_TEXT, check_quantities
+from .claim_checks import CHECKED_CONTEXT_FIELDS, ISSUE_TEXT, check_quantities
 from .core import split_sentences
 from .jsonio import read_bounded
 from .quantities import QuantitySignal, classify_quantity_signal, normalize_scientific_text, readings
@@ -366,14 +366,26 @@ def _inherit(item: Assignment, prior: dict | None, previous: Previous | None,
     return lines, generated
 
 
+# Preserve the order of existing hints. Compare only fields the claim checks recognize.
+_COMPARISON_FIELDS = tuple(dict.fromkeys((
+    "metric", "unit", "comparator", "time", "scale", "host", "cultivation", "medium", *CHECKED_CONTEXT_FIELDS,
+)))
+
+
 def _contexts(rows: list[Claim]) -> None | str:
     values = [r.data["context"] for r in rows if r.data["kind"] == "quantitative"]
     if len(values) < 2:
         return None
-    fields = ("metric", "unit", "comparator", "time", "scale", "host", "cultivation", "medium")
-    differences = [key for key in fields if len({c[key] for c in values}) > 1]
+    reference = values.pop()
+    differences = []
+    for key in _COMPARISON_FIELDS:
+        value = reference.get(key)
+        for context in values:
+            if context.get(key) != value:
+                differences.append(key)
+                break
     if differences:
-        return "条件或指标有差异，勿直接排名。请核对 " + "、".join(differences)
+        return "勿直接排名，请核对 " + "、".join(differences)
     return "同字段不保证可比，请核对研究对象、样本和对照"
 
 
