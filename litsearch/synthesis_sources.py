@@ -336,6 +336,11 @@ def load_catalog(folders: list[Path]) -> Catalog:
     for n, folder in enumerate(folders, 1):
         try:
             items = _read_run(folder, n, catalog, checks, compare_copies=len(folders) > 1)
+        except ValueError as exc:
+            # Numerical replay already identifies the batch and individual papers.
+            if len(folders) == 1 or str(exc).startswith(f"第 {n} 批"):
+                raise
+            raise ValueError(f"第 {n} 批未通过校验。{exc}") from exc
         except (TypeError, AttributeError, KeyError, IndexError) as exc:
             raise ValueError(f"第 {n} 组审核数据格式异常，请回查原始结果") from exc
         for paper in items:
