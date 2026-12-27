@@ -16,6 +16,7 @@ from .core import norm_doi
 from .jsonio import JSONReader, _unique_object
 
 _ID = re.compile(r"E\d+")
+_SOURCE_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 # Match ordinary [E01] directly. Leave non-citations such as [E01 result](file) alone.
 _MARKER = re.compile(
     r"\[(E\d+)\]|\[\s*(?:[,，、;；]\s*)?E\d+"
@@ -196,6 +197,13 @@ def _gate(evidence: dict[str, dict], digest: str, draft_bytes: bytes, checked: s
     }
 
 
+def _source_version(card: dict) -> tuple[str | None, str | None]:
+    version = card.get("source_sha256")
+    if isinstance(version, str) and _SOURCE_SHA256.fullmatch(version):
+        return version.lower(), None
+    return None, "invalid_source_sha256" if "source_sha256" in card else "missing_source_sha256"
+
+
 def review_map(evidence_file: Path, draft_file: Path, *, columns: bool = False) -> dict[str, Any]:
     """Order manual checks by declared document version. Never infer an XML numbering scheme."""
     # Finish indexing cards before loading a potentially large draft. Let the gate
@@ -212,17 +220,92 @@ def review_map(evidence_file: Path, draft_file: Path, *, columns: bool = False) 
     for key, uses in lines.by_id.items():
         card = evidence.pop(key)
         entry = {"id": key, location: uses, "url": card["url"], "locator": card["locator"]}
-        doi, version = card["doi"], card.get("source_sha256")
-        if not isinstance(version, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", version):
-            reason = "invalid_source_sha256" if "source_sha256" in card else "missing_source_sha256"
+        doi = card["doi"]
+        version, reason = _source_version(card)
+        if reason:
             unbound.append({**entry, "doi": doi, "reason": reason})
             continue
-        identity = doi, version.lower()
+        identity = doi, version
         if identity not in groups:
-            groups[identity] = {"doi": doi, "source_sha256": identity[1], "cards": []}
+            groups[identity] = {"doi": doi, "source_sha256": version, "cards": []}
         groups[identity]["cards"].append(entry)
     return {"status": "pending_review", "gate": report, "science_approval": "none",
             "sources": list(groups.values()), "unbound": unbound}
+
+
+def _shared_locators(locators: dict[str, str], separator: str | None) -> list[dict]:
+    """Index exact matches across cards. Each original stays intact in card_locators."""
+    by_text: dict[str, str | list[str]] = {}
+    for key, original in locators.items():
+        # Bound expansion before allocating a group per piece. Never truncate.
+        parts = original.split(separator, 64) if separator is not None else (original,)
+        if len(parts) > 64:
+            raise ValueError(f"{key}: more than 64 locator parts. Omit or refine --locator-separator")
+        for number, part in enumerate(parts, 1):
+            if not part.strip():
+                raise ValueError(f"{key}: empty locator part {number}. Check --locator-separator")
+            # Allocate a list only for a second card, never a repeat on the same card.
+            seen = by_text.get(part)
+            if seen is None:
+                by_text[part] = key
+            elif isinstance(seen, str):
+                if key != seen:
+                    by_text[part] = [seen, key]
+            elif seen[-1] != key:
+                seen.append(key)
+    # Several locations may need the very same set of cards side by side.
+    shared: dict[tuple[str, ...], list[str]] = {}
+    for part, cards in by_text.items():
+        if isinstance(cards, list):
+            shared.setdefault(tuple(cards), []).append(part)
+    return [{"locators": parts, "cards": list(keys)} for keys, parts in shared.items()]
+
+
+def review_pair(evidence_file: Path, baseline_file: Path, draft_file: Path, *,
+                columns: bool = False, locator_separator: str | None = None) -> dict[str, Any]:
+    """Map both drafts to one evidence snapshot. Never transfer a review verdict."""
+    if locator_separator == "":
+        raise ValueError("Expected a non-empty --locator-separator")
+    evidence, digest = _evidence_index(evidence_file)
+    capture = _DraftColumns if columns else _DraftLines
+    previous, current = capture(), capture()
+    checked: set[str] = set()
+
+    def scan(path: Path, role: str, lines: _DraftLines | _DraftColumns) -> dict[str, Any]:
+        try:
+            return _gate(evidence, digest, path.read_bytes(), checked, lines=lines)
+        except ValueError as exc:
+            raise ValueError(f"{role}: {exc}") from exc
+
+    baseline = scan(baseline_file, "--baseline", previous)
+    report = scan(draft_file, "--draft", current)
+    del checked
+    suffix = "_columns" if columns else "_lines"
+    result = {"status": "fail", "science_approval": "none", "baseline_gate": baseline, "gate": report,
+              "baseline" + suffix: previous.by_id, "draft" + suffix: current.by_id}
+    if baseline["status"] != "structural_pass" or report["status"] != "structural_pass":
+        return result
+
+    groups = {}
+    unbound = []
+    # Visit the current draft first, then any cards used only in the baseline.
+    for key in current.by_id | previous.by_id:
+        card = evidence.pop(key)
+        doi, url, locator = card["doi"], card["url"], card["locator"]
+        version, reason = _source_version(card)
+        if reason:
+            unbound.append({"id": key, "doi": doi, "url": url, "locator": locator, "reason": reason})
+            continue
+        identity = doi, version, url
+        if identity not in groups:
+            groups[identity] = {"doi": doi, "source_sha256": version, "url": url, "card_locators": {}}
+        groups[identity]["card_locators"][key] = locator
+    del evidence
+    for source in groups.values():
+        source["shared"] = _shared_locators(source["card_locators"], locator_separator)
+    result.update(status="pending_review", sources=list(groups.values()), unbound=unbound,
+                  locator_separator=locator_separator)
+    return result
 
 
 def _review_digest(relative: Path, declared: str, additional: dict, *, legacy_role=False) -> str | None:
@@ -427,9 +510,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     gate_command = commands.add_parser("gate", help="Check evidence links in a draft")
     map_command = commands.add_parser("review-map", help="Locate every use of a card and group checks by source")
-    map_command.add_argument("--columns", action="store_true",
+    pair_command = commands.add_parser("review-pair", help="Map two drafts using one evidence file")
+    pair_command.add_argument("--baseline", type=Path, required=True)
+    pair_command.add_argument("--locator-separator", help="Split locators only on this literal text for shared checks")
+    for command in (map_command, pair_command):
+        command.add_argument("--columns", action="store_true",
                              help="List 1-based Unicode columns of each E identifier instead of line counts")
-    for command in (gate_command, map_command):
+    for command in (gate_command, map_command, pair_command):
         command.add_argument("--evidence", type=Path, required=True)
         command.add_argument("--draft", type=Path, required=True)
     verify_command = commands.add_parser("verify-round", help="Recheck a saved evidence audit package")
@@ -442,12 +529,16 @@ def main(argv: list[str] | None = None) -> int:
             result = gate(args.evidence, args.draft)
         elif args.command == "review-map":
             result = review_map(args.evidence, args.draft, columns=args.columns)
+        elif args.command == "review-pair":
+            result = review_pair(args.evidence, args.baseline, args.draft, columns=args.columns,
+                                 locator_separator=args.locator_separator)
         else:
             result = verify_round(args.round_dir, reader_copy=args.reader_copy)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         result = {"status": "fail", "issues": [str(exc)]}
-    if args.command == "review-map":
-        layout = {"separators": (",", ":")} if args.columns else {"indent": 1}
+    if args.command in ("review-map", "review-pair"):
+        compact = args.columns or args.command == "review-pair"
+        layout = {"separators": (",", ":")} if compact else {"indent": 1}
         try:
             print(json.dumps(result, ensure_ascii=False, **layout))
         except UnicodeEncodeError:
