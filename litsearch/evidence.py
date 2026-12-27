@@ -267,6 +267,7 @@ def _current_evidence(rec: Record, topic: Topic, claims: list[dict]) -> bool:
 _AMBIGUOUS_REVIEW_NOTICE = "此人工审核标识对应 {count} 条候选记录，解决歧义前不能纳入或排除。"
 _REVIEW_FILE_BYTES = 10 * 1024 * 1024
 _TEMPLATE_TARGET_BYTES = 8 * 1024 * 1024
+_TEMPLATE_MAX_DECISIONS = 25_000
 
 
 def _review_identity_groups(records: list[Record]) -> dict[tuple[str, str], list[Record]]:
@@ -291,38 +292,85 @@ def review_template(records: list[Record], topic: Topic) -> dict:
     return {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": list(_pending_decisions(records))}
 
 
-def _write_review_templates(out_dir: Path, records: list[Record], topic: Topic) -> list[dict]:
-    """Write complete, independently readable v1 files with space for reviewer comments."""
-    from itertools import islice
+def _template_rows(decisions: Iterator[dict]) -> Iterator[bytes]:
+    """Encode each v1 decision once at its final indent, including native line endings."""
+    json_text = json.JSONEncoder(ensure_ascii=False, indent=2).encode
+    newline = os.linesep.encode("ascii")
+    indent = newline + b"      "
+    separator = b"," + indent
+    opening, closing = b"    {" + indent, newline + b"    }"
+    # Keys come from the fixed v1 fields in _pending_decisions. Cache only
+    # those labels, never identifiers, comments or other record data.
+    labels = {}
+    for decision in decisions:
+        if not decision:
+            yield b"    {}"
+            continue
+        fields = [opening]
+        for key, value in decision.items():
+            if key not in labels:
+                labels[key] = json_text(key).encode("utf-8") + b": "
+            if type(value) is str:
+                token = json_text(value).encode("utf-8")
+            elif type(value) is list and not value:
+                token = b"[]"
+            else:
+                token = json_text(value).encode("utf-8").replace(b"\n", indent)
+            fields.extend((labels[key], token, separator))
+        fields[-1] = closing
+        yield b"".join(fields)
 
-    def blocks(rows: list[dict]) -> Iterator[tuple[str, int]]:
-        payload = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": rows}
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        size = len(text.encode("utf-8")) + (len(os.linesep) - 1) * text.count("\n")
+
+def _write_review_templates(out_dir: Path, records: list[Record], topic: Topic) -> list[dict]:
+    """Keep the count and byte splits stable without serializing oversized files first."""
+    from itertools import chain, islice
+
+    payload = {"schema_version": 1, "topic_hash": topic.fingerprint, "decisions": []}
+    empty = json.dumps(payload, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+    # Only the final field (the empty decisions array) changes across parts.
+    prefix, suffix = empty.rsplit(b"[]", 1)
+    newline = os.linesep.encode("ascii")
+    start, end = prefix + b"[" + newline, newline + b"  ]" + suffix
+    separator = b"," + newline
+
+    def blocks(rows: list[bytes]) -> Iterator[tuple[bytes, int]]:
+        size = (len(start) + sum(map(len, rows)) + (len(rows) - 1) * len(separator) + len(end)
+                if rows else len(empty))
         if size <= _TEMPLATE_TARGET_BYTES:
-            yield text, len(rows)
+            if not rows:
+                yield empty, 0
+                return
+            pieces = [start]
+            for row in rows:
+                pieces.extend((row, separator))
+            pieces[-1] = end
+            yield b"".join(pieces), len(rows)
         elif len(rows) <= 1:
             raise ValueError("单项人工审阅模板超出大小限制，请检查记录标识符")
         else:
-            del text
             middle = len(rows) // 2
             yield from blocks(rows[:middle])
             yield from blocks(rows[middle:])
 
     pending = _pending_decisions(records)
     parts = []
-    rows = list(islice(pending, 25_001))
+    rows = list(_template_rows(islice(pending, _TEMPLATE_MAX_DECISIONS)))
     while True:
-        more = len(rows) > 25_000
-        for text, count in blocks(rows[:25_000]):
+        # Look ahead only far enough to name the file. Serialize the next
+        # decision with its own batch, not while writing this one.
+        carry = next(pending, None)
+        for data, count in blocks(rows):
             index = len(parts) + 1
-            split = more or index > 1 or count < len(rows)
+            split = carry is not None or index > 1 or count < len(rows)
             name = f"review_decisions.part-{index:06}.template.json" if split else "review_decisions.template.json"
-            _atomic_write_text(out_dir / name, text)
+            with _atomic_text_writer(out_dir / name, buffering=1024) as handle:
+                handle.buffer.write(data)
+            del data
             parts.append({"file": name, "decisions": count})
-        if not more:
+        if carry is None:
             return parts
-        rows = [rows[-1], *islice(pending, 25_000)]
+        rows.clear()
+        rows.extend(_template_rows(chain((carry,), islice(pending, _TEMPLATE_MAX_DECISIONS - 1))))
 
 
 def read_review_file(path: Path) -> tuple[object, int]:
