@@ -1141,6 +1141,44 @@ class DocumentParseTests(unittest.TestCase):
             _ocr_image(image, 1, Options(max_output_bytes=100), time.monotonic() + 20)
         stop.assert_called_once()
 
+    def test_ocr_workspace_retries_only_a_sharing_violation_with_time_remaining(self):
+        from litsearch.document_parse import _ocr_workspace
+
+        for number, remaining, retries in ((32, 1, 1), (32, 0.01, 1), (32, 0, 0), (5, 1, 0), (None, 1, 0)):
+            denied = PermissionError("cannot remove engine output")
+            if number is not None:
+                denied.winerror = number
+            directory = SimpleNamespace(name=str(self.root / "synthetic"), cleanup=Mock(side_effect=denied))
+            with self.subTest(number=number, remaining=remaining), \
+                    patch("litsearch.document_parse.tempfile.TemporaryDirectory", return_value=directory), \
+                    patch("litsearch.document_parse.time.monotonic", return_value=0), \
+                    patch("litsearch.document_parse.time.sleep") as pause, \
+                    patch("litsearch.document_parse.shutil.rmtree") as retry:
+                with self.assertRaises(ParseError if retries else PermissionError):
+                    with _ocr_workspace(remaining) as path:
+                        self.assertEqual(path, Path(directory.name))
+                        raise ParseError("original engine failure")
+                directory.cleanup.assert_called_once_with()
+                self.assertEqual(pause.call_count, retries)
+                self.assertEqual(retry.call_count, retries)
+                if retries:
+                    self.assertLessEqual(pause.call_args.args[0], min(remaining, 0.05))
+                    retry.assert_called_once_with(directory.name)
+
+    def test_ocr_workspace_reports_a_persistent_lock_after_one_retry(self):
+        from litsearch.document_parse import _ocr_workspace
+
+        denied = PermissionError("busy")
+        denied.winerror = 32
+        directory = SimpleNamespace(name=str(self.root / "synthetic"), cleanup=Mock(side_effect=denied))
+        with patch("litsearch.document_parse.tempfile.TemporaryDirectory", return_value=directory), \
+                patch("litsearch.document_parse.time.sleep"), \
+                patch("litsearch.document_parse.shutil.rmtree", side_effect=denied) as retry:
+            with self.assertRaises(PermissionError):
+                with _ocr_workspace(time.monotonic() + 5):
+                    pass
+            retry.assert_called_once_with(directory.name)
+
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow optional")
     def test_ocr_cleanup_wait_fallback_and_worker_nonleader(self):
         from PIL import Image

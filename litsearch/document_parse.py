@@ -26,6 +26,7 @@ import tempfile
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import cache, cached_property
 from html.parser import HTMLParser
@@ -2180,6 +2181,24 @@ def _ocr_rows(words: list[dict], number: int, *, diagnostics: dict | None = None
     return tables
 
 
+@contextmanager
+def _ocr_workspace(deadline: float) -> Iterator[Path]:
+    directory = tempfile.TemporaryDirectory(prefix="literature-ocr-")
+    try:
+        yield Path(directory.name)
+    finally:
+        try:
+            directory.cleanup()
+        except PermissionError as exc:
+            # On Windows a just-closed engine file can still have a sharing violation.
+            remaining = deadline - time.monotonic()
+            if getattr(exc, "winerror", None) != 32 or remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
+            # cleanup() can detach its finalizer on the first attempt. Retry removal directly.
+            shutil.rmtree(directory.name)
+
+
 def _ocr_image(image: Any, number: int, opts: Options, deadline: float, mapper=None, *, raster_top: int = 0) -> dict:
     _check(deadline)
     if image.width * image.height > opts.max_pixels:
@@ -2201,11 +2220,11 @@ def _ocr_image(image: Any, number: int, opts: Options, deadline: float, mapper=N
             raise _LanguageLoadError(missing)
         model_args = ["--tessdata-dir", str(models)]
     psm = 4 if opts.ocr_layout == "column" else 3
-    with tempfile.TemporaryDirectory(prefix="literature-ocr-") as td:
-        png = Path(td) / "page.png"
+    with _ocr_workspace(deadline) as td:
+        png = td / "page.png"
         image.save(png, format="PNG")
         # File-backed stdout avoids unbounded capture of a hostile/noisy engine.
-        out_path, err_path = Path(td) / "engine.tsv", Path(td) / "engine.err"
+        out_path, err_path = td / "engine.tsv", td / "engine.err"
         with out_path.open("wb") as out, err_path.open("wb") as err:
             try:
                 # The named "tsv" config may be absent in a local folder of
