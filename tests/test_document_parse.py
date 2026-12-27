@@ -72,6 +72,23 @@ class DocumentParseTests(unittest.TestCase):
         self.assertIsNone(report["human_review"])
         self.assertEqual(path.read_text(encoding="utf-8"), source)
 
+    def test_html_offsets_survive_mixed_newlines_and_distant_tables(self):
+        a = "<th>Δ &amp; A</th>"
+        b = "<td\n title='例'>试验\r\n4</td >"
+        c = "<td>35</td>"
+        first = f"<table><tr>{a}{b}</tr></table>"
+        second = f"<TABLE>\r<tr>{c}</tr>\n</TABLE >"
+        source = ("<p>🧭 方向</p>\r\n" + first + "<!--" + "\n" * 4096 +
+                  "-->\r第二张" + second + "\n" * 512)
+        report = parse_document(self.html("\ufeff" + source))
+        one, two = report["tables"]
+        for item, markup in ((one, first), (one["cells"][0], a), (one["cells"][1], b),
+                             (two, second), (two["cells"][0], c)):
+            start = source.index(markup)
+            self.assertEqual(item["source_start"], start)
+            self.assertEqual(item["source_line"], 1 + source.count("\n", 0, start))
+            self.assertEqual(item["raw_html"], markup)
+
     def test_exact_whitespace_and_entity_text_preserved(self):
         report = parse_document(self.html("<table><tr><td> A &amp; B\n  0.4 g </td></tr></table>"))
         cell = report["tables"][0]["cells"][0]
