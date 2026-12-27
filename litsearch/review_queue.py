@@ -103,6 +103,8 @@ class SnapshotRanges:
 
 def _check_details(rec: Record) -> tuple[str, str | None]:
     """Use fixed labels only. Exception text can contain paths or service queries."""
+    if len(rec.identity_checks) == 0 and len(rec.source_notices) == 0 and len(rec.processing_warnings) == 0:
+        return "", None
     issues = [f'{_INDEX_NAME[link["source"]]}（检索时的更新信息不完整）'
               for link in rec.source_notices if link["type"] == INCOMPLETE]
     snapshot_only = (bool(rec.identity_checks) and rec.identity_status == rec.pdf_identity_status == "unverified"
@@ -318,6 +320,8 @@ def _version_note(rec: Record, versions: dict[str, set[str]] | None = None) -> s
 
 def _notice_columns(rec: Record) -> tuple[str, str, str]:
     """Keep checked identifiers distinct from user identifiers and notice DOIs."""
+    if len(rec.identity_checks) == 0:
+        return "", "", ""
     checks = [c for c in rec.identity_checks if c.get("source") in ("crossref", "crossref_updates")]
     checked = {c["checked_doi"] for c in checks if c.get("checked_doi")}
     dois = {value for c in checks for value in c.get("notice_dois", [])}
@@ -374,6 +378,7 @@ def _step(rec: Record, retained: bool, cards: Counter) -> str:
 def write_review_queue(out: Path, records: list[Record], candidates: list[Record], *,
                        versions: dict[str, set[str]] | None = None,
                        library_groups: dict[int, LibraryGroup] | None = None,
+                       check_selection: list[Record] | None = None,
                        snapshot_ranges: SnapshotRanges | None = None) -> dict:
     """Link to the current decision template without copying quotes or reviewer notes."""
     if snapshot_ranges is not None:
@@ -391,6 +396,12 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
         groups[_step(rec, retained, cards)].append((
             rec, retained, cards["pdf_results"], cards["verified_abstract"], category,
         ))
+    del selected
+    # Only explicit picks from this replay establish who was left out.
+    # Neither an empty audit nor a matching DOI establishes that on its own.
+    check_ids = {id(rec) for rec in check_selection} if check_selection else None
+    if check_ids and check_ids.difference(map(id, records)):
+        raise ValueError("核验选择中有记录不属于当前批次。")
 
     def rows():
         rank = 0
@@ -398,17 +409,23 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
             for rec, retained, pdf_count, abstract_count, category in groups.get(code, ()):
                 rank += 1
                 next_step = advice
+                version = _version_note(rec, versions)
                 issues, snapshot_advice = _check_details(rec)
                 if numbers := patent_ids(rec):
                     note = "按 Europe PMC 专利编号 " + "、".join(numbers) + " 核对原始记录。"
                     next_step = note if code == "missing_id" else advice + note
                 elif code == "verify" and snapshot_advice and (library_groups is None or len(rec.source_ids) == 1):
                     next_step = snapshot_advice
+                elif (check_ids and code == "verify" and id(rec) not in check_ids
+                      and library_groups is None and rec.review_status == "pending"
+                      and rec.identity_status == rec.pdf_identity_status == "unverified"
+                      and not (rec.identity_checks or rec.source_notices or rec.processing_warnings)):
+                    next_step = "未选入本次核验。请先核对版本提示。" if version else "未选入本次核验。需要时请另选。"
                 row = dict(zip(_HEADERS, (
                     rank, label, rec.title, rec.doi, rec.pmid, pdf_count, abstract_count, next_step,
                     "是" if retained else "否", rec.relevance_status, rec.identity_status, rec.pdf_identity_status,
                     rec.review_status, key_for(rec), record_fingerprint(rec), *_notice_columns(rec),
-                    " | ".join(rec.publication_types), _version_note(rec, versions), _SOURCE_GROUPS[category], issues,
+                    " | ".join(rec.publication_types), version, _SOURCE_GROUPS[category], issues,
                 ), strict=True))
                 group = None
                 if library_groups is not None:
