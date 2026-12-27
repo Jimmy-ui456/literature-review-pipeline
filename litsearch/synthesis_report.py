@@ -245,6 +245,22 @@ def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -
     return "".join(html)
 
 
+def _source_reminders(notes: dict[int, str]) -> str:
+    limit = 8
+    groups = defaultdict(list)
+    for number, label in notes.items():
+        groups[label].append(f'<a href="#source-{number}">来源 {number}</a>')
+    html = ['<aside aria-label="原检索范围与提醒">']
+    for label, links in groups.items():
+        html.append(f'<p class="wip">{len(links)} 批{label}。　{"、".join(links[:limit])}</p>')
+        if len(links) > limit:
+            html.append(f'<details><summary>查看其余 {len(links)-limit} 批来源（{label}）</summary>'
+                        f'{"、".join(links[limit:])}</details>')
+    html.append('<small>按来源编号回到原结果目录，查看 review_overview.html 和 events.jsonl，'
+                '核对检索范围与运行提示。</small></aside>')
+    return "".join(html)
+
+
 def _budget_warning(batch: dict, sources: int) -> str:
     """Count shared terms and DOI routes once. Further pages depend on the results."""
     seeds = len(batch["dois"])
@@ -289,6 +305,14 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
         html.append(f'<p class="wip">{summary["withheld"]} 个论点因多轮结果冲突等原因暂停使用，详见全部已审论点。</p>')
     if summary["manual_citations"]:
         html.append(f'<p class="wip">{summary["manual_citations"]} 篇引用需手动核对标识符，无法直接按 DOI 转换。</p>')
+    notes = {}
+    for i, run in enumerate(catalog.runs, 1):
+        if i in catalog.partial_runs:
+            notes[i] = "原检索只返回部分结果"
+        elif run["status"] == "completed_with_warnings":
+            notes[i] = "运行有提醒"
+    if notes:
+        html.append(_source_reminders(notes))
     html.append('<nav>')
     html.append('<a href="#coverage-view">文献覆盖与共用</a>')
     if leads:
@@ -348,7 +372,10 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
         html.append('<p>本次没有可生成的补查任务。请检查待补问题是否已填写检索词。</p>')
     html.append('</section><details class="box"><summary>版本与数据来源</summary>')
     for i, run in enumerate(catalog.runs, 1):
-        html.append(f'<p>来源 {i} · {h(run["topic"])} · 通过 {run["approved"]} 篇 · {h(run["status"])}<br>'
+        anchor = f' id="source-{i}"' if i in notes else ""
+        reminder = f' · {notes[i]}' if i in notes else ""
+        html.append(f'<p{anchor}>来源 {i} · {h(run["topic"])} · 通过 {run["approved"]} 篇 · '
+                    f'{h(run["status"])}{reminder}<br>'
                     f'筛选总表 <code>{run["screened_sha256"]}</code><br>'
                     f'审核清单 <code>{run["review_sha256"]}</code></p>')
     html.append('<p>仅核对当前提供的本地快照。更新通知、原文语境和跨研究可比性仍需人工核实。'

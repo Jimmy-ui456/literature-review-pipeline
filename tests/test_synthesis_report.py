@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from litsearch.synthesis import prepare
 from litsearch.synthesis_editor import editor
-from litsearch.synthesis_report import _claim
+from litsearch.synthesis_report import _claim, _source_reminders
 from litsearch.synthesis_sources import Catalog, load_catalog
 from tests.synthesis_fixture import fixture, outline, save
 from tests.test_synthesis_reading import pointer
@@ -86,6 +86,66 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(rows[held.uid]["quotes"], [])
             self.assertEqual(rows[held.uid]["caution"], held.caution)
             self.assertEqual(rows[safe.uid]["quotes"][0]["quote"], literal)
+
+    def test_partial_retrieval_is_visible_without_changing_the_saved_version_or_claims(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            run = fixture(root / "source")
+            path = run / "run_manifest.json"
+            manifest = json.loads(path.read_bytes())
+            manifest["status"] = "completed_with_warnings"
+            plan = save(root / "outline.json", outline(*load_catalog([run]).claims))
+            for status in ("bounded_retrieval_finished", "partial"):
+                manifest["input"] = {"status": status, "path": "private/input/file"}
+                save(path, manifest)
+                prepare(root / status, runs=(run,), outline_file=plan)
+            old, new = root / "bounded_retrieval_finished", root / "partial"
+            for name in ("synthesis_manifest.json", "claims.csv", "reading_leads.csv", "draft.txt", "manuscript.md"):
+                self.assertEqual((old / name).read_bytes(), (new / name).read_bytes(), name)
+            generic = (old / "index.html").read_text(encoding="utf-8")
+            partial = (new / "index.html").read_text(encoding="utf-8")
+            self.assertIn("运行有提醒", generic.split("<nav>")[0])
+            self.assertNotIn("只返回部分结果", generic)
+            self.assertIn("原检索只返回部分结果", partial.split("<nav>")[0])
+            self.assertEqual(partial.count('href="#source-1"'), 1)
+            self.assertEqual(partial.count('id="source-1"'), 1)
+            self.assertNotIn("private/input/file", partial)
+            self.assertEqual(editor_data(generic), editor_data(partial))
+
+    def test_source_reminders_keep_input_numbers_and_require_an_explicit_partial_marker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            runs = []
+            for i, info in enumerate((None, {"status": "partial"}, ["partial"], {"status": "unknown"})):
+                run = fixture(root / str(i), approved=False)
+                path = run / "run_manifest.json"
+                manifest = json.loads(path.read_bytes())
+                manifest["status"] = "completed" if i < 2 else "completed_with_warnings"
+                manifest["input"] = info
+                save(path, manifest)
+                runs.append(run)
+            prepare(root / "mixed", runs=tuple(runs))
+            page = (root / "mixed" / "index.html").read_text(encoding="utf-8")
+            heading = page.split("<nav>")[0]
+            self.assertIn("1 批原检索只返回部分结果", heading)
+            self.assertIn("2 批运行有提醒", heading)
+            self.assertNotIn('href="#source-1"', heading)
+            for i in (2, 3, 4):
+                self.assertIn(f'href="#source-{i}">来源 {i}</a>', heading)
+                self.assertIn(f'id="source-{i}">来源 {i} · ', page)
+            prepare(root / "ordinary", runs=(runs[0],))
+            self.assertNotIn('href="#source-', (root / "ordinary" / "index.html").read_text(encoding="utf-8"))
+
+    def test_long_warning_groups_have_separate_previews_and_preserve_every_source_link(self):
+        notes = {n: "原检索只返回部分结果" if n % 2 else "运行有提醒" for n in range(1, 21)}
+        html = _source_reminders(notes)
+        for label in set(notes.values()):
+            self.assertIn(f"查看其余 2 批来源（{label}）", html)
+        preview, extra = html.split("<details>", 1)
+        self.assertEqual(preview.count('href="#source-'), 8)
+        self.assertIn('href="#source-17"', extra)
+        for n in notes:
+            self.assertEqual(html.count(f'href="#source-{n}"'), 1)
 
     def test_budget_warning_counts_shared_dois_only_once_and_leaves_the_plan_intact(self):
         value = outline()
