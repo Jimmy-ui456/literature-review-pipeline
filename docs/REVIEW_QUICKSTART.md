@@ -387,7 +387,7 @@ python -m litsearch.document_parse paper.pdf --pages 3 --ocr always --dpi 200 --
 
 可先看[六个公开课题的离线结果和复测步骤](SCREENING_VALIDATION.md)。自己的课题建议用独立判断复测。
 
-**用窗口抽查。** 双击 `Library-Assistant.cmd`，在“抽样评测”中添加结果目录，点“生成盲评表”。只填 `blind.xlsx` 的第一列并保存。回到原窗口，选择“已填表格”，点“计算评测结果”。保留原结果目录、抽样数和抽样组号，便于复测。窗口中的组号对应下方的 `--seed`。
+**用窗口抽查。** 双击 `Library-Assistant.cmd`，在“抽样评测”中添加结果目录，点“生成盲评表”。只填 `blind.xlsx` 的第一列并保存。若生成的是 `blind.csv`，请按下方 CSV 说明填写。回到原窗口，选择“已填表格”，点“计算评测结果”。保留原结果目录、抽样数和抽样组号，便于复测。窗口中的组号对应下方的 `--seed`。
 
 打开 `screening_score.html`，先看已经判断多少条，再看各课题的查准率、召回率和准确率。漏收和误收可以按 `screening_errors.csv` 里的行号在填好的表格中定位。表格后续若换过顺序，请用样本 ID 查找。暂时拿不准的条目可以暂时留空。比例只代表这批已判断样本。
 
@@ -409,7 +409,9 @@ python -m litsearch.screening_benchmark --run runs/screen --per-topic 10 --seed 
 
 抽样结果中，`sampling` 给出每个课题原有条数与抽中条数。合计只统计抽中的样本，没有按原课题规模加权。不要直接当作全库准确率。需要全量时，两条命令都去掉 `--per-topic 10 --seed 42`。XLSX 上限为 32 MiB，解压后 128 MiB。长文本超过 Excel 单元格上限时请用 CSV，并用能保留完整字段的文本工具编辑。请给评测报告使用新的 `.json` 文件名。
 
-**用 CSV 做全量评测。** 如果喜欢文本格式，可以直接按下面两步操作。
+**用 CSV 保留原文。** Excel 打开或另存时可能改写回车符和 `_x0041_`、`x005F_` 等文本。原文含这些内容时，建议在填写前用同一批结果生成 CSV。展开窗口报告中的 CSV 说明，或在上面的命令中把 `--template` 的文件名换成新的 CSV 文件名，保留原结果目录、抽样数和组号。用能保留原始换行和完整字段的工具按 UTF-8 编辑，请勿直接从 Excel 转存。评分时用相同参数，`--labels` 指向填写后的 CSV。
+
+以下两步演示全量评测。
 
 ```powershell
 python -m litsearch.screening_benchmark --run runs/screen --template runs/labels.csv

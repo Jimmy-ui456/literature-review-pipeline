@@ -503,7 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="离线评测候选池内筛选效果，或检查已知 DOI 的覆盖情况。")
     parser.add_argument("--run", action="append", type=Path, required=True, help="主流程结果目录，可重复")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--template", type=Path, help="新建待标注 CSV 或 XLSX，不显示程序判断")
+    mode.add_argument("--template", type=Path, help="新建盲评 CSV 或 XLSX，不显示程序判断。含回车符或 _x0041_ 等原文时用 CSV")
     mode.add_argument("--labels", type=Path, help="已独立标注的 CSV 或 XLSX")
     mode.add_argument("--known-dois", type=Path, help="独立整理的已知论文 CSV，只有 DOI 一列。按各次运行分别跟踪。")
     mode.add_argument("--known-library", type=Path, help="从独立书目导出文件查漏。只比较 DOI，单列缺号和未读入的条目。")

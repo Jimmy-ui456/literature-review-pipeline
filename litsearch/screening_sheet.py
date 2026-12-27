@@ -34,7 +34,8 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
     if path.exists():
         raise FileExistsError("请使用新的标注模板文件名")
     if len(rows) >= 1_048_576 or any(
-            len(text.encode("utf-16-le")) > 2 * 32_767 for row in rows for text in row):
+            (len(text) if text.isascii() else len(text.encode("utf-16-le")) // 2) > 32_767
+            for row in rows for text in row):
         raise SheetTooLarge("数据超出 Excel 的行数或单元格长度上限，请改用 CSV")
     book = Workbook(write_only=True)
     sheet = book.create_sheet("盲评")

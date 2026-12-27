@@ -576,6 +576,49 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         finally:
             book.close()
 
+    def test_blind_guide_repeats_sample_parameters_for_literal_text_in_csv(self):
+        from litsearch.library_actions import assess
+
+        for i, marker in enumerate(("\r", "\r\n", "_x0041_", "_x00ab_", "_x000D_", "x005F_")):
+            with self.subTest(marker=marker), network_blocked():
+                text = f"Left{marker}Right"
+                folder = self.make_run(f"literal{i}", ["model"], [Record("Model", abstract=text)])
+                task = assess((folder,), str(self.root), limit="9", seed="8")
+                self.assertIn("blind.xlsx", task.message)
+                self.assertTrue(task.report.with_name("blind.xlsx").exists())
+                self.assertFalse(task.report.with_name("blind.csv").exists())
+                page = task.report.read_text("utf8")
+                self.assertIn("--per-topic 9 --seed 8 --template blind.csv", page)
+                self.assertIn("易被改写", page)
+                self.assertIn('href="blind.xlsx">blind.xlsx', page)
+                self.assertNotIn(text, page)
+                path = task.report.with_name("blind.csv")
+                self.assertEqual(main(["--run", folder, "--per-topic", "9", "--seed", "8",
+                                       "--template", str(path)]), 0)
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    header, row = list(csv.reader(stream))
+                self.assertEqual(row[4], text)
+                row[0] = "纳入"
+                with path.open("w", encoding="utf-8-sig", newline="") as stream:
+                    csv.writer(stream).writerows([header, row])
+                options = {"limit": "9", "seed": "8", "labels": str(path)}
+                self.assertIn("已判断 1 / 1", assess((folder,), str(self.root), **options).message)
+                path.write_bytes(path.read_bytes().replace(b"Right", b"Wrong"))
+                with self.assertRaisesRegex(ValueError, "内容已变"):
+                    assess((folder,), str(self.root), **options)
+
+    def test_blind_sheet_length_limit_counts_utf16_units(self):
+        from litsearch.screening_sheet import SheetTooLarge, write_template
+
+        for i, text in enumerate(("X" * 32767, "测" * 32767, "\U0001f7e9" * 16383 + "a")):
+            with self.subTest(case=i), network_blocked():
+                valid = self.root / f"limit{i}.xlsx"
+                invalid = self.root / f"over{i}.xlsx"
+                write_template(valid, benchmark._FIELDS, [(text,) + ("",) * 8])
+                with self.assertRaises(SheetTooLarge):
+                    write_template(invalid, benchmark._FIELDS, [(text + "X",) + ("",) * 8])
+                self.assertFalse(invalid.exists())
+
     def test_excel_rejects_edited_data_formulas_corrupt_files_and_overlong_cells(self):
         from openpyxl import load_workbook
         path = self.root / "labels.xlsx"
