@@ -2,6 +2,7 @@
 """A cited article is not necessarily the PDF in hand. Synthetic material only."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import weakref
 
 from litsearch.models import Record
 from litsearch.core import safe_pdf_name
@@ -51,6 +53,76 @@ def example_pdf(heading="", metadata=TITLE, layer=""):
 
 
 class PdfIdentityTests(unittest.TestCase):
+    def test_batch_releases_one_snapshot_before_reading_the_next(self):
+        class Snapshot(bytearray):
+            pass
+
+        previous = []
+        read = pdfs._read_pdf_snapshot
+
+        def read_snapshot(path):
+            if previous:
+                gc.collect()
+                self.assertIsNone(previous[-1]())
+            data = Snapshot(read(path))
+            previous.append(weakref.ref(data))
+            return data
+
+        def text_for(record, data, max_pages, cache):
+            if data == b"conflict.pdf":
+                raise pdfs.PageMarkerConflict("marker")
+            return BODY
+
+        names = ("first.pdf", "conflict.pdf", "last.pdf")
+        with tempfile.TemporaryDirectory() as temp:
+            records = []
+            for name in names:
+                path = Path(temp, name)
+                path.write_bytes(name.encode())
+                records.append(Record(TITLE, doi=DOI, pdf_file=str(path)))
+            with patch.object(pdfs, "_read_pdf_snapshot", read_snapshot), patch.object(pdfs, "_identity_text", text_for):
+                events = enrich_from_pdfs(records)
+        self.assertEqual([event.status for event in events], ["failed"])
+        self.assertEqual([rec.pdf_sha256 for rec in records],
+                         [hashlib.sha256(b"first.pdf").hexdigest(), "", hashlib.sha256(b"last.pdf").hexdigest()])
+
+    def test_input_stream_stays_open_for_lazy_pages_and_closes_on_return(self):
+        release = Mock()
+
+        def reader(source):
+            def last_page():
+                source.seek(0)
+                return source.read().decode()
+
+            return SimpleNamespace(close=release, pages=[SimpleNamespace(extract_text=lambda: "Opening"),
+                                                         SimpleNamespace(extract_text=last_page)])
+
+        with patch("pypdf.PdfReader", side_effect=reader) as opened:
+            self.assertIn("[[PAGE 2]]\nFinal page", extract_text_from_pdf(b"Final page"))
+            self.assertTrue(opened.call_args.args[0].closed)
+            release.assert_called_once_with()
+
+    def test_input_stream_closes_on_unreadable_or_held_pdf(self):
+        with self.subTest(error="unreadable"):
+            with patch("pypdf.PdfReader", side_effect=ValueError("broken input")) as opened:
+                self.assertEqual(extract_text_from_pdf(b"bad"), "")
+                self.assertTrue(opened.call_args.args[0].closed)
+        for reason, error in ((pdfs.PdfIdentityHold("notice"), pdfs.PdfIdentityHold),
+                              ("[[PAGE 9]]", pdfs.PageMarkerConflict),
+                              (pdfs.FormTextHold(), None)):
+            page = SimpleNamespace(extract_text=Mock(side_effect=[reason]))
+            reader = SimpleNamespace(close=Mock(), pages=[SimpleNamespace(extract_text=lambda: BODY), page])
+            with self.subTest(error=error), patch("pypdf.PdfReader", return_value=reader) as opened:
+                if error:
+                    with self.assertRaises(error):
+                        extract_text_from_pdf(b"sample", for_identity=True)
+                else:
+                    partial = extract_text_from_pdf(b"sample", for_identity=True)
+                    self.assertEqual(partial.held_page, 2)
+                    self.assertIn(BODY, partial)
+                self.assertTrue(opened.call_args.args[0].closed)
+                reader.close.assert_called_once_with()
+
     @staticmethod
     def offline_client():
         client = Mock()
