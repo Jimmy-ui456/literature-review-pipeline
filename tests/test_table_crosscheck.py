@@ -313,6 +313,57 @@ class TableCrosscheckTests(unittest.TestCase):
             self.assertEqual(self.parse()["tables"][0]["xml_match"]["status"], "outside_article")
             self.assertTrue(parse_document(self.path)["tables"][0]["cells"])
 
+    def test_swapped_subheadings_block_equal_readings_but_an_edit_does_not(self):
+        def panel(pdf):
+            pdf.setFont("Helvetica", 10)
+            pdf.drawString(40, 707, TITLE)
+            pdf.drawString(40, 687, "DOI " + DOI)
+            pdf.drawString(40, 650, "Table 7. Measurements")
+            for x in (40, 140, 240, 340):
+                pdf.line(x, 615 if x == 240 else 635, x, 535)
+            for i in range(6):
+                pdf.line(140 if i == 1 else 40, 635 - 20 * i, 340, 635 - 20 * i)
+            rows = (("Panel", "Metric", ""), ("", "Start", "End"),
+                    ("Amber", "1", "1"), ("Slate", "2", "2"), ("Stone", "3", "3"))
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    if value:
+                        pdf.drawString(46 + 100 * j, 621 - 20 * i, value)
+
+        pdf = DocumentBytes(make_pdf([panel]), ".pdf")
+        rows = ('<thead><tr><th rowspan="2">Panel</th><th colspan="2">Metric</th></tr>'
+                '<tr><th>Start</th><th>End</th></tr></thead>'
+                '<tbody><tr><td>Amber</td><td>1</td><td>1</td></tr>'
+                '<tr><td>Slate</td><td>2</td><td>2</td></tr>'
+                '<tr><td>Stone</td><td>3</td><td>3</td></tr></tbody>')
+        self.source(rows.replace("<th>Start</th><th>End</th>", "<th>End</th><th>Start</th>"))
+        report = self.parse(pdf)
+        table, = report["tables"]
+        self.assertEqual(table["xml_match"]["status"], "axis_reordered")
+        self.assertEqual(report["xml_comparison"]["compared_cells"], 0)
+        self.assertFalse(any("xml_check" in c for c in table["cells"]))
+        for source, differences in ((rows, 0), (rows.replace("End", "Finish"), 1),
+                                    (rows.replace("<td>1</td><td>1</td>", "<td>8</td><td>9</td>"), 2)):
+            self.source(source)
+            control = self.parse(pdf)
+            self.assertEqual(control["tables"][0]["raw_matrix"], table["raw_matrix"])
+            self.assertEqual(control["xml_comparison"]["compared_cells"], 13)
+            self.assertEqual(control["xml_comparison"]["different"], differences)
+
+    def test_only_marked_levels_can_block_for_moved_subheadings(self):
+        from litsearch.table_crosscheck import _subheadings_moved
+
+        def moved(left, right):
+            pdf = {"raw_matrix": [["Measures"], ["Start", "End"], left]}
+            xml = {"raw_matrix": [["Measures"], ["End", "Start"], right], "header_rows": [0, 2]}
+            return _subheadings_moved(pdf, xml)
+
+        for labels, blocked in (([None, "A", "B", "B", "A"], True),
+                                ([None, "A", "A", "B", "C"], False),
+                                ([None, "A ", "A", "B", "B"], False)):
+            self.assertEqual(moved([None, "A", "A", "B", "B"], labels), blocked)
+        self.assertTrue(moved([None, "Trial A", "Trial B", "Control"], [None, "Trial B", "TrialA", "Control*"]))
+
     def test_permuted_axes_cannot_be_used_as_aligned_values(self):
         for swapped in (ROWS.replace("Amber", "XXX").replace("Slate", "Amber").replace("XXX", "Slate"),
                         ROWS.replace("<th>Label</th><th>Index</th>", "<th>Index</th><th>Label</th>")):

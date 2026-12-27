@@ -119,9 +119,11 @@ def _anchors(table):
     return {(c["row"], c["column"], c["rowspan"], c["colspan"]): c for c in table["cells"]}
 
 
-def _name_moved(left, right):
-    """Look only for nonblank labels that occur once on each side."""
+def _name_moved(left, right, *, check_permutation=False):
+    """Check a whole-row permutation when requested, otherwise use only unique nonblank labels."""
     counts, other = Counter(left.values()), Counter(right.values())
+    if check_permutation and counts == other:
+        return left != right
     source = {v: i for i, v in left.items() if v and counts[v] == other[v] == 1}
     return any(v in source and source[v] != i for i, v in right.items())
 
@@ -140,7 +142,9 @@ def _reordered(cells, others):
     for axis in (0, 1):
         positions = sorted(p for p in cells if p[axis] == 0)
         left, right = ([" ".join(grid[p]["raw_text"].split()) for p in positions] for grid in (cells, others))
-        if left != right and Counter(left) == Counter(right):
+        if left == right:
+            continue
+        if Counter(left) == Counter(right):
             return True
         # One edited heading or footnote need not obscure a swap elsewhere.
         a, b = ({p[1 - axis]: "".join(text.split()) for p, text in zip(positions, names, strict=True)}
@@ -154,6 +158,22 @@ def _reordered(cells, others):
             x, y = (_body_lines(grid, axis, changed) for grid in (cells, others))
             if x != y and Counter(x) == Counter(y):
                 return True
+    return False
+
+
+def _subheadings_moved(pdf, xml):
+    """Check only rows marked as headers in the XML, after matching all spans."""
+    for row in xml.get("header_rows", ()):
+        if not row:
+            continue  # Already checked as the first axis.
+        left, right = pdf["raw_matrix"][row], xml["raw_matrix"][row]
+        if left == right:
+            continue
+        # A span continued from another cell has no label at this position.
+        a, b = ({i: "".join(text.split()) for i, text in enumerate(names) if text is not None}
+                for names in (left, right))
+        if a != b and _name_moved(a, b, check_permutation=True):
+            return True
     return False
 
 
@@ -239,7 +259,7 @@ def compare_tables(report, article, doi, sha256, notes):
             cells, others = _anchors(t), _anchors(target)
             if not cells or cells.keys() != others.keys():
                 reason = "grid_mismatch"
-            elif _reordered(cells, others):
+            elif _reordered(cells, others) or _subheadings_moved(t, target):
                 reason = "axis_reordered"
             else:
                 matched += 1
@@ -258,7 +278,7 @@ def compare_tables(report, article, doi, sha256, notes):
     }
     report["limitations"].append(
         "Only labels unique among the selected native PDF tables and the XML, with identical spans, are compared. "
-        "Obvious changes in first-row or first-column order stop pairing. Selected spacing differences "
+        "Apparent swaps in headers, row 1 or column 1 stop pairing. Selected spacing differences "
         "are flagged separately. Any XML shown beside unparsed regions is a separate reference, not a "
         "reading from the PDF. Neither source is verified by this comparison.")
 
