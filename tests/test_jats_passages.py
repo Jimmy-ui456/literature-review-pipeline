@@ -4,6 +4,8 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +22,18 @@ def passages(xml: str):
 
 
 class JatsPassagesTests(unittest.TestCase):
+    def test_local_readers_do_not_require_a_search_profile(self):
+        # Use a fresh interpreter so prior discovery tests cannot hide import-time reads.
+        probe = """
+from unittest.mock import patch
+with patch("litsearch.topics.load_topic", side_effect=FileNotFoundError):
+    import litsearch.jats_passages
+    import litsearch.access_history
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", probe], cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_same_type_sibling_indices_and_paragraph_ids(self):
         result = passages(
             """<body><sec id='s1'><p id='p1'>First.</p><p>Second.</p>

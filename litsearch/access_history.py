@@ -13,8 +13,7 @@ from typing import TYPE_CHECKING
 
 from .access_checks import MAX_ARTICLE_BYTES
 from .core import norm_doi
-from .discovery_bridge import _redirected
-from .jsonio import loads, read_bounded
+from .jsonio import _redirected, loads, read_bounded
 
 if TYPE_CHECKING:
     from .access_batch import Catalog, Choice

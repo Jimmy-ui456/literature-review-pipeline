@@ -15,9 +15,8 @@ from .access_checks import (
     _NOTICE_RELATIONS, READING_TYPES, _article_ids, _excluded, _text, iter_reading_paragraphs,
 )
 from .core import norm_doi, title_key, title_notice
-from .discovery_bridge import _redirected
 from .jats_tables import MAX_JATS_BYTES, _article
-from .jsonio import read_bounded
+from .jsonio import _redirected, read_bounded
 from .models import Record
 
 
