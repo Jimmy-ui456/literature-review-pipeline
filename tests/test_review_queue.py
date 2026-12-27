@@ -153,6 +153,39 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertIn("优先核对合并（第 3 组有 1 条原始题录缺少 DOI 和 PMID）", row["核验待查项"])
         self.assertIn("identity_audit.csv", row["下一步"])
 
+    def test_snapshot_scope_and_missing_files_keep_distinct_source_hints(self):
+        outside = dict(source="crossref", status="unavailable", failure_category="cache_miss",
+                       reason="所选批次不含该查询，身份待核实")
+        missing = dict(outside, source="europepmc", reason=outside["reason"] + " PRIVATE_ADDRESS")
+        record = Record("Sensor", doi="10.1234/sensor", identity_checks=[outside, missing, outside])
+        _, (row,) = self.queue([record], [record])
+        self.assertEqual(row["核验待查项"], "Crossref 书目（查询不在所选批次内） / "
+                         "Europe PMC 书目和更新（没有可用的本地快照）")
+        self.assertIn("核验批次", row["下一步"])
+        self.assertIn("缓存", row["下一步"])
+        self.assertNotIn("PRIVATE_ADDRESS", str(row))
+        self.assertNotIn("联网", row["下一步"])
+        _, (filtered,) = self.queue([record], [])
+        self.assertEqual(filtered["建议操作"], "抽查未保留记录")
+        self.assertNotIn("核验批次", filtered["下一步"])
+
+    def test_snapshot_scope_preserves_other_warnings_and_merge_review(self):
+        outside = dict(source="europepmc", status="unavailable", failure_category="cache_miss",
+                       reason="所选批次不含该查询，身份待核实")
+        for detail in ({"http_status": 429}, {"identifier_issue": True}, {"source": "other"},
+                       {"failure_category": "outside_selection"}):
+            with self.subTest(detail=detail):
+                record = Record("Sensor", pmid="123456", identity_checks=[dict(outside, **detail)])
+                _, (row,) = self.queue([record], [record])
+                self.assertIn("identity_audit.csv", row["下一步"])
+                self.assertNotIn("查询不在所选批次内", row["核验待查项"])
+        record = Record("Sensor", pmid="123456", identity_checks=[outside], source_ids=["ris:1", "ris:2"])
+        groups = {id(record): LibraryGroup(3, "sparse", 1, "作者名单、写法或顺序不同")}
+        _, (row,) = self.queue([record], [record], library_groups=groups)
+        self.assertIn("查询不在所选批次内", row["核验待查项"])
+        self.assertIn("优先核对合并", row["核验待查项"])
+        self.assertIn("identity_audit.csv", row["下一步"])
+
     def test_other_failures_and_incomplete_checks_keep_the_audit_path(self):
         miss = {"source": "europepmc", "status": "unavailable", "failure_category": "cache_miss"}
         for checks in ([], [miss, dict(miss, source="other")], [miss, dict(miss, status="matched")],

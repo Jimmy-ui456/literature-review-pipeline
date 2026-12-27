@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from .article_ids import valid_pmid
 from .core import (CITATION_LABELS, SEPARATION_REASONS, has_retraction_label, key_for, norm_doi, norm_title,
                    patent_ids, record_fingerprint)
-from .models import Record
+from .models import OUTSIDE_SNAPSHOT_SCOPE, Record
 from .net import registry_failed
 from .outputs import _write_csv
 from .pdf_identity import BODY_FORM_HOLD, PDF_ISSUES
@@ -65,21 +65,28 @@ _MISSING_SNAPSHOTS = {source: f"{_CHECKS[source]}（{_FAILURES['cache_miss']}）
 _SNAPSHOT_FIELDS = {"source", "status", "reason", "failure_category", "notice_fields_complete", "checked_doi"}
 
 
-def _check_details(rec: Record) -> tuple[str, bool]:
+def _check_details(rec: Record) -> tuple[str, str | None]:
     """Use fixed labels only. Exception text can contain paths or service queries."""
     issues = [f'{_INDEX_NAME[link["source"]]}（检索时的更新信息不完整）'
               for link in rec.source_notices if link["type"] == INCOMPLETE]
-    missing_only = (bool(rec.identity_checks) and rec.identity_status == rec.pdf_identity_status == "unverified"
-                    and not (rec.source_notices or rec.processing_warnings))
+    snapshot_only = (bool(rec.identity_checks) and rec.identity_status == rec.pdf_identity_status == "unverified"
+                     and not (rec.source_notices or rec.processing_warnings))
+    outside = missing = False
     for check in rec.identity_checks:
         source = check.get("source")
         status = check.get("status")
         # Extra diagnostics such as identifier conflicts always take the full audit path.
         if (status == "unavailable" and check.get("failure_category") == "cache_miss"
                 and source in _MISSING_SNAPSHOTS and check.keys() <= _SNAPSHOT_FIELDS):
-            issues.append(_MISSING_SNAPSHOTS[source])
+            # A scoped replay rejects unselected queries before looking for a file.
+            if check.get("reason") == OUTSIDE_SNAPSHOT_SCOPE:
+                issues.append(f"{_CHECKS[source]}（查询不在所选批次内）")
+                outside = True
+            else:
+                issues.append(_MISSING_SNAPSHOTS[source])
+                missing = True
             continue
-        missing_only = False
+        snapshot_only = False
         label = _CHECKS.get(source)
         if not label:
             continue
@@ -113,7 +120,15 @@ def _check_details(rec: Record) -> tuple[str, bool]:
         issues.append(BODY_FORM_HOLD)
     issues.extend(issue for issue in SEPARATION_REASONS if issue in rec.processing_warnings)
     issues.extend(rec.input_conflicts)
-    return " / ".join(dict.fromkeys(issues)), missing_only
+    advice = None
+    if snapshot_only:
+        if outside and missing:
+            advice = "范围外的查询请另选核验批次。缺快照的查询请检查本地缓存。"
+        elif outside:
+            advice = "请另选包含这些查询的核验批次，再离线重查。"
+        else:
+            advice = "缺可用快照。核对本地缓存，或获准后联网查编号。"
+    return " / ".join(dict.fromkeys(issues)), advice
 
 
 def _check_issues(rec: Record) -> str:
@@ -344,12 +359,12 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
             for rec, retained, pdf_count, abstract_count, category in groups.get(code, ()):
                 rank += 1
                 next_step = advice
-                issues, missing_only = _check_details(rec)
+                issues, snapshot_advice = _check_details(rec)
                 if numbers := patent_ids(rec):
                     note = "按 Europe PMC 专利编号 " + "、".join(numbers) + " 核对原始记录。"
                     next_step = note if code == "missing_id" else advice + note
-                elif code == "verify" and missing_only and (library_groups is None or len(rec.source_ids) == 1):
-                    next_step = "缺可用快照。核对本地缓存，或获准后联网查编号。"
+                elif code == "verify" and snapshot_advice and (library_groups is None or len(rec.source_ids) == 1):
+                    next_step = snapshot_advice
                 row = dict(zip(_HEADERS, (
                     rank, label, rec.title, rec.doi, rec.pmid, pdf_count, abstract_count, next_step,
                     "是" if retained else "否", rec.relevance_status, rec.identity_status, rec.pdf_identity_status,

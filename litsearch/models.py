@@ -8,6 +8,7 @@ from .source_notices import checked_link
 
 
 SOURCE_QUARANTINE = "来源返回了未请求的记录或同一标识符的冲突内容，仅供排查"
+OUTSIDE_SNAPSHOT_SCOPE = "所选批次不含该查询，身份待核实"
 IDENTIFIER_CONFLICT = "同标识符元数据冲突，保留隔离待核实"
 MERGED_CITATION_CONFLICT = "合并前的书目定位信息不一致，请核对原始题录"
 MERGED_AUTHOR_CONFLICT = "合并前的首位作者不同，请核对原始署名顺序"
