@@ -401,7 +401,7 @@ python -m litsearch.document_parse paper.pdf --pages 3 --ocr always --dpi 200 --
 python -m litsearch.screening_benchmark --run runs/screen --per-topic 10 --seed 42 --template runs/blind.xlsx
 ```
 
-打开 Excel，按研究问题阅读题名和摘要。长摘要可在编辑栏展开。只在黄色第一列的下拉框里选“纳入”“排除”“待定”，或留空。请保持其他文字、编号与表头不变，不要输入公式。保存为 XLSX 后执行以下命令。
+打开 Excel，按研究问题阅读题名和摘要。正文会自动换行。受行高上限或阅读软件影响，长文本仍可能显示不全。请选中对应的单元格，展开编辑栏读完再判断。只在黄色第一列的下拉框里选“纳入”“排除”“待定”，或留空。请保持其他文字、编号与表头不变，不要输入公式。保存为 XLSX 后执行以下命令。
 
 ```powershell
 python -m litsearch.screening_benchmark --run runs/screen --per-topic 10 --seed 42 --labels runs/blind.xlsx --output runs/sample-metrics.json

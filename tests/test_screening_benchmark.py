@@ -543,7 +543,7 @@ class ScreeningBenchmarkTests(unittest.TestCase):
         from openpyxl import load_workbook
         from litsearch.screening_sheet import write_template
 
-        values = ("First", "中文\n第二行", "", "=2+3", "#N/A", "", "Final")
+        values = ("First", "中文\n第二行", "", "=2+3", "#N/A", "", "长摘要" * 400 + "\nFinal")
         rows = [("Model", "Independent test?", f"Study {i}", text, "", "", f"00{i}", "2025", f"id-{i}")
                 for i, text in enumerate(values)]
         path = self.root / "alternating.xlsx"
@@ -555,9 +555,17 @@ class ScreeningBenchmarkTests(unittest.TestCase):
             self.assertEqual(tuple(c.value for c in sheet[1]), benchmark._FIELDS)
             self.assertTrue(all(c.font.bold for c in sheet[1]))
             self.assertEqual(sheet.row_dimensions[1].height, 28)
+            widths = [sheet.column_dimensions[key].width for key in "ABCDE"]
+            self.assertEqual(sum(widths), 188)
+            self.assertGreaterEqual(widths[2], 22)
+            self.assertGreaterEqual(widths[3], 35)
+            self.assertGreaterEqual(widths[4], 100)
+            self.assertIn("编辑栏", sheet.data_validations.dataValidation[0].prompt)
             for number, expected in enumerate(rows, 2):
                 cells = sheet[number]
-                self.assertEqual(sheet.row_dimensions[number].height, 132)
+                self.assertFalse(sheet.row_dimensions[number].customHeight)
+                self.assertIsNone(sheet.row_dimensions[number].height)
+                self.assertTrue(all(c.alignment.wrap_text for c in cells[1:]))
                 self.assertIsNone(cells[0].value)
                 self.assertEqual(tuple(c.value or "" for c in cells[1:]), expected)
                 self.assertTrue(all(c.data_type == "s" for c in cells if c.value is not None))

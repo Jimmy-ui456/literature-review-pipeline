@@ -42,12 +42,14 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
     sheet.sheet_view.showGridLines = False
     last = len(rows) + 1
     sheet.auto_filter.ref = f"A1:J{last}"
-    for column, width in zip("ABCDEFGHIJ", (15, 22, 26, 45, 80, 22, 32, 14, 10, 24), strict=True):
+    # Let Excel size wrapped data rows on opening, including multiline abstracts.
+    sheet.row_dimensions[1].height = 28
+    for column, width in zip("ABCDEFGHIJ", (13, 16, 22, 35, 102, 22, 32, 14, 10, 24), strict=True):
         sheet.column_dimensions[column].width = width
     choices = DataValidation(type="list", formula1='"纳入,排除,待定"', allow_blank=True,
                              showErrorMessage=True, showInputMessage=True)
     choices.promptTitle = "只填这一列"
-    choices.prompt = "按研究问题独立判断。暂时拿不准可选待定。只用于评测，不会批准引用。"
+    choices.prompt = "请展开编辑栏看完长文本，按研究问题独立判断。拿不准可选待定。只用于评测，不会批准引用。"
     choices.error = "请选择纳入、排除、待定，或留空。"
     choices.add(f"A2:A{last}")
     sheet.data_validations.append(choices)
@@ -77,7 +79,6 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
     templates = {}
 
     def append(number, values):
-        sheet.row_dimensions[number].height = 28 if number == 1 else 132
         style = (number == 1, number % 2)
         cells = templates.get(style)
         if cells is None or len(cells) != len(values):
@@ -87,7 +88,6 @@ def write_template(path: Path, headers: tuple[str, ...], rows: list[tuple[str, .
             if text is not None:
                 cell.data_type = "s"
         sheet.append(cells)
-        del sheet.row_dimensions[number]  # Its height is already in the streamed row.
 
     try:
         append(1, headers)
