@@ -1025,6 +1025,36 @@ class LibraryImport(unittest.TestCase):
             self.assertEqual([r[0] for r in list(csv.reader(f))[1:]], ["2", "3", "4"])
         self.assertIn("library_import_issues.csv", (out / "review_overview.html").read_text("utf8"))
 
+    def test_tagged_record_boundaries_agree_with_universal_newlines(self):
+        from litsearch.pubmed_text import tagged_lines
+
+        block = "Q" * 16_383 + "\r\n\r\nA\x85B\u2028C\u2029D\vE\fF\n\rG\r"
+        for ending in ("", "\r", "\n", "\r\n", "\n\r", "end"):
+            text = block * 17 + ending
+            expected = [s.rstrip("\n") for s in io.StringIO(text, newline=None)]
+            self.assertEqual([s.rstrip("\n") for s in tagged_lines(text)], expected)
+
+    def test_large_tagged_files_preserve_physical_lines_without_a_second_full_text_buffer(self):
+        examples = {
+            "ris": ("TY  - JOUR", "N1  - ", "TI  - ", "DO  - 10.1234/demo\r\nER  -"),
+            "enw": ("%0 Journal Article", "%Z ", "%T ", "%R 10.1234/demo\r\n"),
+            "nbib": ("PMID- 12345", "AD  - ", "TI  - ", "AID - 10.1234/demo [doi]\r\n"),
+        }
+        for kind, (start, note, title, tail) in examples.items():
+            with self.subTest(kind=kind):
+                # Place the CR and LF on opposite sides of a block boundary.
+                text = (start + "\r" + note).ljust(16_383, "x") + "\r\n"
+                text += note + "私" * 270_000 + "\u2028" + title + "PRIVATE\x85" + title + "HIDDEN\r"
+                text += title + "Calibrated optical test\n" + tail
+                path = self.source(kind, text, "utf-16")
+                with patch("io.StringIO", side_effect=AssertionError("whole tagged input copied")):
+                    records, info, issues = read_library(path)
+                self.assertEqual(issues, [])
+                self.assertEqual([r.title for r in records], ["Calibrated optical test"])
+                self.assertEqual(info["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                with self.assertRaisesRegex(ValueError, "第 7 行"):
+                    read_library(self.source(kind, text + "\nBAD"))
+
     def test_text_exports_require_a_tagged_record_and_keep_the_original_format(self):
         enw = "%0 Journal Article\n%T Optical sensor\n%A 李, 明\n%R 10.1234/lens\n%Z DONOTCOPY\n"
         for kind, body in (("ris", RIS), ("enw", enw)):

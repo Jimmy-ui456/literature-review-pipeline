@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import re
 import unicodedata
 import xml.etree.ElementTree as ET
@@ -16,7 +15,7 @@ from .article_ids import valid_pmcid
 from .core import article_number, doi_url, keyword_hits, known_locator, norm_doi, standard_numbers
 from .jsonio import read_bounded
 from .models import BibliographyRow, Record
-from .pubmed_text import pubmed_identifiers, pubmed_text
+from .pubmed_text import pubmed_identifiers, pubmed_text, tagged_lines
 from .quantities import superscript_digits
 from .reference_export import read_escaped_text, split_page_range
 from .reference_types import BY_TYPE, MASTER, PHD, REFERENCE_TYPES, THESIS, thesis_degrees
@@ -99,7 +98,7 @@ def _ris(text: str, *, keywords: bool = False) -> Iterator[Fields]:
     fields = None
     previous = ""
     fragments = []
-    for number, line in enumerate(io.StringIO(text, newline=None), 1):
+    for number, line in enumerate(tagged_lines(text), 1):
         line = line.rstrip("\r\n")
         if not line.strip():
             continue
@@ -149,7 +148,7 @@ def _endnote_tagged(text: str, *, keywords: bool = False) -> Iterator[Fields]:
     fields = None
     tag = None
     fragments = []
-    for number, line in enumerate(io.StringIO(text, newline=None), 1):
+    for number, line in enumerate(tagged_lines(text), 1):
         line = line.strip()
         if line and not line.startswith("%"):
             if fields is None:
