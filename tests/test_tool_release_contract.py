@@ -49,7 +49,7 @@ MODULES = (
     "litsearch/service_probe.py", "litsearch/discovery.py", "litsearch/discovery_bridge.py", "litsearch/document_parse.py",
     "litsearch/document_review.py", "litsearch/table_viewer.py", "litsearch/table_crosscheck.py",
     "litsearch/ocr_layout.py", "litsearch/ocr_rules.py", "litsearch/ocr_skew.py", "litsearch/ocr_symbols.py",
-    "litsearch/jsonio.py",
+    "litsearch/jsonio.py", "litsearch/xml_events.py",
     "litsearch/pdf_regions.py", "litsearch/pdf_ruling.py", "litsearch/pdf_forms.py",
     "litsearch/jats_tables.py", "litsearch/jats_passages.py",
     "litsearch/query_coverage.py", "litsearch/keyword_gaps.py", "litsearch/review_queue.py",
