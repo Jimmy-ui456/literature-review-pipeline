@@ -478,10 +478,13 @@ def write_overview(out: Path, topic_name: str, manifest: dict) -> str:
     metrics = "".join(f"<div><b>{counts[key]:,}</b>{label}</div>" for key, label in (
         ("raw", "输入记录"), ("deduplicated", "去重后"), ("retained", "保留候选"), ("review_ready", "人工审核通过"),
     ))
-    actions = "".join(
-        f"<li><b>{number:,}</b><strong>{escape(_STEPS[key][0])}</strong><small>{escape(_STEPS[key][1])}</small></li>"
-        for key, number in manifest["review_queue"]["by_action"].items()
-    ) or "<li>没有进入筛选的记录。请先检查输入文件、来源与导入提示。</li>"
+    items = []
+    for key, number in manifest["review_queue"]["by_action"].items():
+        label, advice = _STEPS[key]
+        if key == "verify":
+            advice = "按复核清单的“下一步”逐条处理。"
+        items.append(f"<li><b>{number:,}</b><strong>{escape(label)}</strong><small>{escape(advice)}</small></li>")
+    actions = "".join(items) or "<li>没有进入筛选的记录。请先检查输入文件、来源与导入提示。</li>"
     ready = ("目前没有通过人工审核的记录。候选和摘录都需要复核。"
              if not counts["review_ready"] else "只使用已核对的结论，引用前再次检查原文与更新通知。")
     check = manifest.get("claim_checks", {})

@@ -60,17 +60,29 @@ _FAILURES = {
     "cancelled": "已停止后续请求", "provider_paused": "本轮已暂停该来源",
     "outside_selection": "不在确认范围或本轮已尝试",
 }
+_MISSING_SNAPSHOTS = {source: f"{_CHECKS[source]}（{_FAILURES['cache_miss']}）"
+                      for source in ("crossref", "crossref_updates", "europepmc")}
+_SNAPSHOT_FIELDS = {"source", "status", "reason", "failure_category", "notice_fields_complete", "checked_doi"}
 
 
-def _check_issues(rec: Record) -> str:
+def _check_details(rec: Record) -> tuple[str, bool]:
     """Use fixed labels only. Exception text can contain paths or service queries."""
     issues = [f'{_INDEX_NAME[link["source"]]}（检索时的更新信息不完整）'
               for link in rec.source_notices if link["type"] == INCOMPLETE]
+    missing_only = (bool(rec.identity_checks) and rec.identity_status == rec.pdf_identity_status == "unverified"
+                    and not (rec.source_notices or rec.processing_warnings))
     for check in rec.identity_checks:
-        label = _CHECKS.get(check.get("source"))
+        source = check.get("source")
+        status = check.get("status")
+        # Extra diagnostics such as identifier conflicts always take the full audit path.
+        if (status == "unavailable" and check.get("failure_category") == "cache_miss"
+                and source in _MISSING_SNAPSHOTS and check.keys() <= _SNAPSHOT_FIELDS):
+            issues.append(_MISSING_SNAPSHOTS[source])
+            continue
+        missing_only = False
+        label = _CHECKS.get(source)
         if not label:
             continue
-        status = check.get("status")
         if check.get("identifier_issue"):
             reason = "同条记录的编号冲突" if status == "conflict" else "编号或全文编号列表异常"
         elif status == "not_requested" and check.get("discovered_doi"):
@@ -101,7 +113,11 @@ def _check_issues(rec: Record) -> str:
         issues.append(BODY_FORM_HOLD)
     issues.extend(issue for issue in SEPARATION_REASONS if issue in rec.processing_warnings)
     issues.extend(rec.input_conflicts)
-    return " / ".join(dict.fromkeys(issues))
+    return " / ".join(dict.fromkeys(issues)), missing_only
+
+
+def _check_issues(rec: Record) -> str:
+    return _check_details(rec)[0]
 
 
 # Mutually exclusive navigation hints, never evidence of peer review or eligibility.
@@ -328,14 +344,17 @@ def write_review_queue(out: Path, records: list[Record], candidates: list[Record
             for rec, retained, pdf_count, abstract_count, category in groups.get(code, ()):
                 rank += 1
                 next_step = advice
+                issues, missing_only = _check_details(rec)
                 if numbers := patent_ids(rec):
                     note = "按 Europe PMC 专利编号 " + "、".join(numbers) + " 核对原始记录。"
                     next_step = note if code == "missing_id" else advice + note
+                elif code == "verify" and missing_only and (library_groups is None or len(rec.source_ids) == 1):
+                    next_step = "缺可用快照。核对本地缓存，或获准后联网查编号。"
                 row = dict(zip(_HEADERS, (
                     rank, label, rec.title, rec.doi, rec.pmid, pdf_count, abstract_count, next_step,
                     "是" if retained else "否", rec.relevance_status, rec.identity_status, rec.pdf_identity_status,
                     rec.review_status, key_for(rec), record_fingerprint(rec), *_notice_columns(rec),
-                    " | ".join(rec.publication_types), _version_note(rec, versions), _SOURCE_GROUPS[category], _check_issues(rec),
+                    " | ".join(rec.publication_types), _version_note(rec, versions), _SOURCE_GROUPS[category], issues,
                 ), strict=True))
                 if library_groups is not None:
                     group = library_groups[id(rec)]

@@ -9,8 +9,10 @@ from pathlib import Path
 
 from litsearch.core import key_for, record_fingerprint
 from litsearch.evidence import write_review_bundle
+from litsearch.library_check import LibraryGroup
 from litsearch.models import Record
 from litsearch.pdf_identity import PDF_ISSUES
+from litsearch.review_overview import write_overview
 from litsearch.review_queue import preprint_links, write_import_issues, write_review_queue
 from litsearch.topics import keyword_topic
 from litsearch.verification import verify_record
@@ -115,6 +117,59 @@ class ReviewQueueTests(unittest.TestCase):
         self.assertEqual(row["核验待查项"], "Crossref 书目（没有可用的本地快照） / "
                          "Crossref 撤稿和更正（请求过于频繁 (HTTP 429)） / Europe PMC 书目和更新（域名解析失败）")
         self.assertNotIn("private address", str(row))
+
+    def test_overview_uses_queue_guidance_and_keeps_the_full_audit_link(self):
+        manifest = {"started_at_utc": "2026-01-01", "status": "completed", "review_templates": [],
+                    "counts": {"raw": 1, "deduplicated": 1, "retained": 1, "identity_verified": 0, "review_ready": 0},
+                    "review_queue": {"by_action": {"verify": 1}}}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            html = (path / write_overview(path, "Sensor", manifest)).read_text(encoding="utf-8")
+        self.assertIn("核验待查项", html)
+        self.assertIn("按复核清单的“下一步”逐条处理", html)
+        self.assertIn('href="identity_audit.csv"', html)
+        self.assertNotIn("查看 identity_audit.csv", html)
+
+    def test_only_missing_snapshots_give_the_next_step_without_a_second_lookup(self):
+        checks = [{"source": source, "status": "unavailable", "failure_category": "cache_miss",
+                   "reason": "private address"}
+                  for source in ("crossref", "crossref_updates", "europepmc", "europepmc")]
+        record = Record("Sensor", doi="10.1234/sensor", identity_checks=checks)
+        _, (row,) = self.queue([record], [record])
+        self.assertEqual(row["建议操作"], "补做身份核验")
+        self.assertEqual(row["下一步"], "缺可用快照。核对本地缓存，或获准后联网查编号。")
+        self.assertEqual(row["核验待查项"], "Crossref 书目（没有可用的本地快照） / "
+                         "Crossref 撤稿和更正（没有可用的本地快照） / Europe PMC 书目和更新（没有可用的本地快照）")
+        self.assertNotIn("private address", str(row))
+        _, (filtered,) = self.queue([record], [])
+        self.assertEqual(filtered["建议操作"], "抽查未保留记录")
+        self.assertNotEqual(filtered["下一步"], row["下一步"])
+
+    def test_missing_snapshots_do_not_shortcut_review_of_library_merges(self):
+        miss = {"source": "crossref", "status": "unavailable", "failure_category": "cache_miss"}
+        record = Record("Sensor", doi="10.1234/sensor", identity_checks=[miss], source_ids=["ris:1", "ris:2"])
+        groups = {id(record): LibraryGroup(3, "sparse", 1, "作者名单、写法或顺序不同")}
+        _, (row,) = self.queue([record], [record], library_groups=groups)
+        self.assertIn("优先核对合并（第 3 组有 1 条原始题录缺少 DOI 和 PMID）", row["核验待查项"])
+        self.assertIn("identity_audit.csv", row["下一步"])
+
+    def test_other_failures_and_incomplete_checks_keep_the_audit_path(self):
+        miss = {"source": "europepmc", "status": "unavailable", "failure_category": "cache_miss"}
+        for checks in ([], [miss, dict(miss, source="other")], [miss, dict(miss, status="matched")],
+                       [miss, dict(miss, failure_category="provider_paused")], [dict(miss, http_status=429)],
+                       [dict(miss, identifier_issue=True)], [dict(miss, source="crossref_updates",
+                                                                  unconfirmed_notice_pairs=[{}])]):
+            with self.subTest(checks=checks):
+                record = Record("Sensor", pmid="123456", identity_checks=checks)
+                _, (row,) = self.queue([record], [record])
+                self.assertIn("identity_audit.csv", row["下一步"])
+        for details in ({"processing_warnings": ["private address"]}, {"pdf_identity_status": "mismatch_or_unconfirmed"},
+                        {"source_ids": ["EuropePMC:PAT:XX12"]}):
+            with self.subTest(details=details):
+                record = Record("Sensor", pmid="123456", identity_checks=[miss], **details)
+                _, (row,) = self.queue([record], [record])
+                self.assertIn("identity_audit.csv", row["下一步"])
+                self.assertNotIn("private address", str(row))
 
     def test_filtered_records_and_missing_materials_have_distinct_actions(self):
         records = [Record(title="Not selected"), Record(title="No identifier"),
