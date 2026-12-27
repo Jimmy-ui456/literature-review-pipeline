@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import sys
 import tempfile
 
@@ -23,6 +22,7 @@ from .core import article_number, citation_conflicts, doi_url, norm_title, regis
 from .discovery import (_decode_json, _doi, _epmc_id, _is_doi_seed_observation,
                         _original_title_only, _plan_topic, _read_bytes, _read_json, _title_representation_variants,
                         plan_digest, validate_plan)
+from .jsonio import _redirected
 from .models import Record
 from .source_notices import crossref_links
 from .topics import KeywordTopic, Topic
@@ -944,15 +944,6 @@ def load_discovery_run(directory: Path) -> tuple[Topic, list[Record], dict]:
     provenance["plan"] = plan
     # convert_discovery already normalized every observation and stripped trust fields.
     return topic, [Record.from_dict(row) for row in rows], provenance
-
-
-def _redirected(path: Path) -> bool:
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
 
 
 def bridge(path: Path, out_dir: Path) -> dict:
