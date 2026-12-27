@@ -32,6 +32,8 @@ _MARKERS = {"xref": "引用", "sup": "上标", "sub": "下标", "inline-formula"
 _SPACE = re.compile(r"\s+")
 _REFERENCE_MARKERS = frozenset({"xref", "sub", "sup"})
 _PREVIEW_SIZE = 560
+_MAX_REFERENCES = 64
+_MAX_RID = 1024
 
 
 def _segments(chunks: list[str | Element]) -> Iterator[str | Element]:
@@ -91,11 +93,11 @@ class _Paragraph:
         if text:
             self.chunks.append(text)
 
-    def finish_run(self, table_mentions: bool) -> Iterator[JatsPassage]:
+    def finish_run(self, tables: _TablePage | None) -> Iterator[JatsPassage]:
         if not self.requested:
             self.chunks.clear()
             return
-        selected = not table_mentions or _mentions_table(self.chunks)
+        selected = tables is None or tables.keep(self.chunks)
         segments = tuple(_segments(self.chunks)) if selected else ()
         # Within a requested paragraph, runs without table mentions still count towards part numbers.
         nonempty = _has_content(segments or self.chunks)
@@ -139,6 +141,11 @@ def iter_jats_passages(body: Element, *, table_mentions: bool = False,
     Optional positions select whole paragraphs by source anchor or, with local_paths,
     by XML path. A single string is one exact position.
     """
+    return _passages(body, _TablePage() if table_mentions else None, positions, local_paths)
+
+
+def _passages(body: Element, tables: _TablePage | None, positions: Collection[str] | None = None,
+              local_paths: bool = False) -> Iterator[JatsPassage]:
     if body.tag != "body":
         raise ValueError("Expected a JATS body element")
     if isinstance(positions, str):
@@ -150,7 +157,7 @@ def iter_jats_passages(body: Element, *, table_mentions: bool = False,
         child = next(frame.children, None)
         if child is None:
             if frame.closes_paragraph and paragraph is not None:
-                yield from paragraph.finish_run(table_mentions)
+                yield from paragraph.finish_run(tables)
             stack.pop()
             if stack and (parent := stack[-1].paragraph) is not None:
                 parent.add(frame.tail)
@@ -165,7 +172,7 @@ def iter_jats_passages(body: Element, *, table_mentions: bool = False,
         excluded = tag in _NON_PROSE or _excluded(element)
         if excluded or tag in _CONTAINERS or tag == "p":
             if paragraph is not None:
-                yield from paragraph.finish_run(table_mentions)
+                yield from paragraph.finish_run(tables)
             if excluded:
                 if paragraph is not None:
                     paragraph.add(element.tail)
@@ -279,15 +286,55 @@ def _marker_refs(item: Element) -> Iterable[Element]:
     return item.iter("xref") if item.tag in _REFERENCE_MARKERS else ()
 
 
-def _mentions_table(chunks: list[str | Element]) -> bool:
-    """Find a marker, even when its reference will not fit in the returned list."""
+def _has_target(rid: str, wanted: str) -> bool:
+    """Match one IDREF without splitting the whole list or folding non-XML whitespace."""
+    if rid == wanted:
+        return True
+    if wanted not in rid:
+        return False
+    value = rid.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    return f" {wanted} " in f" {value} "
+
+
+def _table_target(chunks: list[str | Element], wanted: str | None) -> tuple[bool, Element | None]:
+    """Keep a table marker unless its targets rule it out. Never resolve table IDs."""
+    count = 0
+    uncertain = False
     for item in chunks:
         if isinstance(item, str):
             continue
         for ref in _marker_refs(item):
-            if ref.get("ref-type") == "table":
-                return True
-    return False
+            count += 1
+            if ref.get("ref-type") != "table":
+                continue
+            if wanted is None or count > _MAX_REFERENCES:
+                return True, None
+            rid = ref.get("rid", "")
+            if len(rid) > _MAX_RID or not rid.strip(" \t\r\n"):
+                uncertain = True
+            elif _has_target(rid, wanted):
+                return True, item
+    return uncertain, None
+
+
+@dataclass(slots=True)
+class _TablePage:
+    """Count eligible runs before formatting. Keep the current hit for its preview."""
+    wanted: str | None = None
+    offset: int = 0
+    limit: int | None = None
+    matches: int = 0
+    unresolved: int = 0
+    marker: Element | None = None
+
+    def keep(self, chunks: list[str | Element]) -> bool:
+        selected, self.marker = _table_target(chunks, self.wanted)
+        if not selected:
+            return False
+        self.matches += 1
+        if self.wanted is not None and self.marker is None:
+            self.unresolved += 1
+        return self.limit is None or self.offset < self.matches <= self.offset + self.limit
 
 
 def _original_offset(text: str, pos: int) -> int:
@@ -326,12 +373,13 @@ def _expand_positions(rows: list[dict]) -> None:
 
 
 def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
-             reference_positions: bool = False, table_mentions: bool = False) -> dict:
+             reference_positions: bool = False, tables: _TablePage | None = None) -> dict:
     refs = []
     parts = []
     cursor = 0
     start = 0
     first_table = None
+    target_end = 0
     last_reference = 0
     count = 0
     if len(passage.id or "") > 1024:
@@ -347,15 +395,17 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
         parts.append(marker)
         marker_start = cursor
         cursor += len(marker)
+        if tables is not None and item is tables.marker:
+            target_end = cursor
         for ref in _marker_refs(item):
             count += 1
             last_reference = cursor
-            if table_mentions and first_table is None and ref.get("ref-type") == "table":
+            if tables is not None and first_table is None and ref.get("ref-type") == "table":
                 first_table = marker_start
-            if len(refs) == 64:
+            if len(refs) == _MAX_REFERENCES:
                 continue
             kind, target = ref.get("ref-type", ""), ref.get("rid", "")
-            if len(kind) <= 64 and len(target) <= 1024:
+            if len(kind) <= 64 and len(target) <= _MAX_RID:
                 if reference_positions:
                     refs.append(_ReferenceSpan(kind, target, marker_start, cursor))
                 else:
@@ -367,6 +417,9 @@ def _details(passage: JatsPassage, match: tuple[int, int] | None, *,
         margin = 80
         end = min(len(text), last_reference + margin)
         left = max(0, min(first_table - margin, end - _PREVIEW_SIZE))
+        # Keep the existing context whenever the selected marker already fits.
+        if target_end > left + _PREVIEW_SIZE:
+            left = min(len(text), target_end + margin) - _PREVIEW_SIZE
     else:
         left = max(0, start - 160)
     right = left + _PREVIEW_SIZE
@@ -409,7 +462,7 @@ def _check_position(position: str, local: bool, expected: str, checksum: str) ->
 
 
 def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str],
-              match: tuple[int, int] | None, *, reference_positions: bool, table_mentions: bool = False,
+              match: tuple[int, int] | None, *, reference_positions: bool, tables: _TablePage | None = None,
               focus: dict[str, str] | None = None) -> dict:
     # Adjust only the preview of an already selected part. Never filter or renumber it.
     if focus:
@@ -417,16 +470,18 @@ def _location(passage: JatsPassage, aligned: _Alignment | None, found: list[str]
     result = {"xml_path": passage.xml_path, "source_anchor": passage.source_anchor,
               "part": passage.part, "id": passage.id, "terms": found,
               "reading_line": aligned.line(passage) if aligned else None,
-              **_details(passage, match, reference_positions=reference_positions, table_mentions=table_mentions)}
+              **_details(passage, match, reference_positions=reference_positions, tables=tables)}
     if focus:
         result["focus_matched"] = bool(found)
+    if tables is not None and tables.wanted is not None:
+        result["rid_status"] = "matched" if tables.marker is not None else "unresolved"
     return result
 
 
 def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = None,
            source_anchor: str = "", xml_path: str = "", source_sha256: str = "",
            offset: int = 0, limit: int = 20, reference_positions: bool = False,
-           table_mentions: bool = False, near_text: str | None = None) -> dict:
+           table_mentions: bool = False, near_text: str | None = None, match_rid: str | None = None) -> dict:
     """Find phrases, table markers or a numbered location. No evidence or approval is produced."""
     checksum = _input_digest(raw, reading, offset, limit)
     if source_anchor and xml_path:
@@ -434,10 +489,14 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
     position = xml_path or source_anchor
     if near_text is not None and not position:
         raise ValueError("--near-text 只能与正文位置一起使用")
+    if match_rid is not None and (not table_mentions or not isinstance(match_rid, str)
+                                  or not 1 <= len(match_rid) <= _MAX_RID or not match_rid.isprintable()
+                                  or " " in match_rid):
+        raise ValueError("--match-rid 需与 --table-mentions 一起提供一个无空白的表格标识，最多 1024 个字符")
     if table_mentions:
         if position or terms or source_sha256 != checksum:
             raise ValueError("请单独查找正文中的表格引用，并提供同一原件的 source_sha256")
-        selection = "table_mentions"
+        selection = "table_rid" if match_rid is not None else "table_mentions"
     elif position:
         if terms:
             raise ValueError("请单独提供正文段落的 xml_path" if xml_path else "请单独提供远程解析结果中正文段落的 anchor")
@@ -447,29 +506,38 @@ def locate(raw: bytes, doi: str, terms: list[str], *, reading: bytes | None = No
         if source_sha256 or not 1 <= len(terms) <= 16:
             raise ValueError("请提供 1 至 16 个检索词，或同时提供远程段落编号和文件校验值")
         selection = "text"
-    needles = _needles(terms)
+    needles = _needles(terms) if terms else None
     focus = _needles([near_text]) if near_text is not None else None
     article_type, body, aligned, status = _source(raw, doi, reading)
     matches, rows = 0, []
-    for passage in iter_jats_passages(body, table_mentions=table_mentions, positions=position or None,
-                                      local_paths=bool(xml_path)):
-        found, match = _match(passage, needles) if needles else ([], None)
-        if needles and not found:
-            continue
-        matches += 1
-        if not offset < matches <= offset + limit:
-            continue
-        rows.append(_location(passage, aligned, found, match, reference_positions=reference_positions,
-                              table_mentions=table_mentions, focus=focus))
+    if table_mentions:
+        tables = _TablePage(match_rid, offset, limit)
+        for passage in _passages(body, tables):
+            rows.append(_location(passage, aligned, [], None,
+                                  reference_positions=reference_positions, tables=tables))
+        matches = tables.matches
+    else:
+        for passage in iter_jats_passages(body, positions=position or None, local_paths=bool(xml_path)):
+            found, match = _match(passage, needles) if needles else ([], None)
+            if needles and not found:
+                continue
+            matches += 1
+            if offset < matches <= offset + limit:
+                rows.append(_location(passage, aligned, found, match, reference_positions=reference_positions,
+                                      focus=focus))
     if reference_positions:
         del body, aligned
         _expand_positions(rows)
-    return {"status": "pending_review" if matches else "no_matching_passages",
-            "science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
-            "source_bytes": len(raw), "scope": "body_prose",
-            "selection": selection,
-            "source_sha256": checksum, "reading_status": status,
-            "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+    result = {"status": "pending_review" if matches else "no_matching_passages",
+              "science_approval": "none", "doi": norm_doi(doi), "article_type": article_type,
+              "source_bytes": len(raw), "scope": "body_prose",
+              "selection": selection,
+              "source_sha256": checksum, "reading_status": status,
+              "matches": matches, "offset": offset, "locations": rows, "more": matches > offset + limit}
+    if match_rid is not None:
+        result.update(match_rid=match_rid, rid_matches=matches - tables.unresolved,
+                      rid_unresolved=tables.unresolved)
+    return result
 
 
 def locate_batch(raw: bytes, doi: str, *, source_sha256: str, reading: bytes | None = None,
@@ -550,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="同一原件的 2 至 16 个 XML 正文路径，按输入顺序返回")
     parser.add_argument("--source-sha256", action=_SingleSourceValue, help="按编号、路径或表格引用定位时必填，来自同一报告的 source_sha256")
     parser.add_argument("--reading", type=Path, action=_SingleSourceValue, help="可选。核对同一篇文章的 reading.txt 行号")
+    parser.add_argument("--match-rid", action=_SingleSourceValue, metavar="ID",
+                        help="配合 --table-mentions 只保留涉及指定表格标识或无法判定的片段")
     parser.add_argument("--near-text", action=_SingleSourceValue, metavar="TEXT",
                         help="在指定位置的每个返回片段内预览首处匹配。未找到时保留原预览，输出紧凑 JSON")
     parser.add_argument("--preview-columns", action="store_true", help="标注交叉引用所在标记在预览中的列号，输出紧凑 JSON")
@@ -559,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
     batch = args.batch_xml_paths is not None or args.batch_source_anchors is not None
     if args.near_text is not None and not (batch or args.source_anchor or args.xml_path):
         parser.error("--near-text 只能与正文位置一起使用")
+    if args.match_rid is not None and not args.table_mentions:
+        parser.error("--match-rid 只能与 --table-mentions 一起使用")
     try:
         raw = _read(args.article)
         reading = _read(args.reading) if args.reading else None
@@ -571,12 +643,13 @@ def main(argv: list[str] | None = None) -> int:
             data = locate(raw, args.doi, args.find, offset=args.offset, limit=20 if args.limit is None else args.limit,
                           source_anchor=args.source_anchor or "", source_sha256=args.source_sha256 or "",
                           xml_path=args.xml_path or "", reading=reading, reference_positions=args.preview_columns,
-                          table_mentions=args.table_mentions, near_text=args.near_text)
+                          table_mentions=args.table_mentions, near_text=args.near_text,
+                          match_rid=args.match_rid)
         del raw, reading
     except (OSError, ValueError) as exc:
         print(f"无法定位正文。{exc}", file=sys.stderr)
         return 1
-    if args.preview_columns or args.near_text is not None:
+    if args.preview_columns or args.near_text is not None or args.match_rid is not None:
         print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
     else:
         print(json.dumps(data, ensure_ascii=False, indent=1 if batch else 2))

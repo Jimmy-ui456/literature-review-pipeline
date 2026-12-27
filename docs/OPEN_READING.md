@@ -135,6 +135,19 @@ python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha
 
 每个片段的预览围绕首个表格引用标记展开，前后文及其他引用可能移出预览。若 `references_complete` 为假，命中的标记也可能未列入 `references`，请核对原件。
 
+只需回查某一张表时，先从同一原件的表格复核页确认原文标识 `source_id`，再加 `--match-rid`。整篇核对多张表时，仍用上面的一次查询。
+
+```powershell
+python -m litsearch.jats_passages article.xml --doi 10.1234/example --source-sha256 "<原报告的完整校验值>" --table-mentions --match-rid "T2" --preview-columns
+```
+
+每次填一个无空白的标识，最多 1024 个字符。程序在正文表格引用的 `rid` 中按 XML 空白分项，区分大小写。查 `T2` 可以找到 `T1 T2`，保留联合引用的原始标识。筛选结果标为 `selection=table_rid`，使用紧凑 JSON，按保留的片段分页。
+
+- `rid_status` 为 `matched` 时，片段里有该标识，跨页合计见 `rid_matches`。若首处标记在原预览外，窗口会移到能看清它的位置，其他引用可能移出预览。
+- `rid_status` 为 `unresolved` 时，未能排除该片段，跨页合计见 `rid_unresolved`。表格标识缺失或过长，或前 64 条引用不足以判断时，请查原件。总数 `matches` 是以上两类片段之和。
+
+标识可能重复、指向多个对象或没有对应表格。命中仅帮助回查，不能确认表格身份或支持某个结论。请继续检查未显示的引用和没有交叉引用标记的普通文字。
+
 正文提到表格时，先核对文章 DOI 和文件 SHA-256，再打开[同一份 XML 的表格复核页](ENGINEERING_TOOLS.md#本地-jats-全文-xml)。若 `references` 中的 `type` 是 `table` 且 `target` 只有一个标识，把它粘贴到查找框，点“按标识定位”。程序在已拆格的表中精确匹配原文 `source_id`，区分大小写。命中后会切到“全部位置”并选中该表首格。按回车仍按整格内容查找。
 
 多目标、无匹配或标识有歧义时请查原件。表格标识可能在不同文件中重复。定位后仍须核对引用对象、正文或附录归属、表题、行列、单位和脚注。
