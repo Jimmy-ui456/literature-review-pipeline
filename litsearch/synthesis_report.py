@@ -192,7 +192,7 @@ def _lead_preview(row: dict) -> str:
     return f'<small>{h(advice)}</small><small>{anchors}</small>'
 
 
-def _comparisons(groups: list[tuple[int, ...]], *, explain_rows: bool) -> str:
+def _comparisons(groups: list[tuple[int, ...]]) -> str:
     if not groups:
         return ""
     group_limit, row_limit = 32, 16
@@ -200,8 +200,6 @@ def _comparisons(groups: list[tuple[int, ...]], *, explain_rows: bool) -> str:
             '<p>线索表中的题名、编号和核对要求相同，但保存的书目信息、摘要或 PMCID 有差异。'
             '格式差异也会触发提示。请按<a href="reading_leads.csv">完整线索表</a>的原始顺序找到两条记录，'
             '再按来源组和总表序号逐批核实。</p>']
-    if explain_rows:
-        html.append('<small>L1 是完整线索表的第一条数据，表头不计。</small>')
     if len(groups) > group_limit:
         html.append(f'<small>这里只列出前 {group_limit} 组，其他记录请逐批查看原表。</small>')
     html.append('<ol>')
@@ -229,7 +227,7 @@ def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -
     for ordinal, row in enumerate(leads, 1):
         group = row["复核分组"]
         if len(sample[group]) < preview_limit:
-            sample[group].append(row)
+            sample[group].append((ordinal, row))
         elif group == LEAD_GROUPS["hold"] and (row["来源组"], row["总表序号"]) in cautions:
             hidden += 1
             if len(references) < reference_limit:
@@ -238,25 +236,26 @@ def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -
             '<a href="reading_leads.csv">下载完整线索表</a></div>',
             f'<p>{len(leads):,} 条原记录对应 {summary["lead_matches"]:,} 次问题匹配。'
             '同一来源的同一行只列一次。命中词或 DOI 只用于安排阅读，尚未计入证据。</p>',
-            f'<p class="hint">按来源组和总表序号回查原检索结果。每组最多预览 {preview_limit} 条，点击问题编号可跳转。</p>']
+            '<p class="hint">L1 是完整线索表的第一条数据，表头不计。请按原顺序查找。'
+            f'每组最多预览 {preview_limit} 条，点击问题编号可跳转。</p>',
+            '<p class="hint">来源 1 指本次输入的第一个结果目录。总表序号按该目录下的 '
+            '<code>all_screened_records.json</code> 原顺序从 1 开始。<br>'
+            '复核清单 <code>review_queue.csv</code> 按建议操作排序。请在对应列整格查找完整 DOI 或 PMID，'
+            '再核对题名。缺号、重号、未找到或信息不一致时，回总表逐条核实。</p>']
     if summary.get("repeat_rows"):
         html.append(f'<p><a href="reading_checks.csv">跨批核对索引 · {summary["check_rows"]:,} 行</a>　'
                     f'有 {summary["repeat_groups"]:,} 组待核书目在不同批次完全相同，'
                     f'并排列出后少翻 {summary["repeat_rows"]:,} 行。'
-                    '<small>索引只用于回查。L1 是完整线索表的第一条数据，表头不计。'
-                    '请保留各批次的独立核验和审核记录。</small></p>')
+                    '<small>索引只用于回查。请保留各批次的独立核验和审核记录。</small></p>')
     if hidden:
         html.append(f'<p class="wip">预览外有 {hidden:,} 条线索带额外风险提示。'
                     '<a href="reading_leads.csv">打开完整线索表</a>，'
                     f'按原顺序查看 {"、".join(references)} 的“按问题核对”列。')
         if hidden > reference_limit:
             html.append(f'这里只列出前 {reference_limit} 条，请在“先核对风险”分组查看其余提示。')
-        if not summary.get("repeat_rows"):
-            html.append('<small>L1 是完整线索表的第一条数据，表头不计。</small>')
         html.append('</p>')
     if catalog is not None and summary["lead_groups"]["verify"] > 1:
-        html.append(_comparisons(comparison_rows(catalog, leads),
-                                 explain_rows=not (hidden or summary.get("repeat_rows"))))
+        html.append(_comparisons(comparison_rows(catalog, leads)))
     for key, group in LEAD_GROUPS.items():
         count = summary["lead_groups"][key]
         if not count:
@@ -264,8 +263,8 @@ def _reading(leads: list[dict], summary: dict, catalog: Catalog | None = None) -
         opened = " open" if key == "read" or (key == "hold" and count <= 3) else ""
         html.append(f'<details class="lead-group"{opened}><summary>{group} · {count:,} 条</summary>'
                     '<ul class="lead-list">')
-        for row in sample[group]:
-            ref = f'来源 {row["来源组"]} · 总表第 {row["总表序号"]} 条'
+        for ordinal, row in sample[group]:
+            ref = f'L{ordinal} · 来源 {row["来源组"]} · 总表第 {row["总表序号"]} 条'
             html.append(f'<li><small>{ref}</small>{h(row["题名"])}{_lead_preview(row)}</li>')
         html.append('</ul></details>')
     html.append('</section>')
