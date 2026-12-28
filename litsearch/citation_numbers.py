@@ -6,7 +6,7 @@ the source. Callers still need a bibliography, DOI map or field metadata.
 from __future__ import annotations
 
 import re
-from collections.abc import Container
+from collections.abc import Container, Iterable, Iterator
 
 from .core import DOI_CONTRIBUTION, norm_doi
 
@@ -100,6 +100,13 @@ def word_field_mask(paragraph, ordinary: set, *, strip_zero_width: bool = False)
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _MD_TICKS = re.compile(r"`+")
+_INLINE_START = re.compile(r"`+|<")
+# Only complete tags and URI autolinks. A comparison sign is ordinary text.
+_INLINE_TAG = re.compile(
+    r"<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*"
+    r"|[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"
+    r"""(?:[ \t]*=[ \t]*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*[ \t]*/?)>"""
+)
 
 
 def markdown_content(lines: list[str], *, skipped: list[str] | None = None) -> tuple[list[str], bool]:
@@ -126,22 +133,58 @@ def _citation_label(label: str) -> bool:
                 or re.fullmatch(r"(?ai:\[PMID\s*[:：]?\s*[0-9]+\])", label))
 
 
-def markdown_citation_mask(text: str, *, numeric_links: dict[int, int] | None = None) -> bytes:
+def markdown_literal_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield single-line code, comments, tags and autolinks in source order."""
+    # Look ahead once so stray openers cannot swallow the remaining references.
+    last = {t.end() - t.start(): t.start() for t in _MD_TICKS.finditer(text)}
+    last_comment = text.rfind("-->")
+    pending = None
+    skip = 0
+    for t in _INLINE_START.finditer(text):
+        if t.start() < skip:
+            continue
+        if pending is not None:
+            # Inside code a backslash cannot escape the closing delimiter.
+            start, width = pending
+            if text[t.start()] == "`" and t.end() - t.start() == width:
+                yield start, t.end()
+                pending = None
+            continue
+        before = t.start()
+        while before and text[before - 1] == "\\":
+            before -= 1
+        # An odd number of backslashes escapes only the first character.
+        start = t.start() + (t.start() - before) % 2
+        if start == t.end():
+            continue
+        if text[start] == "<":
+            if start + 2 <= last_comment and text.startswith("<!--", start):
+                skip = text.index("-->", start + 2) + 3
+            elif tag := _INLINE_TAG.match(text, start):
+                skip = tag.end()
+            else:
+                continue
+            yield start, skip
+            continue
+        width = t.end() - start
+        if last.get(width, -1) > t.start():
+            pending = start, width
+
+
+def markdown_citation_mask(text: str, *, numeric_links: dict[int, int] | None = None,
+                           literals: Iterable[tuple[int, int]] | None = None) -> bytes:
     """Exclude inline code and link labels without changing the paragraph or its coordinates."""
-    if "[" not in text or not ("`" in text or "](" in text or "][" in text):
+    if "[" not in text and "［" not in text:
+        return b""
+    if not ("`" in text or "<" in text or "](" in text or "][" in text):
         return b""
     mask = bytearray(len(text))
-    # Only equally long runs can delimit a code span. A stray backtick
-    # must not hide the remaining citations in the paragraph.
-    last = {len(t[0]): t.start() for t in _MD_TICKS.finditer(text)}
-    pending = None
-    for t in _MD_TICKS.finditer(text):
-        if pending is None:
-            if t.start() < last[len(t[0])]:
-                pending = t
-        elif t[0] == pending[0]:
-            mask[pending.start():t.end()] = b"\x01" * (t.end() - pending.start())
-            pending = None
+    if literals is None:
+        literals = markdown_literal_spans(text)
+    for start, end in literals:
+        end = min(end, len(text))
+        if start < end:
+            mask[start:end] = b"\x01" * (end - start)
     # Pair delimiters once. Both the label and the destination may nest.
     openings = {"[": [], "(": []}
     closing = {"]": "[", ")": "("}

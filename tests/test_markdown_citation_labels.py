@@ -13,6 +13,7 @@ from tests.test_claim_links import BIB, CLAIM, DOI
 EXAMPLES = (
     "[1](https://example.org/help)", "[1](#help)", "[1][guide]", "[guide][1]", "[1][]",
     "![1](figure.png)", "[[1]](help)", "[help](#item[1])", "`[1]`", "``before ` [1]``",
+    "`［1］`", "``before ` ［１］``", "`［1］–［2］`",
     "[1](details(a(b)))", "[see 10.1000/test][1]", "[1](https://example.org/view(a(b)))",
 )
 
@@ -62,6 +63,60 @@ class MarkdownLabelTests(unittest.TestCase):
                 self.assertEqual(row["status"], "mechanical_checks_complete")
                 self.assertEqual(report["references"][1]["cited"], token in ("[1][2]", "[1]–[2]"))
 
+    def test_fullwidth_code_examples_do_not_depend_on_other_brackets(self):
+        for token in ("`［１］`", "`［1，2］`", "`［1］–［2］`"):
+            for marker in ("［3］", "[3]"):
+                for body in (token + marker, marker + " " + token):
+                    with self.subTest(body=body):
+                        self.assertEqual(engineering._citations(body, markdown=True), {"3"})
+        self.assertEqual(engineering._citations("`［１］`"), {"1"})
+        self.assertEqual(engineering._citations("`未闭合 ［1］", markdown=True), {"1"})
+
+    def test_escaped_backticks_only_prevent_opening_code(self):
+        for token in ("[1]", "［1］"):
+            for slashes in range(5):
+                body = "\\" * slashes + "`" + token + "\\` ［2］"
+                with self.subTest(body=body):
+                    report, row = self.engineering_report(body)
+                    self.assertEqual(report["references"][0]["cited"], bool(slashes % 2))
+                    self.assertTrue(report["references"][1]["cited"])
+                    expected = "mechanical_checks_complete" if slashes % 2 else "needs_review"
+                    self.assertEqual(row["status"], expected)
+
+    def test_decoding_does_not_turn_literal_backticks_into_code(self):
+        for marker in ("[1]", "［1］"):
+            literals = (rf"\`{marker}\`", f"&#96;{marker}&#96;")
+            code = f"`{marker}`"
+            for example in literals:
+                for first in (True, False):
+                    prefix = "  \u200bA &amp; B "
+                    lines = [prefix + example, prefix + code]
+                    if not first:
+                        lines.reverse()
+                    self.f.doc.write_text("标题\n \u200b\n" + "\n\n".join(lines) + BIB, encoding="utf8")
+                    report = claim_links.audit(self.f.doc, self.catalog)
+                    row, = report["sentences"]
+                    self.assertEqual(row["paragraph"], 2 if first else 3)
+                    self.assertEqual(row["text"], "A & B " + code)
+                    self.assertEqual(row["markers"], [marker])
+                    self.assertFalse(row["claim_ids"])
+
+    def test_code_and_inline_markup_cannot_borrow_each_others_delimiters(self):
+        for example in ("<!-- `[2] -->", '<span title="` > ［2］">text</span>', "<https://example.org/`>",
+                        "`<span title='`'>", "`<!-- ` -->"):
+            for marker in ("[1]", "［1］"):
+                with self.subTest(example=example, marker=marker):
+                    report, row = self.engineering_report(example + " " + marker + " `.")
+                    self.assertEqual(report["uncited_reference_numbers"], ["2"])
+                    self.assertEqual(row["status"], "mechanical_checks_complete")
+        for hidden in ("<!-- ［1］ -->", "<b title='[1]'>note</b>"):
+            report, row = self.engineering_report(hidden)
+            self.assertEqual(report["uncited_reference_numbers"], ["1", "2"])
+            self.assertIn("claim_source_not_cited_here", row["issues"])
+            self.f.doc.write_text(CLAIM + " " + hidden + BIB, encoding="utf8")
+            result = claim_links.audit(self.f.doc, self.catalog)
+            self.assertFalse(any(r["sources"] for r in result["sentences"]))
+
     def test_link_destinations_do_not_swallow_adjacent_markers(self):
         for example in ("[help](https://example.org/a[2])", "`https://example.org/x`", "[2](#help)",
                         "[help](https://doi.org/10.1000/other)", "[help](10.1000%2Fother)"):
@@ -110,7 +165,7 @@ class MarkdownLabelTests(unittest.TestCase):
 
     def test_a_qualitative_claim_with_only_a_link_still_needs_a_citation(self):
         claim = next(c.text for c in self.catalog.claims.values() if c.data["kind"] != "quantitative")
-        for token in ("[1][]", "[1](#other)", "[1][guide]", "`[1]`"):
+        for token in ("[1][]", "[1](#other)", "[1][guide]", "`[1]`", "`［1］`"):
             for text in (claim, claim.rstrip("。")):
                 with self.subTest(text=text, token=token):
                     self.f.doc.write_text(text + " " + token + "\n" + CLAIM + " [1]" + BIB, encoding="utf8")
