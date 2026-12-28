@@ -45,6 +45,30 @@ class OutlineTests(unittest.TestCase):
             self.assertIn(label, str(error.exception))
             self.assertNotIn("private study", str(error.exception))
 
+    def test_report_the_first_overlong_folded_term_in_the_original_list(self):
+        for phrase in ("x" * 118 + "ﬃ", "ẞ" * 61, "İ" * 61):
+            for tail in ([], ["OR"]):
+                value = outline()
+                value["points"][1]["terms"] = ["train", "TRAIN", phrase, *tail]
+                with self.subTest(phrase=phrase, tail=tail):
+                    with self.assertRaises(ValueError) as error:
+                        normalize_outline(value)
+                    self.assertIn("第 2 个问题（results）的补检索词第 3 项无效", str(error.exception))
+                    self.assertIn("120", str(error.exception))
+                    self.assertNotIn(phrase, str(error.exception))
+                    self.assertEqual(value["points"][1]["terms"], ["train", "TRAIN", phrase, *tail])
+
+    def test_folded_term_at_the_limit_can_be_reopened_and_searched(self):
+        value = outline()
+        first = "x" * 117 + "ﬃ"
+        value["points"][1]["terms"] = [first, first.casefold(), "ẞ" * 60, "İ" * 60, "𠀀" * 120]
+        spec = normalize_outline(value)
+        self.assertEqual(spec["points"][1]["terms"], ["x" * 117 + "ffi", "ss" * 60, "i\u0307" * 60, "𠀀" * 120])
+        self.assertEqual(normalize_outline(spec), spec)
+        plans = recovery_plans(assign(spec, Catalog()), spec["sources"])
+        self.assertEqual(len(plans), 1)
+        discovery.validate_plan(plans[0]["plan"])
+
     def test_entry_limits_and_normalization_still_use_the_existing_validators(self):
         value = outline()
         for key, label in (("terms", "补检索词"), ("dois", "必读 DOI")):

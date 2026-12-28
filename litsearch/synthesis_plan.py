@@ -54,6 +54,15 @@ def _dois(values: list) -> list[str]:
     return [seed["doi"] for seed in validate_seeds([{"doi": doi} for doi in values])]
 
 
+def _terms(values: list) -> list[str]:
+    terms = validate_aliases(values)
+    # Saved outlines and search plans validate the folded phrases again.
+    # Catch expansions such as ﬃ -> ffi while the original positions are known.
+    if any(len(term) > 120 for term in terms):
+        raise ValueError("大小写转换后的检索词超过 120 个字符")
+    return terms
+
+
 def _entries(values: object, label: str, validate: Callable[[list], list[str]], hint: str) -> list[str]:
     if not isinstance(values, list) or len(values) > 100:
         raise ValueError(f"{label}应为列表，最多 100 项")
@@ -103,8 +112,9 @@ def normalize_outline(value: dict) -> dict:
         where = f"第 {n} 个问题（{uid}）的"
         point["dois"] = _entries(point["dois"], where + "必读 DOI ", _dois,
                                  "请填写完整的 DOI 或 doi.org 链接，每项只填一个。")
-        point["terms"] = _entries(point["terms"], where + "补检索词", validate_aliases,
-                                  "每项限 1 至 120 个字符。请去掉英文括号、双引号和通配符等检索符号，"
+        point["terms"] = _entries(point["terms"], where + "补检索词", _terms,
+                                  "每项限 1 至 120 个字符，大小写转换后也须符合。"
+                                  "请去掉英文括号、双引号和通配符等检索符号，"
                                   "避免单独填写 AND、OR 或 NOT。")
         result.append(point)
     return {"schema_version": 1, "title": title, "sources": list(dict.fromkeys(sources)), "points": result}
