@@ -13,7 +13,8 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_doi_forms, bibliography_dois, bracket_matches,
-                               markdown_citation_mask, markdown_content, rendered_numbers, word_citation_types)
+                               markdown_citation_mask, markdown_content, markdown_literal_spans,
+                               rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
 from .engineering import NS, _document_input, digest, split_document, text_digest
@@ -50,9 +51,40 @@ def _wording(text: str) -> str:
     return _TERMINAL.sub("", " ".join(text.split())).rstrip()
 
 
-def _markdown_lines(lines: list[str]) -> tuple[list[str], bool]:
+def _markdown_display(text: str) -> str:
+    return html.unescape(re.sub(r"\\([_\W])", r"\1", text))
+
+
+def _display_spans(raw: str, leading: int):
+    """Map raw Markdown spans to the decoded, stripped coordinates of split_document."""
+    def width(part):
+        return len(_markdown_display(part).replace("\u200b", ""))
+
+    cursor, offset = 0, -leading
+    for start, end in markdown_literal_spans(raw):
+        offset += width(raw[cursor:start])
+        after = offset + width(raw[start:end])
+        yield offset, after
+        cursor, offset = end, after
+
+
+def _markdown_lines(
+        lines: list[str], *, originals: dict[int, tuple[str, int]] | None = None,
+) -> tuple[list[str], bool]:
     kept, unclosed = markdown_content(lines)
-    return [html.unescape(re.sub(r"\\([_\W])", r"\1", line)) for line in kept], unclosed
+    decoded = [_markdown_display(line) for line in kept]
+    if originals is not None:
+        # The same displayed text can have different markup. Keep only affected
+        # source lines, keyed by nonblank paragraph number, until they are read.
+        paragraph = 0
+        for raw, line in zip(kept, decoded, strict=True):
+            visible = line.replace("\u200b", "")
+            if not visible.strip():
+                continue
+            paragraph += 1
+            if raw != visible and ("`" in visible or "<" in visible) and ("[" in visible or "［" in visible):
+                originals[paragraph] = raw, len(visible) - len(visible.lstrip())
+    return decoded, unclosed
 
 
 def _sentences(paragraph: str, excluded: bytes = b"", numeric_links: dict[int, int] | None = None):
@@ -367,9 +399,10 @@ def audit(document: Path, catalog: Catalog) -> dict:
     paragraphs, checksum = _document_input(document, fingerprint=True, inspect_word=inspect_word)
     excluded, unclosed = 0, False
     markdown = document.suffix.lower() == ".md"
+    originals = {}
     if markdown:
         original_count = len(paragraphs)
-        paragraphs, unclosed = _markdown_lines(paragraphs)
+        paragraphs, unclosed = _markdown_lines(paragraphs, originals=originals)
         excluded = original_count - len(paragraphs)
     # Build a second view of references using the very same line boundaries.
     # Mask fields only in this view. The displayed values remain review candidates.
@@ -414,7 +447,11 @@ def audit(document: Path, catalog: Catalog) -> dict:
         suspect = next(markers, None)
         cursor = 0
         numeric_links = {}
-        mask = markdown_citation_mask(paragraph, numeric_links=numeric_links) if markdown else b""
+        mask = b""
+        if markdown:
+            source = originals.pop(p, None)
+            spans = _display_spans(*source) if source else None
+            mask = markdown_citation_mask(paragraph, numeric_links=numeric_links, literals=spans)
         for n, sentence in enumerate(_sentences(paragraph, mask, numeric_links), 1):
             local_issues = word_issues
             if suspect is not None or mask:
