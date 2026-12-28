@@ -827,25 +827,30 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         if (keys & available) - local:
             issues.append("unlinked_condition")
         conflicts, unchecked, missing, ambiguous = _context_checks(text, quote, context, local, parse)
-        stated, claim_cues = _qualifiers(text, claim, primary)
-        reported, quote_cues = _qualifiers(quote, values, primary)
-        if claim_cues != quote_cues:
-            conflicts.append("condition")
-        conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
-        missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
-        for field in ("value_relation", "trailing_limit"):
-            if field in reported and field not in stated:
-                conflicts.append(field)
-        if reported.get("change_negation"):
-            for field in ("change_negation", "change_qualifier"):
+        # Only compare different inputs. A page projection can change the
+        # readings even when the raw card and the claim are identical.
+        same_reading = values is claim and quote == text
+        if not same_reading:
+            stated, claim_cues = _qualifiers(text, claim, primary)
+            reported, quote_cues = _qualifiers(quote, values, primary)
+            if claim_cues != quote_cues:
+                conflicts.append("condition")
+            conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
+            missing.extend(k for k in stated.keys() - reported.keys() if k != "change_negation" or stated[k])
+            for field in ("value_relation", "trailing_limit"):
                 if field in reported and field not in stated:
                     conflicts.append(field)
-        if reported.get("change_basis") == "delta" and "change_basis" not in stated:
-            conflicts.append("change_basis")
-        if ("change_negation" in reported and "change_basis" not in reported
-                and not (stated.keys() - {"trailing_limit", "value_relation"})):
-            missing.append("change_basis")
-        if (ambiguous or _shared_value(quote, values)) and "ambiguous_attribution" not in issues:
+            if reported.get("change_negation"):
+                for field in ("change_negation", "change_qualifier"):
+                    if field in reported and field not in stated:
+                        conflicts.append(field)
+            if reported.get("change_basis") == "delta" and "change_basis" not in stated:
+                conflicts.append("change_basis")
+            if ("change_negation" in reported and "change_basis" not in reported
+                    and not (stated.keys() - {"trailing_limit", "value_relation"})):
+                missing.append("change_basis")
+        if "ambiguous_attribution" not in issues and (
+                ambiguous or (not same_reading and _shared_value(quote, values))):
             issues.append("ambiguous_attribution")
         if conflicts:
             result["conflicting_fields"] = sorted(set(conflicts))
