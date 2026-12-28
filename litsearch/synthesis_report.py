@@ -41,6 +41,7 @@ ul,ol{margin:6px 0;padding-left:22px}li{margin:4px 0}blockquote{border-left:3px 
 .lead{margin-top:14px;font-weight:600}.wip{color:#91420d}.bar{background:#e0e7e3;border-radius:4px;overflow:hidden;height:9px}
 .bar span{display:block;background:#217965;height:100%}.row{display:grid;align-items:center;grid-template-columns:minmax(100px,1fr) 2fr 70px;gap:16px;padding:5px 0}
 code{font-family:Consolas,monospace;font-size:.9em;white-space:pre-wrap;overflow-wrap:anywhere}
+article code:target{scroll-margin-top:7rem;background:#def2e6;outline:2px solid #217965}
 dialog{color:inherit;border:none;border-radius:16px;padding:24px;width:min(870px,95vw);max-height:95vh}
 dialog::backdrop{background:#0a2420a6}fieldset{border:0;margin:0 0 10px;padding:0;min-width:0}
 .pair{display:grid;gap:0 18px;grid-template-columns:1fr 1fr}#candidates{margin:9px 0;max-height:29vh;overflow:auto;border-block:1px solid #d8e2dd}
@@ -102,7 +103,7 @@ def write_tables(folder: Path, blocks: list[Block], catalog: Catalog) -> None:
                [*base_fields, "指标", "数值", "单位", "对照", "限制", "全部条件"])
 
 
-def _claim(row: Claim) -> str:
+def _claim(row: Claim, point_id: str = "") -> str:
     evidence = row.data["evidence"]
     places = row.locations
     multiple = len(evidence) > 1
@@ -113,9 +114,11 @@ def _claim(row: Claim) -> str:
     for i, card in enumerate(evidence):
         label = places[i] + "　" + card["id"] if multiple else card["id"]
         cards.append(f'<blockquote>{h(card["quote"])}<small>{h(label)}</small></blockquote>')
-    # The enclosing question is collapsed. On opening it, keep every location visible.
+    # The same claim can occur in many sections. Keep the target inside both
+    # disclosures so navigating to it reveals this question's original quotes.
+    target = f' id="ref-{point_id}-{row.uid}" tabindex="-1"' if point_id else ""
     return (f'<li>{h(row.text)}<small>{h(header)}</small><details{" open" if multiple else ""}>'
-            f'<summary>原句与编号</summary><code>{row.uid}</code>{"".join(cards)}</details></li>')
+            f'<summary>原句与编号</summary><code{target}>{row.uid}</code>{"".join(cards)}</details></li>')
 
 
 def _point(block: Block, n: int) -> str:
@@ -143,11 +146,13 @@ def _point(block: Block, n: int) -> str:
     if block.sentences:
         html.append('<h3 class="lead">工作稿</h3><ol>')
         for sentence in block.sentences:
-            html.append(f'<li>{h(sentence.text)}<small>{" · ".join(r.uid for r in sentence.refs)}</small></li>')
+            links = " · ".join(f'<a href="#ref-{item.uid}-{r.uid}" title="核对原句与编号">{r.uid}</a>'
+                               for r in sentence.refs)
+            html.append(f'<li>{h(sentence.text)}<small>{links}</small></li>')
         html.append('</ol>')
     if item.linked:
         html.append(f'<details><summary>核对 {len(item.linked)} 个已审论点和原句</summary><ul>')
-        html.extend(_claim(row) for row in item.linked)
+        html.extend(_claim(row, item.uid) for row in item.linked)
         html.append('</ul></details>')
     if item.gaps:
         if item.next_steps:
