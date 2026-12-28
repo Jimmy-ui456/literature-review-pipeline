@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
+from itertools import chain
 
 from .article_ids import valid_pmid
 from .core import KeywordIndex, keyword_hits, norm_doi
@@ -153,17 +154,45 @@ def _keyword_lookup(terms: tuple[str, ...], rows: int):
     return partial(keyword_hits, terms)
 
 
+def _suggestions(item: Assignment, catalog: Catalog, by_doi: dict[str, list[str]],
+                 by_term: dict[str, list[str]]) -> list[str]:
+    # Rank missing DOIs first, then order each group by unique claim ID.
+    spec = item.spec
+    seen = set(spec["claims"])
+    result = []
+    for index, labels in ((by_doi, item.missing_dois), (by_term, spec["terms"])):
+        groups = [index[label] for label in labels if label in index]
+        if not groups:
+            continue
+        candidates = groups[0] if len(groups) == 1 else sorted(set().union(*groups))
+        for key in candidates:
+            if key in seen:
+                continue
+            seen.add(key)
+            if mismatch(spec, catalog.claims[key]):
+                continue
+            result.append(key)
+            if len(result) == 12:
+                return result
+    return result
+
+
 def assign(outline: dict, catalog: Catalog) -> list[Assignment]:
     """Only explicit links count. Literal hits rank choices, never approve them."""
     result = []
-    by_term, by_doi = defaultdict(set), defaultdict(set)
+    by_term, by_doi = defaultdict(list), defaultdict(list)
     terms = tuple(dict.fromkeys(t for point in outline["points"] for t in point["terms"]))
+    requested = {doi for point in outline["points"] for doi in point["dois"]}
     hits_for = _keyword_lookup(terms, len(catalog.claims))
     for key, row in catalog.claims.items():
         if not row.caution:
-            by_doi[norm_doi(row.paper["doi"])].add(key)
+            if requested and (doi := norm_doi(row.paper["doi"])) in requested:
+                by_doi[doi].append(key)
             for term in hits_for(row.paper["title"], row.text) if terms else ():
-                by_term[term].add(key)
+                by_term[term].append(key)
+    # A shared single hit list can be scanned directly for each question.
+    for group in chain(by_doi.values(), by_term.values()):
+        group.sort()
     for spec in outline["points"]:
         item = Assignment(spec)
         for key in spec["claims"]:
@@ -181,11 +210,7 @@ def assign(outline: dict, catalog: Catalog) -> list[Assignment]:
         item.missing_dois = [doi for doi in spec["dois"] if doi not in present]
         if item.missing_dois:
             item.gaps.append("缺少指定文献 " + "、".join(item.missing_dois))
-        wanted = set().union(*(by_doi[doi] for doi in item.missing_dois))
-        matches = set().union(*(by_term[term] for term in spec["terms"]))
-        choices = (wanted | matches).difference(spec["claims"])
-        item.suggestions = sorted((k for k in choices if not mismatch(spec, catalog.claims[k])),
-                                  key=lambda k: (k not in wanted, k))[:12]
+        item.suggestions = _suggestions(item, catalog, by_doi, by_term)
         result.append(item)
     return result
 
