@@ -299,6 +299,45 @@ class SynthesisTests(unittest.TestCase):
                 self.assertEqual(self.make(out, draft=edit)["exported_points"], 1)
                 self.assertIn(error, (out / "audit.csv").read_text(encoding="utf-8-sig"))
 
+    def test_extra_citation_check_preserves_raw_and_zero_width_readings(self):
+        from litsearch.synthesis_draft import has_citation
+
+        for value in ("[\u200b8]", "［\u200b2–4］", "[10.\u200b1234/example]", "[PM\u200bID \u200b42]",
+                      "[\u200b@other]", "[A\u200bPMID 42]"):
+            with self.subTest(value=value):
+                self.assertTrue(has_citation(value))
+        for value in ("[对\u200b照组]", "分\u200b组 8", "ML [test set]", "使用过 2–4 个类别"):
+            with self.subTest(value=value):
+                self.assertFalse(has_citation(value))
+
+    def test_extra_doi_hidden_by_zero_width_space_stays_in_draft_only(self):
+        from litsearch.claim_links import audit
+        from litsearch.synthesis_draft import read_previous
+
+        claim = "合成测试使用了独立验证集 [10.\u200b5555/extra]。"
+        source = fixture(self.root / "other", claim=claim)
+        catalog = load_catalog([source])
+        first, second = catalog.claims
+        spec = save(self.spec, outline(first, second))
+        result = self.make(runs=(source,), outline_file=spec)
+        self.assertEqual((result["linked"], result["exported_points"]), (2, 1))
+        prior = read_previous(self.out)
+        self.assertEqual(prior.lines["design"], [f"{claim} [@{first}]"])
+        point = read(self.out / "synthesis_manifest.json")["points"][0]
+        self.assertFalse(point["exported"])
+        problem, = [row for row in point["issues"] if "额外引文" in row["reason"]]
+        self.assertEqual((problem["level"], problem["line"]), ("阻止", 1))
+        self.assertIn("零宽空格", problem["reason"])
+        self.assertIn("U+200B", (self.out / "audit.csv").read_text(encoding="utf-8-sig"))
+        for ext in (["md", "docx"] if result["word"] else ["md"]):
+            report = audit(self.out / f"manuscript.{ext}", catalog)
+            self.assertEqual([s["claim_ids"] for s in report["sentences"]], [[second]])
+            self.assertFalse(report["document_issues"])
+        with self.assertRaisesRegex(ValueError, "design.*锁定"):
+            self.make(self.root / "locked", runs=(source,), previous=self.out, lock=("design",))
+        self.assertFalse((self.root / "locked").exists())
+        self.assertEqual(read_previous(self.out), prior)
+
     def test_shared_quotation_not_counted_as_two_independent_papers(self):
         plan = outline(*self.ids)
         plan["points"][0]["claims"] = self.ids

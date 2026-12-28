@@ -166,9 +166,14 @@ def _numbers(text: str) -> Counter:
     return values
 
 
-def has_citation(text: str) -> bool:
+def _has_marker(text: str) -> bool:
     return ("[@" in text or NUMERIC_GROUPS.search(text) is not None
             or any(_CITED_ID.search(m[0]) for m in BRACKETS.finditer(text)))
+
+
+def has_citation(text: str) -> bool:
+    # Word conversion sees the original text. Claim matching drops zero-width spaces.
+    return _has_marker(text) or ("\u200b" in text and _has_marker(text.replace("\u200b", "")))
 
 
 def _quantity_findings(text: str, refs: list[Claim]):
@@ -227,7 +232,10 @@ def _line(line: str, allowed: dict[str, Claim], all_ids: set[str]) -> Sentence:
     sentence = Sentence(text, [allowed[k] for k in ids if k in allowed])
     note = sentence.issues.append
     if not text or has_citation(text):
-        note(("阻止", "正文为空或夹有额外引文，请仅在句末填写论点编号"))
+        reason = "正文为空或夹有额外引文，请仅在句末填写论点编号"
+        if "\u200b" in text:
+            reason += "。正文含不可见的零宽空格（U+200B），请核对方括号内的标记"
+        note(("阻止", reason))
     if _UNSAFE.search(text) or _HEADER.fullmatch(text):
         note(("阻止", "正文含不可显示字符或问题标题，请检查原文"))
     if len(ids) != len(set(ids)):

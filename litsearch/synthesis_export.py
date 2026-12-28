@@ -50,8 +50,7 @@ def _tex_doi(doi: str) -> str:
 def _heading(value: str) -> str:
     """Do not let a heading supply a citation or terminate the existing citation scanners."""
     value = _clean(value)
-    # Word conversion sees the original text. Claim matching drops zero-width spaces.
-    if has_citation(value) or ("\u200b" in value and has_citation(value.replace("\u200b", ""))):
+    if has_citation(value):
         value = value.translate(_HEADING_BRACKETS)
     if bibliography_heading(value):
         value = "正文 · " + value
