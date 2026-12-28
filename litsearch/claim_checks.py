@@ -73,14 +73,34 @@ _ARM_TARGET = rf"(?:group\b|arm\b|{'|'.join(SCORE_METRICS.values())})"
 # Consume the full negation before considering a shorter positive suffix.
 _NEGATED_RESULT = r"(?:not|never|fail(?:ed|s)? to)"
 _NOT_ZH = r"(?:未[能曾]?|没(?:有)?能?)"
-_OUTER_NEGATION = re.compile(rf"(?:\b(?:{_NEGATED_RESULT}|no) |(?:并非|不是|{_NOT_ZH}|不)\s*)$", re.I)
+_CHANGE_NEGATION = rf"(?:\b(?:{_NEGATED_RESULT}|no|without|cannot|can['’]t|unable to)\b|{_NOT_ZH}|不能|无法|不)"
+_OUTER_NEGATION = re.compile(rf"(?:{_CHANGE_NEGATION}|并非|不是)\s*$", re.I)
+_DEGREE = (r"(?:\b(?:(?:statistically )?significant(?:ly)?|substantial(?:ly)?|clear(?:ly)?"
+           r"|measurabl[ey]|reliably)\b|显著|明显)")
+# Look immediately before either "improved by 5%" or "5% improvement".
+_CHANGE_PREFIX = re.compile(
+    rf"(?:(?P<negated>{_CHANGE_NEGATION})(?: (?:be|been)|\s*(?P<action>\b(?:achieve|obtain|report)\b|报告))?"
+    r"(?: an?| any)?)?"
+    rf"\s*(?P<degree>{_DEGREE})?\s*$", re.I
+)
+# Preserve unfamiliar wording in a short negated noun phrase verbatim.
+# Do not reach across a clause to borrow another result's negation.
+_NOUN_DENIAL = re.compile(
+    rf"{_CHANGE_NEGATION}(?:(?:,(?= {_DEGREE}))? (?!and\b|or\b|but\b|yet\b|with\b|then\b|while\b)"
+    r"[a-z]+(?:-[a-z]+)*){1,4}\s*$", re.I
+)
 _CHANGE_BEFORE = re.compile(
-    rf"(?P<negated>\b(?:{_NEGATED_RESULT}|no)\s+|(?:{_NOT_ZH}|不)\s*)?"
-    r"(?:(?P<up>\b(?:increase[ds]?|rose|risen?|grew|gain(?:ed)?)\b|上升|增加|增长|提高|升高|升(?=[至到]))"
-    r"|\b(?:decrease[ds]?|decline[ds]?|fell|fall(?:en)?|drop(?:ped)?|reduction|reduced)\b|下降|减少|降低|降(?=[至到]))"
+    r"(?:(?P<up>\b(?:increase[ds]?|rose|ris(?:es?|en)|grew|gain(?:ed|s)?)\b|上升|增加|增长|提高|提升|升高|升(?=[至到]))"
+    r"|(?P<improvement>\bimprove(?:[ds]|ment)?\b|改善)"
+    r"|\b(?:decrease[ds]?|decline[ds]?|fell|fall(?:en|s)?|drop(?:ped|s)?|reduction|reduced)\b"
+    r"|下降|减少|降低|降(?=[至到]))"
+    rf"(?:\s*(?P<degree>{_DEGREE}))?"
     r"(?:\s*(?:(?P<delta>by\b|of\b|了)|(?P<endpoint>to\b|到|至)))?\s*$", re.I
 )
-_CHANGE_AFTER = re.compile(r"^\s+(?:(?P<up>increase|rise|gain|higher)|decrease|decline|drop|reduction|lower)\b", re.I)
+_CHANGE_AFTER = re.compile(
+    r"^\s+(?:(?P<up>increase|rise|gain|higher)|(?P<improvement>improvement)"
+    r"|decrease|decline|drop|reduction|lower)\b", re.I
+)
 # Limit comparisons to the words immediately before the specified reading.
 # No inference about whether a metric such as loss should go up or down.
 _CONTRACTION = re.compile(r"\b(?:is|are|was|were|do|does|did|has|have|had|could|would)n['’]t\b", re.I)
@@ -119,7 +139,6 @@ _LIMIT_AFTER = re.compile(
     rf"|(?P<below_reference>\s+or\s+(?:lower|fewer|less){_BOUND_NOTE}\s+than\b)"
     rf"|(?P<approximate>\s*左右{_ZH_BOUND_END})", re.I
 )
-_IMPROVEMENT = re.compile(rf"\b(?:({_NEGATED_RESULT}|no)\s+)?(?:improve[ds]? by|improvement of)\s*$", re.I)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
@@ -215,24 +234,42 @@ def _modifiers(text: str, start: int, end: int) -> dict:
 
 
 def _change_or_limit(before: str, after: str) -> dict:
-    marker = _LIMIT.search(before) or _IMPROVEMENT.search(before) or _CHANGE_BEFORE.search(before)
-    if marker:
-        # Keep "never failed to rise" intact. Neither a shorter negative nor
-        # an inferred positive is a literal match for this qualification.
-        if outer := _OUTER_NEGATION.search(before, 0, marker.start()):
-            return {"value_relation": before[outer.start():].casefold()}
-        if marker.re is _LIMIT:
-            return {"value_relation": marker.lastgroup}
-        if marker.re is _IMPROVEMENT:
-            return {"change_basis": "delta", "change_negation": bool(marker[1])}
-        result = {"change_negation": bool(marker["negated"])}
-        if marker["delta"] or marker["endpoint"]:
-            result["change_basis"] = "delta" if marker["delta"] else "endpoint"
-    elif marker := _CHANGE_AFTER.match(after):
-        result = {"change_negation": False, "change_basis": "delta"}
+    # A leading bound can modify a change ("increased by at least 5%")
+    # just as it can modify a point reading ("was at least 5%").
+    limit = _LIMIT.search(before)
+    prefix = before[:limit.start()].rstrip() if limit else before
+    leading = _CHANGE_BEFORE.search(prefix)
+    marker = leading or _CHANGE_AFTER.match(after)
+    end = leading.start() if leading else len(prefix)
+    intro = _CHANGE_PREFIX.search(prefix, 0, end) if marker else None
+    denial = None
+    if intro and not intro["negated"] and (not leading or (leading["delta"] or "").lower() == "of"):
+        denial = _NOUN_DENIAL.search(prefix, 0, end)
+    first = denial or intro or limit
+    if first and (outer := _OUTER_NEGATION.search(before, 0, first.start())):
+        # Never shorten "never failed to rise" to just one negation.
+        return {"value_relation": before[outer.start():].casefold()}
+    result = {"value_relation": limit.lastgroup} if limit else {}
+    if not marker or not intro:
+        return result
+    result["change_negation"] = bool(denial or intro["negated"])
+    if not leading or leading["delta"]:
+        result["change_basis"] = "delta"
+    elif leading["endpoint"]:
+        result["change_basis"] = "endpoint"
+    # "Not significantly improved" does not state "not improved".
+    scope = (intro["action"], intro["degree"], leading and leading["degree"])
+    if denial:
+        result["change_qualifier"] = (denial[0].strip().casefold(),)
+    elif any(scope):
+        result["change_qualifier"] = tuple(
+            word.casefold().replace("significantly", "significant") for word in scope if word
+        )
+    # Both a fall in error and a rise in accuracy can be improvements.
+    if marker["improvement"]:
+        result["improvement"] = True
     else:
-        return {}
-    result["change_direction"] = "up" if marker["up"] else "down"
+        result["change_direction"] = "up" if marker["up"] else "down"
     return result
 
 
@@ -752,12 +789,14 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         for field in ("value_relation", "trailing_limit"):
             if field in reported and field not in stated:
                 conflicts.append(field)
-        if reported.get("change_negation") and "change_negation" not in stated:
-            conflicts.append("change_negation")
+        if reported.get("change_negation"):
+            for field in ("change_negation", "change_qualifier"):
+                if field in reported and field not in stated:
+                    conflicts.append(field)
         if reported.get("change_basis") == "delta" and "change_basis" not in stated:
             conflicts.append("change_basis")
-        if ("change_direction" in reported and "change_basis" not in reported
-                and not (stated.keys() - {"trailing_limit"})):
+        if ("change_negation" in reported and "change_basis" not in reported
+                and not (stated.keys() - {"trailing_limit", "value_relation"})):
             missing.append("change_basis")
         if (ambiguous or _shared_value(quote, values)) and "ambiguous_attribution" not in issues:
             issues.append("ambiguous_attribution")
