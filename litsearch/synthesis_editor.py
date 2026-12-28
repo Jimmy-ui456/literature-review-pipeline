@@ -112,14 +112,16 @@ function quotePreview(c){
   return panel;
 }
 function redrawChoices(){
-  const box=$('candidates'), term=$('filter').value.toLowerCase().trim();
+  const box=$('candidates'), query=$('filter').value.trim(), term=query.toLowerCase();
+  // Preserve literal substring search. A pasted resolver link can also match the exact DOI.
+  const doi=/^(?:doi *:|https?:\/\/)/i.test(query) && doiName(query);
   box.replaceChildren();
   const assigned=new Set(current.claims), hints=new Set(suggested[current.id]||[]);
   const allowed=c=> !c.caution && (current.role==='any'||c.role===current.role)
     && (!current.pdf||c.pdf) && (!current.quantitative||c.quantitative);
   // Keep the ranking for this point and filter, including links the user might uncheck.
-  const ranked=choices.filter(c=>allowed(c)
-    && [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)));
+  const ranked=choices.filter(c=>allowed(c) && (
+    [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)) || (doi && matchesDoi(c.doi,doi))));
   ranked.sort((a,b)=>Number(hints.has(b.id))-Number(hints.has(a.id)));
   const frozen=locked.includes(current.id), shown=new Map(), more=$('choice-more');
   const focusVisible=window.CSS?.supports?.('selector(:focus-visible)');
@@ -278,15 +280,32 @@ function validTerm(value){
   const expanded=term.toLowerCase().toUpperCase();
   return /^.{1,120}$/su.test(expanded) && !['AND','OR','NOT'].includes(term.toUpperCase());
 }
-function validDoi(value){
-  if(/[\x00-\x1f\x7f]/.test(value)) return false;
+// Extract the name once for either catalog lookup or a new search plan.
+function parseDoi(value){
   let name=value.replace(/^doi *: */i,'');
   const proxy=/^https?:\/\/(?:dx\.)?doi\.org\//i.exec(name);
   if(proxy){
     // Decode a resolver path once. Percent signs and # can be literal in a bare DOI.
     const path=name.slice(proxy[0].length).split(/[?#]/,1)[0];
-    try {name=decodeURIComponent(path)} catch {return false}
+    try {name=decodeURIComponent(path)} catch {return ''}
   }
+  return name;
+}
+function doiName(value){
+  // Match existing identifiers like core.norm_doi. Fold only ASCII case.
+  const name=parseDoi(value);
+  if(!/^10\.[0-9]{4,9}\/[^\p{White_Space}\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffd]+$/u.test(name)) return '';
+  return name.replace(/[A-Z]+/g,s=>s.toLowerCase());
+}
+function matchesDoi(value,name){
+  // Already normalized names need no decoding or case conversion while typing.
+  if(value.startsWith('10.') && !/[A-Z]/.test(value)) return value===name;
+  return doiName(value)===name;
+}
+function validDoi(value){
+  // New search plans have additional restrictions in discovery._doi.
+  if(/[\x00-\x1f\x7f]/.test(value)) return false;
+  const name=parseDoi(value);
   if(!/^10\.[0-9]{4,9}\/[^\p{White_Space}\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffd"\\]{1,180}$/u.test(name))
     return false;
   // A legacy SICI contribution may contain one <...:...> segment.
