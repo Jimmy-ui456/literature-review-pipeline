@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from litsearch import claim_checks
 from litsearch.claim_checks import check_quantities
 from litsearch.cli import _validate_args, build_parser, run
 from litsearch.evidence import apply_review_decisions, build_evidence_cards, review_template
@@ -42,6 +43,35 @@ def check(text, quote, value="82.1", unit="%", **extra):
 
 
 class NumericBoundaryTests(unittest.TestCase):
+    def test_identical_readings_avoid_self_comparison_but_keep_ownership_checks(self):
+        text = TEXT.replace("was", "was at least")
+        with patch.object(claim_checks, "_qualifiers", wraps=claim_checks._qualifiers) as modifiers, \
+                patch.object(claim_checks, "_shared_value", wraps=claim_checks._shared_value) as shared:
+            self.assertFalse(check(text, text)["issues"])
+            modifiers.assert_not_called()
+            shared.assert_called_once()
+            changed = check(TEXT, text)
+            self.assertIn("subject_or_condition_mismatch", changed["issues"])
+            self.assertIn("value_relation", changed["conflicting_fields"])
+            self.assertIn("unverified_qualifier", check(text, TEXT)["issues"])
+        self.assertIn("metric", check(text, text, metric="recall")["conflicting_fields"])
+        for quote in ("Model A accuracy was 72.1 and 82.1%.", "Model A and model B had accuracy 82.1%."):
+            with self.subTest(quote=quote):
+                self.assertIn("ambiguous_attribution", check(quote, quote)["issues"])
+
+    def test_equal_raw_quotes_can_reveal_a_different_qualifier_across_pages(self):
+        for text, field in (
+            ("Model A accuracy was less than\n[[PAGE 3]]\n82.1%.", "value_relation"),
+            ("Model A accuracy did not\n[[PAGE 3]]\nimprove by 82.1%.", "change_negation"),
+            ("The accuracy was 82.1%\n[[PAGE 3]]\nor higher.", "trailing_limit"),
+        ):
+            with self.subTest(field=field):
+                result = check(text, text)
+                self.assertIn("subject_or_condition_mismatch", result["issues"])
+                self.assertIn(field, result["conflicting_fields"])
+                match, = result["matches"]
+                self.assertEqual(text[match["start"]:match["end"]], "82.1%")
+
     def test_stacked_negations_cannot_be_shortened_to_a_single_negative(self):
         for full, shortened in (
             ("did not fail to rise to ", "did not rise to "),
