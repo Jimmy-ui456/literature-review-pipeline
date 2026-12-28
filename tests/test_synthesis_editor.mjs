@@ -295,6 +295,78 @@ test('an invalid field keeps the current filter, expanded sources and original l
   }
 })
 
+test('malformed phrases and DOI entries focus the original nonblank line without a download', async () => {
+  for (const [key, good, bad] of [
+    ['terms', 'model', ['OR', 'and', 'Not', 'val*', 'topic[1]', 'ML (test)', 'n:m', 'x\\y', 'a"b',
+      'a?b', 'a~b', '{a}', 'x^y', 'a\u007fb', 'a\tb', '词'.repeat(121)]],
+    ['dois', '10.1234/model', ['example', '10.123/a', '10.1234567890/a', '10.1234/', '10.1234/a b',
+      '10.1234/ab<cd>', '10.1234/a\\b', '10.1234/' + '图'.repeat(181), 'https://doi.org/10.1234/%zz',
+      'https://doi.org/10.1234/%C3', 'https://doi.org/10.1234/a%20b', 'https://doi.org/10.1234/a%22b']],
+  ]) {
+    const choices = sameTitleChoices(1)
+    const e = editor(['q1'], [], choices, [choices[0].id])
+    e.open('q1')
+    const field = e.get(key)
+    field.tagName = 'TEXTAREA'
+    for (const invalid of bad) {
+      const raw = '  ' + good + '\n　\n' + good + '\n  ' + invalid + '  \n'
+      field.value = raw
+      e.get('fields').oninput({ target: field })
+      assert.equal(e.submit(), 0, invalid)
+      assert.equal(e.active(), field)
+      assert.match(field.hint.textContent, /第 1 个问题.*第 3 项/)
+      assert.match(field.hint.textContent, key === 'terms' ? /补检索词/ : /必读 DOI/)
+      assert.equal(field.value, raw)
+      assert.equal(raw.slice(field.selectionStart, field.selectionEnd), '  ' + invalid + '  ')
+      assert.equal(e.get('notice').textContent, '改动尚未下载。')
+    }
+    field.value = good
+    e.get('fields').oninput({ target: field })
+    assert.equal(field.hint, undefined)
+    const [saved] = await e.download()
+    assert.deepEqual(saved[key], [good])
+    assert.deepEqual(saved.claims, [choices[0].id])
+  }
+})
+
+test('a bad entry in an earlier question is still editable when submitting from a locked one', async () => {
+  const e = editor(['first', 'second', 'locked'], ['locked'])
+  e.open('second')
+  const field = e.get('dois')
+  field.tagName = 'TEXTAREA'
+  field.value = '10.1234/valid\n\nmissing'
+  e.get('fields').oninput({ target: field })
+  e.open('locked')
+  assert.equal(e.submit(), 0)
+  assert.equal(e.get('point').value, 'second')
+  assert.equal(e.get('fields').disabled, false)
+  assert.match(field.hint.textContent, /第 2 个问题.*必读 DOI.*第 2 项/)
+  assert.equal(field.value.slice(field.selectionStart, field.selectionEnd), 'missing')
+  field.value = '10.1234/fixed'
+  e.get('fields').oninput({ target: field })
+  e.open('locked')
+  assert.equal(e.get('fields').disabled, true)
+  const [, saved] = await e.download()
+  assert.deepEqual(saved.dois, ['10.1234/fixed'])
+})
+
+test('preview validation preserves literal identifiers, resolver links and Unicode code point limits', async () => {
+  const e = editor(['example'])
+  e.open('example')
+  const terms = ['OR gate', 'control and test', 'cross-validation', '学习，检验', '𠀀'.repeat(120)]
+  const dois = ['10.1234/raw%zz#x?b', 'DOI : 10.1234/A+B', 'doi: https://dx.doi.org/10.1234%2Fa%23b?ref=1',
+    '10.1234/(SICI)1234<1::ABC>3.0.CO;2-X', '10.1234/' + '𠀀'.repeat(180)]
+  for (const [key, entries] of Object.entries({ terms, dois })) {
+    const field = e.get(key)
+    field.tagName = 'TEXTAREA'
+    field.value = entries.join('\n')
+    e.get('fields').oninput({ target: field })
+  }
+  const [saved] = await e.download()
+  assert.deepEqual(saved.terms, terms)
+  assert.deepEqual(saved.dois, dois)
+})
+
 test('the first invalid question receives focus even when submitting from a locked question', async () => {
   const e = editor(['first', 'second', 'fixed'], ['fixed'])
   e.open('first')

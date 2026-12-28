@@ -268,26 +268,52 @@ document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>{
   show(points.find(p=>p.id===b.dataset.edit)||current); $('edit').showModal();
 });
 $('close').onclick=()=>$('edit').close();
+// Mirror the input checks in topics.validate_aliases and discovery._doi.
+// Keep the original entries for Python to normalize after download.
+function validTerm(value){
+  if(!/^[^"\\\[\]{}:()*?~^\x00-\x1f\x7f]{1,120}$/u.test(value)) return false;
+  const term=value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,'');
+  return term!=='' && !['AND','OR','NOT'].includes(term.toUpperCase());
+}
+function validDoi(value){
+  if(/[\x00-\x1f\x7f]/.test(value)) return false;
+  let name=value.replace(/^doi *: */i,'');
+  const proxy=/^https?:\/\/(?:dx\.)?doi\.org\//i.exec(name);
+  if(proxy){
+    // Decode a resolver path once. Percent signs and # can be literal in a bare DOI.
+    const path=name.slice(proxy[0].length).split(/[?#]/,1)[0];
+    try {name=decodeURIComponent(path)} catch {return false}
+  }
+  if(!/^10\.[0-9]{4,9}\/[^\p{White_Space}\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffd"\\]{1,180}$/u.test(name))
+    return false;
+  // A legacy SICI contribution may contain one <...:...> segment.
+  return !/[<>]/.test(name) || /^[^<>]+<[^<>:]*:[^<>]+>[^<>]*$/.test(name);
+}
 function pointProblem(p){
   if(!p.section.trim()) return ['section','请填写章节。'];
   if(!p.question.trim()) return ['question','请填写拟回答的问题。'];
   if(!Number.isInteger(p.min_papers)||p.min_papers<1||p.min_papers>500)
     return ['min_papers','篇数须为 1 至 500 的整数。'];
-  if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。'];
-  if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。'];
+  if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。',101];
+  if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。',101];
+  const term=p.terms.findIndex(value=>!validTerm(value))+1;
+  if(term) return ['terms','补检索词第 '+term+' 项无效。每项限 1 至 120 个字符，'+
+    '请去掉英文括号、双引号和通配符等检索符号，避免单独填写 AND、OR 或 NOT。',term];
+  const doi=p.dois.findIndex(value=>!validDoi(value))+1;
+  if(doi) return ['dois','必读 DOI 第 '+doi+' 项无效。请填写完整的 DOI 或 doi.org 链接，每行一个。',doi];
   if(p.claims.length>500) return ['filter','已关联论点超过 500 项，请先取消多余的关联。'];
 }
-function showProblem(id,message){
+function showProblem(id,message,entry){
   const field=$(id);
   field.after(fieldError);
   fieldError.textContent=message;
   field.focus();
   field.scrollIntoView({block:'center'});
-  if(id!=='terms'&&id!=='dois') return;
-  // The stored list omits blank lines. Locate the first excess entry in the original text.
+  if(!entry) return;
+  // The stored list omits blank lines. Select the offending entry in the original text.
   let count=0;
   for(const line of field.value.matchAll(/[^\n]+/g)){
-    if(line[0].trim() && ++count===101){
+    if(line[0].trim() && ++count===entry){
       field.setSelectionRange(line.index,line.index+line[0].length);
       break;
     }
@@ -299,7 +325,7 @@ $('planner').onsubmit=e=>{
     const problem=pointProblem(p);
     if(!problem) continue;
     if(p!==current) show(p);
-    return showProblem(problem[0],'第 '+(i+1)+' 个问题 · '+problem[1]);
+    return showProblem(problem[0],'第 '+(i+1)+' 个问题 · '+problem[1],problem[2]);
   }
   if(!outline.title.trim()) return showProblem('title','请填写综述题目。');
   const link=node('a');
