@@ -3,6 +3,7 @@ import json
 import unittest
 from copy import deepcopy
 
+from litsearch.claim_checks import snapshot_contains_quote
 from litsearch.evidence import _reference_fields, apply_review_decisions, build_evidence_cards, review_template
 from litsearch.synthesis_sources import _check_approvals
 from tests.test_claim_checks import TOPIC, reviewed
@@ -73,6 +74,83 @@ class PageDecimalTests(unittest.TestCase):
         self.check_review(example("The preceding AUC was 0.912."), held=False)
         self.check_review(example(right="15.9% on the evaluation dataset.", value="15.9"), held=False)
         self.check_review(example(right="82." + RIGHT, value="82.15", left="A separate study."), held=False)
+
+    def test_leading_point_and_split_not_equal_are_checked_across_cards(self):
+        for left, prefix in (("The observed rate was .", ""), ("The observed rate was −.", ""),
+                             ("模型在独立测试集上的准确率为.", ""), ("测试中的测量误差低于.", ""),
+                             ("The observed rate was !", "= "), ("The observed rate was ！", "＝")):
+            for gap in (GAP, GAP + "\r\n[[PAGE 3]]\r\n"):
+                with self.subTest(left=left, prefix=prefix, gap=gap):
+                    self.check_review(example(left, prefix + RIGHT, text=RIGHT, gap=gap), held=True)
+
+    def test_spacing_before_point_and_fullwidth_signs_preserve_original_positions(self):
+        for space in (" ", "\u2009"):
+            left = "The correlation for the validation dataset was r = 0" + space + "."
+            with self.subTest(space=space):
+                pair = example(left, "56 across all runs.", text="r = 0", value="r = 0",
+                               unit="not_applicable", first=True)
+                self.check_review(pair, held=True)
+                self.assertFalse(snapshot_contains_quote(pair[0].results_excerpt, "r = 0"))
+                self.assertFalse(snapshot_contains_quote(pair[0].results_excerpt, left))
+                self.check_review(example("The earlier AUC was 0.912" + space + "."), held=False)
+        for sign in ("－", "﹣", "＋", "﹢"):
+            with self.subTest(sign=sign):
+                text = sign + RIGHT
+                value = "-15" if sign in "－﹣" else "+15"
+                self.check_review(example("The deviation was ！", "＝" + text, text=text, value=value), held=True)
+
+    def test_counts_and_locators_do_not_run_into_the_next_reading(self):
+        for left in ("The model is described in Table 2.", "See Figures 7 and 8.",
+                     "Sample size (n) = 82.", "Sample size was 1,200.", "See Table 2 .",
+                     "The sample size was 82.", "The number tested was n = 82.", "样本量为82."):
+            with self.subTest(left=left):
+                self.check_review(example(left), held=False)
+        for left in ("The mean sample size was 82.", "The sample size was 0.", "The measured value was 1,200."):
+            with self.subTest(left=left):
+                self.check_review(example(left), held=True)
+
+    def test_context_only_condition_needs_an_intact_occurrence_in_the_same_source(self):
+        statement = "Validation accuracy was 82.1% on the independent dataset."
+        for left, right, field, value, first, held in (
+            ("The exposure time was 0.", "5 h later, " + statement, "time", "5 h", False, True),
+            ("The exposure time was 0.", "5 h later, " + statement, "time", "not_reported", False, False),
+            ("The exposure time was 0.", "5 h later, after a separate 5 h run, " + statement,
+             "time", "5 h", False, False),
+            ("The exposure time was 0.", "5 h later, after a separate 2 h run, " + statement,
+             "time", "2 h", False, False),
+            (statement[:-1] + ", with Pearson r = 0.", "56 across all runs.", "scale", "r = 0", True, True),
+        ):
+            with self.subTest(left=left, right=right, value=value):
+                rec, payload = example(left, right, text=statement, value="82.1", first=first)
+                payload["decisions"][0]["claims"][0]["context"][field] = value
+                original = deepcopy((rec.evidence, payload))
+                rows = []
+                approved = apply_review_decisions([rec], TOPIC, payload=payload, checks=rows)
+                self.assertEqual((rec.evidence, payload), original)
+                self.assertEqual(bool(approved), not held)
+                row, = rows
+                self.assertEqual("page_split_reading" in row["issues"], held)
+                if held:
+                    self.assertIn(field, row["冲突字段"])
+                self.assertEqual(row["对应读数"], "82.1%")
+
+    def test_same_time_and_score_on_another_arm_cannot_repair_a_selected_excerpt(self):
+        a = "5 h after exposure, model A accuracy was 82.1%"
+        b = "a separate 5 h later, model B accuracy was 82.1%"
+        for subject, excerpt, held in (("model A", a, True), ("model B", b, False)):
+            with self.subTest(subject=subject):
+                rec, payload = example("The elapsed time was 0.", a + " and " + b + ".",
+                                       text=subject + " accuracy was 82.1%", value="82.1")
+                claim = payload["decisions"][0]["claims"][0]
+                claim["context"]["time"] = "5 h"
+                claim["attribution"] = dict(subject=subject, excerpt=excerpt, evidence_id=claim["evidence_ids"][0])
+                rows = []
+                approved = apply_review_decisions([rec], TOPIC, payload=payload, checks=rows)
+                self.assertEqual(bool(approved), not held)
+                row, = rows
+                self.assertEqual("page_split_reading" in row["issues"], held)
+                match, = json.loads(row["matches_json"])
+                self.assertEqual(match["start"], row["原句"].index(excerpt) + excerpt.index("82.1%"))
 
     def test_abstract_matching_the_same_offset_is_not_a_pdf_fragment(self):
         rec, payload = example(first=True, abstract="A" * (len(LEFT + GAP) - 1) + " " + RIGHT)
