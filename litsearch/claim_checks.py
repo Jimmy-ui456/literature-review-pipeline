@@ -13,6 +13,7 @@ from .core import PAGE_MARKER_RE
 from .quantities import SCORE_METRICS, Reading, normalize_scientific_text, reading_key, readings
 
 _Reader = Callable[[str], list[Reading]]
+_PageCuts = tuple[set[int], set[int]]
 
 
 def claim_id(record_hash: str, claim: dict) -> str:
@@ -353,13 +354,15 @@ _LOCATION_NUMBER = re.compile(
     r"(?:[A-Z]?\d+\s*(?:,|、|[-–—]|and|to|和|与)\s*)*[A-Z]?\d+\.$"
     r"|\b(?:ID|identifier|code)\s*(?:was\s+|is\s+|[:=]\s*)?[a-z]+[-_]?\d+\.$", re.I
 )
+_COUNT_LABEL = r"(?:\b(?:sample size|number tested|number of (?:samples|participants))\b|样本量)"
+_COUNT = r"(?:[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)"
 _COMPLETE_VALUE = re.compile(
-    r"\.\d+\.$|(?:\b(?:sample size|number tested|number of (?:samples|participants))\b|样本量)"
-    r"\s*(?:was|is|为|[:：])?\s*n\s*=\s*[1-9]\d*\.$", re.I
+    rf"\.\d+\.$|{_COUNT_LABEL}\s*(?:was|is|为|[:：])?\s*(?:n|\(n\))\s*=\s*{_COUNT}\.$"
+    rf"|(?:^|[.。?!！？\n]\s*|\bthe\s+){_COUNT_LABEL}\s*(?:was|is|为|[:：])\s*{_COUNT}\.$", re.I
 )
 _PAGE_INTEGER = re.compile(r"\d+(?!\d|[.．]\d)")
-_POSSIBLE_DECIMAL = re.compile(r"(?:^|[\d\s+−<>=≤≥≈~(\[（【-])\.$")
-_SPLIT_NOT_EQUAL = re.compile(r"[=＝]\s*(?=[+−\d.．-])")
+_POSSIBLE_DECIMAL = re.compile(r"(?:^|[\d\s+−<>=≤≥≈~(\[（【为约-]|[大小高低等]于)\.$")
+_SPLIT_NOT_EQUAL = re.compile(r"[=＝﹦]\s*(?=[+−＋－﹢﹣\d.．-])")
 _NOTE_PAIRS = {"(": ")", "（": "）", "[": "]", "【": "】"}
 _NOTE_DELIMITER = re.compile(rf"{PAGE_MARKER_RE.pattern}|[()（）\[\]【】]")
 
@@ -384,26 +387,62 @@ def _snapshot_stop(source: str, start: int, stop: int) -> int:
 
 def _split_page_operand(source: str, start: int) -> int | None:
     """A sentence break before a page marker may actually be part of '82.1' or '!='."""
-    gap = _PAGE_GAP.match(source, start)
-    if not gap:
+    if not source.startswith("[[PAGE ", start):
         return None
-    while start and source[start - 1].isspace():
-        start -= 1
-    before = normalize_scientific_text(source[max(0, start - 64):start])
-    if before.endswith("!") and (operator := _SPLIT_NOT_EQUAL.match(source, gap.end())):
-        return operator.end()
-    # A decimal on either side already has its point. Leave explicit
-    # locators and labelled integer sample counts in their own statement.
-    if (_POSSIBLE_DECIMAL.search(before) and _PAGE_INTEGER.match(source, gap.end())
-            and not _COMPLETE_VALUE.search(before) and not _LOCATION_NUMBER.search(before)):
-        return gap.end()
-    return None
+    pos = start
+    stop = start
+    while stop and source[stop - 1].isspace():
+        stop -= 1
+    before = normalize_scientific_text(source[max(0, stop - 64):stop])
+    operator = before.endswith("!")
+    if not operator:
+        if not _POSSIBLE_DECIMAL.search(before):
+            return None
+        # Leave a complete decimal, locator or labelled count in its own sentence.
+        sentence = before[:-1].rstrip() + "."
+        if _COMPLETE_VALUE.search(sentence) or _LOCATION_NUMBER.search(sentence):
+            return None
+    # Walk each page once without a regex backtracking stack for blank pages.
+    while marker := PAGE_MARKER_RE.match(source, pos):
+        pos = marker.end()
+        while pos < len(source) and source[pos].isspace():
+            pos += 1
+    if pos == start:
+        return None
+    if operator:
+        match = _SPLIT_NOT_EQUAL.match(source, pos)
+        return match.end() if match else None
+    return pos if _PAGE_INTEGER.match(source, pos) else None
+
+
+def _whole_end(text: str, point: int) -> int | None:
+    """PDF extraction can separate an integer and its point by whitespace."""
+    if text[point:point + 1] != ".":
+        return None
+    while point and text[point - 1].isspace():
+        point -= 1
+    return point if point and text[point - 1].isdigit() else None
+
+
+def _page_cuts(text: str) -> _PageCuts | None:
+    """Check both sides of a possible sentence break, including text too short for a card."""
+    if "[[PAGE " not in text:
+        return None
+    starts, ends = set(), set()
+    for edge in re.finditer(r"(?:[.!]\s+|！\s*)(?=\[\[PAGE )", text):
+        if (cut := _split_page_operand(text, edge.end())) is not None:
+            starts.add(cut)
+            if (end := _whole_end(text, edge.start())) is not None:
+                ends.add(end)
+    return (starts, ends) if starts else None
 
 
 def _ends_in_split_number(source: str, end: int) -> bool:
     """Do not turn 'p<0. [page] 05' into 'p<0' with or without the period."""
     point = end - 1 if end and source[end - 1] == "." else end
-    if point <= 0 or source[point:point + 1] != "." or not source[point - 1].isdigit():
+    while point < len(source) and source[point].isspace():
+        point += 1
+    if _whole_end(source, point) is None:
         return False
     pos = point + 1
     while pos < len(source) and source[pos].isspace():
@@ -589,19 +628,29 @@ def _shared_value(text: str, values: list) -> bool:
     return False
 
 
+def _uses_condition(context: dict, lost: set, parse: _Reader) -> bool:
+    """Context may cite a duration or scale not repeated in the claim text."""
+    for field in _CONTEXT_FIELDS:
+        value = context.get(field)
+        if isinstance(value, str) and value not in _UNSPECIFIED and any(r.key in lost for r in parse(value)):
+            return True
+    return False
+
+
 def _record_reader() -> _Reader:
     # Only the raw text determines offsets. Never cache a card, a match,
     # a review decision or normalized text. Nothing survives this record.
     return lru_cache(maxsize=32)(readings)
 
 
-def check_record_quantities(claims: list[dict]) -> None:
+def check_record_quantities(claims: list[dict], *, pdf_text: str = "") -> None:
     """Attach independent checks to the current eligible claims of one paper."""
     parse = _record_reader() if len(claims) > 1 else None
+    cuts = _page_cuts(pdf_text)
     for claim in claims:
         if claim["kind"] == "quantitative":
             claim["quantity_check"] = _check_quantities(
-                claim["text"], claim["context"], claim["evidence"], claim.get("attribution"), parse)
+                claim["text"], claim["context"], claim["evidence"], claim.get("attribution"), parse, cuts)
 
 
 def check_quantities(text: str, context: dict, cards: list[dict], attribution: dict | None = None) -> dict:
@@ -610,7 +659,7 @@ def check_quantities(text: str, context: dict, cards: list[dict], attribution: d
 
 
 def _check_quantities(text: str, context: dict, cards: list[dict], attribution: dict | None,
-                      parse: _Reader | None) -> dict:
+                      parse: _Reader | None, cuts: _PageCuts | None = None) -> dict:
     """Check the claim, its structured reading, and only its explicitly cited cards.
 
     Offsets in matches are relative to the complete, unchanged card quotation.
@@ -627,9 +676,9 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         if len(selected) != 1 or not (span := _excerpt(selected[0], attribution, text, parse)):
             issues.append("invalid_attribution")
             return result
-        sources = [(selected[0]["id"], *span)]
+        sources = [(selected[0], *span)]
     else:
-        sources = [(card["id"], card["quote"], 0) for card in cards]
+        sources = [(card, card["quote"], 0) for card in cards]
     claim = parse(text)
     unit = context["unit"].strip()
     primary = reading_key(context["value"], "" if unit == "not_applicable" else unit)
@@ -639,9 +688,11 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
     available = set()
     units = Counter()
     targets = []
-    for uid, quote, offset in sources:
+    for card, quote, offset in sources:
+        uid = card["id"]
         values = claim if quote == text else parse(quote)
         source, projected = quote, values
+        clipped = set()
         if "[[PAGE " in quote:
             view = _PageContext(quote, parse)
             source = view.text
@@ -653,11 +704,23 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
                     kept.append(raw)
                     projected.append(mapped)
             clipped = set(values).difference(kept)
-            if "page_split_reading" not in issues and any(r.key in keys for r in clipped):
-                issues.append("page_split_reading")
-            units.update(_dimension(r.key) for r in clipped)
             values = kept
+        if cuts and card["source_kind"] == "pdf_results":
+            # The second half of a reading may be on another card. Remove
+            # just this occurrence before checking claim and context fields.
+            starts, ends = cuts
+            origin = card["start"] + offset
+            clipped.update(r for r in values if origin + r.start in starts or origin + r.end in ends)
+            if clipped:
+                values = [r for r in values if r not in clipped]
         local = {r.key for r in values}
+        if clipped:
+            units.update(_dimension(r.key) for r in clipped)
+            lost = {r.key for r in clipped} - local
+            if "page_split_reading" not in issues and (
+                    any(r.key in keys for r in clipped) or
+                    (primary in local and lost and _uses_condition(context, lost, parse))):
+                issues.append("page_split_reading")
         available.update(local)
         units.update(_dimension(r.key) for r in values)
         if primary in local:
