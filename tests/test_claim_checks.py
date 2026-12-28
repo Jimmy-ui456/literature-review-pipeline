@@ -66,6 +66,10 @@ class NumericBoundaryTests(unittest.TestCase):
             ("failed to increase by ", "didn't increase by ", "increased by "),
             ("fails to decrease by ", "does not decrease by ", "decreased by "),
             ("fail to improve by ", "did not improve by ", "improved by "),
+            ("failed to improve to ", "didn't improve to ", "improved to "),
+            ("cannot improve to ", "can't improve to ", "improves to "),
+            ("未能改善至", "没有改善到", "改善到"),
+            ("不能提升到", "无法提高至", "提升到"),
             ("failed to drop to ", "did not drop to ", "dropped to "),
             ("has not risen to ", "hasn't risen to ", "rose to "),
             ("has not fallen to ", "did not fall to ", "fell to "),
@@ -85,6 +89,94 @@ class NumericBoundaryTests(unittest.TestCase):
                 self.assertFalse(check(actual, actual)["issues"])
         for quote in ("The first test failed, but accuracy rose to 82.1%.", "未能完成初测，准确率提高到82.1%。"):
             self.assertFalse(check("Accuracy rose to 82.1%.", quote)["issues"])
+
+    def test_improvement_needs_support_but_has_no_implicit_direction(self):
+        endpoint = "Error improved to 82.1%."
+        for other in ("Error fell to 82.1%.", "Error rises to 82.1%.", "Error improved by 82.1%.",
+                      "Error falls to 82.1%.", "Error drops to 82.1%.", "Error gains 82.1%."):
+            with self.subTest(other=other):
+                self.assertTrue(check(endpoint, other)["issues"])
+                self.assertTrue(check(other, endpoint)["issues"])
+        self.assertIn("unverified_qualifier", check(endpoint, "Error was 82.1%.")["issues"])
+        self.assertFalse(check("Error was 82.1%.", endpoint)["issues"])
+        self.assertFalse(check(endpoint, "The first test failed to improve. " + endpoint)["issues"])
+        self.assertFalse(check("改善至82.1%。", endpoint)["issues"])
+        self.assertIn("change_basis", check("改善了82.1%。", endpoint)["conflicting_fields"])
+        self.assertTrue(check(endpoint, "Error did not fail to improve to 82.1%.")["issues"])
+
+    def test_percentage_before_improvement_is_a_change_with_its_own_negation(self):
+        for noun, verb in (("improvement", "improved"), ("increase", "increased")):
+            with self.subTest(noun=noun):
+                observed = f"Accuracy {verb} by 82.1%."
+                change = f"82.1% {noun} in accuracy."
+                self.assertFalse(check(observed, f"An {change}")["issues"])
+                self.assertIn("change_basis", check("Accuracy was 82.1%.", change)["conflicting_fields"])
+                for negated in ("No ", "There was not an ", "The run ended without an "):
+                    self.assertIn("change_negation", check(observed, negated + change)["conflicting_fields"])
+                    before = f"{negated}{noun} of 82.1% in accuracy."
+                    self.assertIn("change_negation", check(observed, before)["conflicting_fields"])
+        self.assertTrue(check("Accuracy improved by 82.1%.", "An 82.1% decrease in accuracy.")["issues"])
+
+    def test_a_leading_bound_keeps_the_change_and_its_negation(self):
+        for bound in ("at least ", "approximately ", "less than "):
+            with self.subTest(bound=bound):
+                reading = bound + "82.1%"
+                point = "Accuracy was " + reading
+                increase = "Accuracy improved by " + reading
+                negative = "Accuracy did not improve by " + reading
+                suffix = reading + " improvement in accuracy"
+                self.assertFalse(check(increase, suffix)["issues"])
+                self.assertFalse(check(negative, negative)["issues"])
+                self.assertIn("change_negation", check(increase, negative)["conflicting_fields"])
+                for source in (increase, negative, suffix):
+                    self.assertIn("change_basis", check(point, source)["conflicting_fields"])
+                self.assertTrue(check("Accuracy improved by 82.1%", increase)["issues"])
+        self.assertTrue(check("准确率提升至约82.1%。", "准确率未能提升至约82.1%。")["issues"])
+
+    def test_no_significant_improvement_is_not_a_claim_of_no_improvement(self):
+        for plain, qualified, negative, denied in (
+            ("improved to ", "improved significantly to ",
+             "did not improve to ", "did not improve significantly to "),
+            ("improved by ", "significantly improved by ",
+             "did not improve by ", "did not significantly improve by "),
+            ("improvement of ", "significant improvement of ",
+             "no improvement of ", "no significant improvement of "),
+            ("提升至", "显著提升至", "未提升至", "未显著提升至"),
+        ):
+            with self.subTest(plain=plain):
+                a, b, c, d = (fragment + "82.1%" for fragment in (plain, qualified, negative, denied))
+                self.assertFalse(check(a, b)["issues"])
+                self.assertFalse(check(d, d)["issues"])
+                for claim, quote in ((b, a), (a, d), (c, d), (d, c), (d, b), (b, d)):
+                    self.assertTrue(check(claim, quote)["issues"], (claim, quote))
+        self.assertTrue(check("An 82.1% improvement.", "No significant 82.1% improvement.")["issues"])
+
+    def test_passive_and_reported_changes_keep_their_negation(self):
+        for source in ("Error could not be improved by 82.1%.", "Error has never been improved by 82.1%.",
+                       "The team did not achieve an 82.1% improvement in error.",
+                       "The team failed to report an improvement of 82.1% in error."):
+            with self.subTest(source=source):
+                self.assertFalse(check(source, source)["issues"])
+                self.assertTrue(check("Error improved by 82.1%.", source)["issues"])
+        self.assertTrue(check("No 82.1% improvement.", "They did not report an 82.1% improvement.")["issues"])
+        self.assertTrue(check("No 82.1% improvement.", "Not without an 82.1% improvement.")["issues"])
+        self.assertTrue(check("改善了82.1%。", "未报告改善了82.1%。")["issues"])
+
+    def test_intervening_words_do_not_cancel_a_denial_of_a_percentage_change(self):
+        claim = "Accuracy improved by 82.1%."
+        for prefix in ("no measurable", "not any", "without any", "no sustained", "no convincing long-term"):
+            for noun in ("82.1% improvement", "improvement of 82.1%"):
+                with self.subTest(prefix=prefix, noun=noun):
+                    quote = f"There was {prefix} {noun} in accuracy."
+                    self.assertTrue(check(claim, quote)["issues"])
+                    self.assertFalse(check(quote, quote)["issues"])
+        for separate in ("No delay occurred and an 82.1% improvement in accuracy was seen.",
+                         "There was no drop, only an improvement of 82.1% in accuracy."):
+            self.assertFalse(check(claim, separate)["issues"])
+        self.assertFalse(check("Accuracy significantly improved by 82.1%.",
+                               "A significant improvement of 82.1% in accuracy.")["issues"])
+        self.assertTrue(check("Accuracy significantly improved by 82.1%.",
+                              "A measurable improvement of 82.1% in accuracy.")["issues"])
 
     def test_not_exceeding_a_threshold_cannot_be_reported_as_exceeding_or_exact(self):
         for upper, above in (("did not exceed ", "exceeded "), ("doesn't exceed ", "exceeds "),
@@ -239,6 +331,12 @@ class NumericBoundaryTests(unittest.TestCase):
             ("Model A 82.1% decrease in error.", "Model A 82.1%", "Model A"),
             ("Accuracy did not increase by 82.1%.", "increase by 82.1%", "increase"),
             ("Accuracy failed to improve by 82.1%.", "improve by 82.1%", "improve"),
+            ("Accuracy did not improve to 82.1%.", "improve to 82.1%", "improve"),
+            ("准确率未能提升至82.1%。", "提升至82.1%", "提升"),
+            ("No 82.1% improvement in accuracy.", "82.1% improvement in accuracy", "accuracy"),
+            ("No measurable 82.1% improvement in accuracy.", "82.1% improvement in accuracy", "accuracy"),
+            ("At least 82.1% improvement in accuracy.", "At least 82.1%", "least"),
+            ("Error did not significantly improve to 82.1%.", "improve to 82.1%", "improve"),
             ("Accuracy never failed to rise to 82.1%.", "failed to rise to 82.1%", "rise"),
             ("准确率未能提高到82.1%。", "提高到82.1%", "提高"),
         ):
@@ -417,7 +515,8 @@ class NumericBoundaryTests(unittest.TestCase):
 
 class ReviewLinkTests(unittest.TestCase):
     def test_failed_change_holds_the_paper_and_can_be_rechecked(self):
-        for phrase, changed in (("failed to improve by", "improved by"), ("未能提高到", "提高到")):
+        for phrase, changed in (("failed to improve by", "improved by"), ("未能提高到", "提高到"),
+                                ("did not improve to", "improved to"), ("未能提升至", "提升至")):
             with self.subTest(phrase=phrase):
                 quote, text = (TEXT.replace("was", word) for word in (phrase, changed))
                 rec, payload, claim = reviewed(quote=quote, text=text)
