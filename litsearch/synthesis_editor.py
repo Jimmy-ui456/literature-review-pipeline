@@ -119,10 +119,12 @@ function redrawChoices(){
   const assigned=new Set(current.claims), hints=new Set(suggested[current.id]||[]);
   const allowed=c=> !c.caution && (current.role==='any'||c.role===current.role)
     && (!current.pdf||c.pdf) && (!current.quantitative||c.quantitative);
-  // Keep the ranking for this point and filter, including links the user might uncheck.
-  const ranked=choices.filter(c=>allowed(c) && (
-    [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)) || (doi && matchesDoi(c.doi,doi))));
-  ranked.sort((a,b)=>Number(hints.has(b.id))-Number(hints.has(a.id)));
+  const matches=c=>allowed(c) && (
+    [c.text,c.doi,c.title,c.id].some(s=>s.toLowerCase().includes(term)) || (doi && matchesDoi(c.doi,doi)));
+  // Preserve the report's DOI-first order and the catalog order of other choices.
+  // Include selected matches so unchecking restores their original positions.
+  const ranked=[...hints].map(id=>lookup.get(id)).filter(c=>c&&matches(c));
+  for(const c of choices) if(!hints.has(c.id)&&matches(c)) ranked.push(c);
   const frozen=locked.includes(current.id), shown=new Map(), more=$('choice-more');
   const focusVisible=window.CSS?.supports?.('selector(:focus-visible)');
   let list, full;

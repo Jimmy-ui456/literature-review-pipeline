@@ -303,6 +303,69 @@ test('a pasted DOI never bypasses point requirements, selected links or locks', 
   assert.deepEqual((await locked.download())[0].claims, [choices[0].id])
 })
 
+test('report order survives filters with existing links first and other choices in catalog order', async () => {
+  const choices = sameTitleChoices(9)
+  const ids = indexes => indexes.map(i => choices[i].id)
+  for (const [i, c] of choices.entries()) {
+    c.text = '论点' + i
+    if ([1, 6, 7, 8].includes(i)) c.doi = '10.5555/required'
+  }
+  choices[7].caution = '暂缓'
+  const e = editor(['q1', 'q2'], ['q2'], choices, ids([5, 3]), {
+    q1: ids([8, 7, 4, 1, 6]), q2: ids([6, 1, 8]),
+  })
+  const box = e.get('candidates'), filter = e.get('filter')
+  const order = () => box.children.map(el => Number(el.children[1].textContent.at(-1)))
+  e.open('q1')
+  assert.deepEqual(order(), [5, 3, 8, 4, 1, 6, 0, 2])
+  filter.value = 'https://doi.org/10.5555/required'
+  filter.oninput()
+  assert.deepEqual(order(), [5, 3, 8, 1, 6])
+  const pdf = e.get('pdf')
+  pdf.type = 'checkbox'
+  pdf.checked = true
+  e.get('fields').oninput({ target: pdf })
+  assert.deepEqual(order(), [5, 3, 8, 6])
+  e.open('q2')
+  assert.deepEqual(order(), [6, 1, 8, 0, 2, 3, 4, 5])
+  assert.ok(box.children.every(el => el.children[0].disabled))
+  assert.deepEqual((await e.download()).map(p => p.claims), [ids([5, 3]), []])
+})
+
+test('a deselected suggestion returns to its report position with open quotes across pages', async () => {
+  const choices = sameTitleChoices(124)
+  for (const c of choices) {
+    c.text = c.id
+    c.quotes = [{ id: 'card-' + c.id, quote: '原句 ' + c.id }]
+  }
+  const links = [choices[3].id], suggestions = [122, 120, 1, 112].map(i => choices[i].id)
+  const e = editor(['q1'], [], choices, links, { q1: suggestions })
+  e.open('q1')
+  const box = e.get('candidates'), more = e.get('choice-more')
+  const order = () => box.children.filter(el => el.children[0].type === 'checkbox')
+    .map(el => el.children[1].textContent.slice(-24))
+  const first = [...links, ...suggestions]
+  const all = [...first, ...choices.map(c => c.id).filter(id => !first.includes(id))]
+  assert.deepEqual(order(), all.slice(0, 61))
+  const label = box.children[4], preview = box.children[5], cb = label.children[0]
+  preview.open = true
+  preview.ontoggle()
+  cb.checked = true
+  cb.onchange()
+  assert.deepEqual((await e.download())[0].claims, [...links, suggestions[1]])
+  assert.equal(box.children[3], preview)
+  more.onclick()
+  cb.checked = false
+  cb.onchange()
+  assert.deepEqual(order(), all.slice(0, 121))
+  assert.equal(box.children[4], label)
+  assert.equal(box.children[5], preview)
+  assert.ok(preview.open)
+  more.onclick()
+  assert.deepEqual(order(), all)
+  assert.deepEqual((await e.download())[0].claims, links)
+})
+
 test('editing search criteria keeps report suggestions distinct from explicit links', async () => {
   const choices = sameTitleChoices(3)
   choices[2].text = '原测试集'
