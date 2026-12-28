@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from litsearch import reading_groups, synthesis_sources
+from litsearch import outputs, reading_groups, synthesis_sources
 from litsearch.synthesis_sources import Catalog, load_catalog
 from tests.synthesis_fixture import fixture, read, save
 
@@ -64,15 +64,62 @@ class SourceIntegrityTests(unittest.TestCase):
         files = ("all_screened_records.json", "literature_records.json")
         unique = {checksum(other / f): len(read(other / f)) for f in files}
         with (patch.object(reading_groups, "_signature", wraps=reading_groups._signature) as sign,
-              patch.object(reading_groups, "checked_screen_rows", wraps=reading_groups.checked_screen_rows) as check,
+              patch.object(outputs, "read_bounded", wraps=outputs.read_bounded) as check,
+              patch.object(outputs, "loads", wraps=outputs.loads) as decode,
               patch.object(synthesis_sources, "_check_approvals", wraps=synthesis_sources._check_approvals) as replay):
             for n in (1, 2):
                 catalog = load_catalog([self.source, other])
                 self.assertEqual(check.call_count, 4 * n)
+                expected = [p / name for p in (self.source, other) for name in reversed(files)]
+                self.assertEqual([call.args[0] for call in check.call_args_list], expected * n)
+                # Each load decodes the first candidate list and both complete screens.
+                self.assertEqual(decode.call_count, 3 * n)
+                decoded = [expected[i].read_bytes() for i in (0, 1, 3)]
+                self.assertEqual([call.args[0] for call in decode.call_args_list], decoded * n)
                 self.assertEqual(replay.call_count, 2 * n)
                 self.assertEqual([lead.run for lead in catalog.leads], [1, 2])
                 self.assertEqual([(c.runs, c.caution) for c in catalog.claims.values()], [([1, 2], "")] * 2)
                 self.assertEqual(sign.call_count, sum(unique.values()) * n)
+
+    def test_repeated_candidates_require_the_current_bytes_and_integer_count(self):
+        first = self.history("one")
+        name = "literature_records.json"
+        manifest = read(first / "run_manifest.json")
+        shutil.copyfile(first / "all_screened_records.json", first / name)
+        manifest["record_files_sha256"][name] = checksum(first / name)
+        manifest["counts"]["retained"] = 1
+        save(first / "run_manifest.json", manifest)
+        second = shutil.copytree(first, self.root / "duplicate")
+        self.assertEqual([lead.candidate for lead in load_catalog([first, second]).leads], [1, 1])
+
+        manifest["counts"]["retained"] = True
+        save(second / "run_manifest.json", manifest)
+        with self.assertRaisesRegex(ValueError, "第 2 批.*条数"):
+            load_catalog([first, second])
+        shutil.copyfile(first / "run_manifest.json", second / "run_manifest.json")
+        path = second / name
+        snapshot = path.read_bytes()
+        changed = snapshot.replace(b"Synthetic paper", b"Synthetic Paper")
+        self.assertNotEqual(changed, snapshot)
+        self.assertEqual(len(changed), len(snapshot))
+        path.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "第 2 批.*清单不一致"):
+            load_catalog([first, second])
+
+    def test_matching_candidates_follow_each_screens_current_positions(self):
+        first = self.history("left")
+        row, = read(first / "all_screened_records.json")
+        extra = dict(row, title="Additional screen entry", doi="10.1234/extra")
+        second = shutil.copytree(first, self.root / "right")
+        for folder, entries in ((first, [row, extra]), (second, [extra, row])):
+            manifest = read(folder / "run_manifest.json")
+            manifest["counts"].update(retained=1, deduplicated=2)
+            for name, data in (("all_screened_records.json", entries), ("literature_records.json", [row])):
+                manifest["record_files_sha256"][name] = checksum(save(folder / name, data))
+            save(folder / "run_manifest.json", manifest)
+        catalog = load_catalog([first, second])
+        self.assertEqual([(lead.run, lead.number, lead.candidate) for lead in catalog.leads],
+                         [(1, 1, 1), (1, 2, None), (2, 1, None), (2, 2, 1)])
 
     def test_validation_failure_identifies_the_batch_without_changing_the_reason(self):
         bad = shutil.copytree(self.source, self.root / "invalid")

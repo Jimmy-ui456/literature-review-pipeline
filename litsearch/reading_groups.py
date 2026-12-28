@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .core import keyword_hits, keyword_phrase, screening_abstract
 from .models import SOURCE_QUARANTINE, Record
-from .outputs import _atomic_write_text, _write_csv, checked_screen_rows
+from .outputs import _atomic_write_text, _write_csv, checked_screen_rows, recheck_retained_copy
 from .review_overview import _STYLES
 from .screening_benchmark import _input_summary, _run_info, _version_hint
 from .topics import KeywordTopic, validate_aliases
@@ -50,6 +50,16 @@ class _RowSignatures:
             self._remaining -= len(keys)
         return keys
 
+    def retained_copy(self, folder: Path, manifest: dict) -> tuple[bytes, ...] | None:
+        """A matching manifest alone is insufficient. Re-read this copy before reusing keys."""
+        hashes = manifest.get("record_files_sha256")
+        key = hashes.get("literature_records.json") if isinstance(hashes, dict) else None
+        if not isinstance(key, str) or key not in self._files:
+            return None
+        known = self._files[key]
+        recheck_retained_copy(folder, manifest, key, len(known))
+        return known
+
 
 def _signed_rows(folder: Path, manifest: dict, *, reuse: _RowSignatures | None = None):
     """Return the complete saved-row signature already used for the membership check."""
@@ -60,8 +70,10 @@ def _signed_rows(folder: Path, manifest: dict, *, reuse: _RowSignatures | None =
         return reuse.for_file(manifest["record_files_sha256"][name], rows)
 
     positions = defaultdict(deque)
-    retained = checked_screen_rows(folder, manifest, retained=True)
-    for i, key in enumerate(keys(retained, "literature_records.json"), 1):
+    retained = reuse.retained_copy(folder, manifest) if reuse is not None else None
+    if retained is None:
+        retained = keys(checked_screen_rows(folder, manifest, retained=True), "literature_records.json")
+    for i, key in enumerate(retained, 1):
         positions[key].append(i)
     del retained
     total = checked_screen_rows(folder, manifest)
