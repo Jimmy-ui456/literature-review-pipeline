@@ -6,6 +6,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .article_ids import valid_pmid
 from .core import _retracted_type, norm_doi
 from .models import SOURCE_QUARANTINE, BibliographyRow, Record
 from .outputs import excel_safe
@@ -28,10 +29,33 @@ def _identifiers(rec: Record | BibliographyRow) -> dict[str, str]:
     if rec.doi:
         keys["DOI"] = norm_doi(rec.doi)
     if rec.pmid:
-        keys["PMID"] = rec.pmid if re.fullmatch(r"[1-9][0-9]*", rec.pmid) else ""
+        keys["PMID"] = rec.pmid if valid_pmid(rec.pmid) else ""
     if rec.pmcid:
         keys["PMCID"] = rec.pmcid.upper() if re.fullmatch(r"(?ai:PMC)[1-9][0-9]*", rec.pmcid) else ""
     return keys
+
+
+def _unique_peer(ids: dict[str, str], counts: Counter, index: dict, peers: list[dict[str, str]]) -> int | None:
+    """Reject invalid, repeated or contradictory keys before accepting a single peer."""
+    if not ids:
+        return _AMBIGUOUS
+    found = None
+    for key in ids.items():
+        if not key[1] or counts[key] > 1:
+            return _AMBIGUOUS
+        hit = index.get(key)
+        if hit is None:
+            continue
+        if hit == _AMBIGUOUS or (found is not None and hit != found):
+            return _AMBIGUOUS
+        found = hit
+    if found is not None:
+        # A second identifier may conflict even if it had no match in the index.
+        other = peers[found]
+        for field, value in ids.items():
+            if field in other and other[field] != value:
+                return _AMBIGUOUS
+    return found
 
 
 def _links(keys: list[dict[str, str]], peers: list[dict[str, str]]) -> list[int | None]:
@@ -41,19 +65,7 @@ def _links(keys: list[dict[str, str]], peers: list[dict[str, str]]) -> list[int 
         for key in ids.items():
             index[key] = _AMBIGUOUS if key in index else j
     counts = Counter(key for ids in keys for key in ids.items())
-    links = []
-    for ids in keys:
-        hits = {index[key] for key in ids.items() if key in index}
-        if not ids or not all(ids.values()) or any(counts[k] > 1 for k in ids.items()) or len(hits) > 1:
-            links.append(_AMBIGUOUS)
-        elif not hits:
-            links.append(None)
-        else:
-            j = hits.pop()
-            if j != _AMBIGUOUS and any(ids[k] != peers[j][k] for k in ids.keys() & peers[j].keys()):
-                j = _AMBIGUOUS
-            links.append(j)
-    return links
+    return [_unique_peer(ids, counts, index, peers) for ids in keys]
 
 
 def _paired_indices(a: list[dict[str, str]], b: list[dict[str, str]]):

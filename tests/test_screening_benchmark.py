@@ -961,6 +961,20 @@ class ScreeningBenchmarkTests(unittest.TestCase):
             row = next(csv.DictReader(handle))
         self.assertEqual(row["核对原因"], "两轮均有撤稿或撤回线索。")
 
+    def test_comparisons_keep_overlong_pmids_separate_even_with_a_shared_source_id(self):
+        from litsearch.candidate_diff import write_comparison, write_page_changes
+
+        rows = [Record("Boundary", pmid="1" * 16), Record("No other key", pmid="2" * 17),
+                Record("Source key", pmid="3" * 17, source_ids=["EuropePMC:AGR:AGR42"])]
+        write_comparison(self.labels, rows, rows)
+        write_page_changes(self.root, 2, rows, rows, rows, set())
+        for path in (self.labels, self.root / "page_changes.csv"):
+            with self.subTest(path=path.name), path.open(encoding="utf-8-sig", newline="") as handle:
+                results = list(csv.DictReader(handle))
+                self.assertEqual(Counter(r["变化"] for r in results), {"两轮相同": 1, "需核对编号": 4})
+                paired = [(r["第一轮序号"], r["第二轮序号"]) for r in results if r["变化"] == "两轮相同"]
+                self.assertEqual(paired, [("1", "1")])
+
     def test_comparison_uses_only_reciprocal_identifiers_preserving_ambiguous_rows(self):
         rows_a = [Record("ABC", doi="10.1234/part%23b"), Record("A", doi="10.1234/A", pmid="2"),
                   Record("B", doi="10.1234/b", pmid="3"),

@@ -54,6 +54,15 @@ class EvidenceComparison(unittest.TestCase):
             with self.path.open(encoding="utf-8-sig", newline="") as handle:
                 return list(csv.DictReader(handle))
 
+    def test_overlong_pmid_blocks_pairing_even_when_the_doi_matches(self):
+        first, second = self.paper(), self.paper()
+        second.pmid = "1" * 17
+        build_evidence_cards(second, self.topic)
+        rows = self.compare(self.save("first", [first]), self.save("second", [second]))
+        self.assertEqual([r["变化"] for r in rows], ["需核对编号", "需核对编号"])
+        self.assertEqual([(r["第一轮序号"], r["第二轮序号"]) for r in rows], [("1", ""), ("", "1")])
+        self.assertIn("编号格式", rows[1]["核对原因"])
+
     def test_changes_in_source_pages_or_eligibility_are_visible_even_if_the_quote_is_the_same(self):
         a = self.save("one", [self.paper(), self.paper("10.1234/b"), self.paper("10.1234/c")])
         b = self.save("two", [self.paper("10.1234/c"), self.paper("10.1234/b", source="b", verified=False),
