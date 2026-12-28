@@ -214,21 +214,40 @@ def _record_outputs(out: Path, kept: list[Record], screened: list[Record] | None
         yield
 
 
-def checked_screen_rows(folder: Path, manifest: dict, *, retained: bool = False) -> list[dict]:
-    """Read a saved output for local comparison only. Never restore approval or verification from it."""
+def _checked_screen_file(folder: Path, manifest: dict, *, retained: bool) -> tuple[bytes, str]:
     path = folder / ("literature_records.json" if retained else "all_screened_records.json")
     hashes = manifest.get("record_files_sha256")
     if not isinstance(hashes, dict) or path.name not in hashes:
         raise ValueError("需要包含筛选记录 SHA-256 校验值的运行清单")
     mismatch = "筛选记录超出大小限制或与运行清单不一致"
     raw = read_bounded(path, MAX_INPUT_JSON_BYTES, mismatch)
-    if hashlib.sha256(raw).hexdigest() != hashes[path.name]:
+    checksum = hashlib.sha256(raw).hexdigest()
+    if checksum != hashes[path.name]:
         raise ValueError(mismatch)
+    return raw, checksum
+
+
+def _check_screen_count(manifest: dict, size: int | None, *, retained: bool) -> None:
+    count = manifest["counts"].get("retained" if retained else "deduplicated")
+    if type(count) is not int or count != size:
+        raise ValueError("筛选记录格式或条数与清单不一致")
+
+
+def recheck_retained_copy(folder: Path, manifest: dict, checksum: str, count: int) -> None:
+    """Re-read an exact copy of previously validated candidate rows before reusing their signatures."""
+    _, actual = _checked_screen_file(folder, manifest, retained=True)
+    if actual != checksum:
+        raise ValueError("筛选记录超出大小限制或与运行清单不一致")
+    _check_screen_count(manifest, count, retained=True)
+
+
+def checked_screen_rows(folder: Path, manifest: dict, *, retained: bool = False) -> list[dict]:
+    """Read a saved output for local comparison only. Never restore approval or verification from it."""
+    raw, _ = _checked_screen_file(folder, manifest, retained=retained)
     data = loads(raw)
     del raw
-    count = manifest["counts"].get("retained" if retained else "deduplicated")
-    if (not isinstance(data, list) or type(count) is not int or len(data) != count
-            or any(not isinstance(item, dict) or "evidence" not in item for item in data)):
+    _check_screen_count(manifest, len(data) if isinstance(data, list) else None, retained=retained)
+    if any(not isinstance(item, dict) or "evidence" not in item for item in data):
         raise ValueError("筛选记录格式或条数与清单不一致")
     return data
 
