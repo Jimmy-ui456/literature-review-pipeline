@@ -289,7 +289,7 @@ _TIGHT_GAP = re.compile(
 class _PageContext:
     """A comparison view of one quotation. Only raw readings may supply evidence."""
 
-    def __init__(self, quote: str, parse: _Reader):
+    def __init__(self, quote: str, parse: _Reader, *, focus: tuple[int, int] | None = None):
         pieces, joints = [], []
         self.starts, self.stops, self.removed, self.resumed = [], [], [0], []
         cursor = length = 0
@@ -298,6 +298,11 @@ class _PageContext:
             while left > cursor and quote[left - 1].isspace():
                 left -= 1
             pieces.append(quote[cursor:left])
+            # Snapshot normalization can leave an isolated superscript sign
+            # at ordinary height when the exponent is on the next page.
+            if (focus and pieces[-1].endswith(("−", "+")) and right < len(quote)
+                    and quote[right] in "⁰¹²³⁴⁵⁶⁷⁸⁹"):
+                pieces[-1] = pieces[-1][:-1] + ("⁻" if pieces[-1][-1] == "−" else "⁺")
             length += left - cursor
             joints.append(length)
             self.starts.append(left)
@@ -309,8 +314,17 @@ class _PageContext:
         # in "1.250 m [page] s", never supply a new reading of "1.250 ms".
         joined = "".join(pieces)
         tight = {i for i, pos in enumerate(joints) if _TIGHT_GAP.match(joined, pos)}
-        for r in parse(joined):
-            tight.update(range(bisect_right(joints, r.start), bisect_left(joints, r.end)))
+        lo, hi = 0, len(joined)
+        if focus:
+            # Exclude page labels before measuring the numeric window. The
+            # full text remains available for paired notes and modifiers.
+            def location(pos: int) -> int:
+                i = bisect_left(self.starts, pos) - 1
+                return joints[i] + max(0, pos - self.stops[i]) if i >= 0 else pos
+
+            lo, hi = max(0, location(focus[0]) - 128), location(focus[1]) + 128
+        for r in parse(joined[lo:hi]):
+            tight.update(range(bisect_right(joints, lo + r.start), bisect_left(joints, lo + r.end)))
         for i, (start, stop) in enumerate(zip(self.starts, self.stops)):
             gap = "" if i in tight else " "
             pieces[i] += gap
@@ -334,6 +348,86 @@ class _PageContext:
         return Reading(reading.text, reading.start + delta, reading.end + delta, reading.key)
 
 
+_LOCATION_NUMBER = re.compile(
+    r"(?:\b(?:fig(?:ure)?s?|tables?|panels?|eq(?:uation)?s?|sections?)\.?|[图表])\s*"
+    r"(?:[A-Z]?\d+\s*(?:,|、|[-–—]|and|to|和|与)\s*)*[A-Z]?\d+\.$"
+    r"|\b(?:ID|identifier|code)\s*(?:was\s+|is\s+|[:=]\s*)?[a-z]+[-_]?\d+\.$", re.I
+)
+_COMPLETE_VALUE = re.compile(
+    r"\.\d+\.$|(?:\b(?:sample size|number tested|number of (?:samples|participants))\b|样本量)"
+    r"\s*(?:was|is|为|[:：])?\s*n\s*=\s*[1-9]\d*\.$", re.I
+)
+_PAGE_INTEGER = re.compile(r"\d+(?!\d|[.．]\d)")
+_POSSIBLE_DECIMAL = re.compile(r"(?:^|[\d\s+−<>=≤≥≈~(\[（【-])\.$")
+_SPLIT_NOT_EQUAL = re.compile(r"[=＝]\s*(?=[+−\d.．-])")
+_NOTE_PAIRS = {"(": ")", "（": "）", "[": "]", "【": "】"}
+_NOTE_DELIMITER = re.compile(rf"{PAGE_MARKER_RE.pattern}|[()（）\[\]【】]")
+
+
+def _snapshot_stop(source: str, start: int, stop: int) -> int:
+    """Include a paired note if a period inside it ended the statement early."""
+    if stop >= len(source):
+        return stop
+    closer = None
+    for token in _NOTE_DELIMITER.finditer(source, start, stop):
+        if len(token[0]) == 1:
+            closer = _NOTE_PAIRS.get(token[0])
+    if closer:
+        for token in _NOTE_DELIMITER.finditer(source, stop):
+            if len(token[0]) == 1:
+                if token[0] == closer:
+                    boundary = _STATEMENT_BREAK.search(source, token.end())
+                    return boundary.end() if boundary else len(source)
+                break
+    return stop + 1
+
+
+def _split_page_operand(source: str, start: int) -> int | None:
+    """A sentence break before a page marker may actually be part of '82.1' or '!='."""
+    gap = _PAGE_GAP.match(source, start)
+    if not gap:
+        return None
+    while start and source[start - 1].isspace():
+        start -= 1
+    before = normalize_scientific_text(source[max(0, start - 64):start])
+    if before.endswith("!") and (operator := _SPLIT_NOT_EQUAL.match(source, gap.end())):
+        return operator.end()
+    # A decimal on either side already has its point. Leave explicit
+    # locators and labelled integer sample counts in their own statement.
+    if (_POSSIBLE_DECIMAL.search(before) and _PAGE_INTEGER.match(source, gap.end())
+            and not _COMPLETE_VALUE.search(before) and not _LOCATION_NUMBER.search(before)):
+        return gap.end()
+    return None
+
+
+def _ends_in_split_number(source: str, end: int) -> bool:
+    """Do not turn 'p<0. [page] 05' into 'p<0' with or without the period."""
+    point = end - 1 if end and source[end - 1] == "." else end
+    if point <= 0 or source[point:point + 1] != "." or not source[point - 1].isdigit():
+        return False
+    pos = point + 1
+    while pos < len(source) and source[pos].isspace():
+        pos += 1
+    return _split_page_operand(source, pos) is not None
+
+
+def _page_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None,
+                  *, snapshot: bool = False) -> bool:
+    if "[[PAGE " not in quote:
+        return True
+    view = _PageContext(quote, parse, focus=(start, start + len(fragment)) if snapshot else None)
+    left, right = view.position(start), view.position(start + len(fragment))
+    piece = view.text[left:right]
+    if len(parse(piece)) < len(parse(fragment)):
+        return False
+    if snapshot:
+        begin, end = _statement_bounds(view.text, left, right)
+        while begin < left and view.text[begin].isspace():
+            begin += 1
+        return _intact_excerpt(view.text[begin:end], piece, left - begin, parse, snapshot=(view.text, begin))
+    return _intact_excerpt(view.text, piece, left, parse, subject)
+
+
 def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[str, int] | None:
     """Resolve a unique literal span, without turning the tail of a number into evidence."""
     fragment, subject = attribution.get("excerpt"), attribution.get("subject")
@@ -347,14 +441,8 @@ def _excerpt(card: dict, attribution: dict, text: str, parse: _Reader) -> tuple[
         return None
     if not _intact_excerpt(quote, fragment, start, parse, subject):
         return None
-    if "[[PAGE " in quote:
-        view = _PageContext(quote, parse)
-        left, right = view.position(start), view.position(start + len(fragment))
-        piece = view.text[left:right]
-        if not _intact_excerpt(view.text, piece, left, parse, subject):
-            return None
-        if len(parse(piece)) < len(parse(fragment)):
-            return None
+    if not _page_excerpt(quote, fragment, start, parse, subject):
+        return None
     return fragment, start
 
 
@@ -366,7 +454,16 @@ def snapshot_contains_quote(source: str, fragment: str) -> bool:
     left, right = _statement_bounds(source, start, start + len(fragment))
     while left < start and source[left].isspace():
         left += 1
-    return _intact_excerpt(source[left:right], fragment, start - left, readings, snapshot=(source, left))
+    if not _intact_excerpt(source[left:right], fragment, start - left, readings, snapshot=(source, left)):
+        return False
+    if (cut := _split_page_operand(source, left)) is not None and start <= cut < start + len(fragment):
+        return False
+    if _ends_in_split_number(source, start + len(fragment)):
+        return False
+    stop = _snapshot_stop(source, start, right)
+    if source.find("[[PAGE ", left, stop) < 0:
+        return True
+    return _page_excerpt(source[left:stop], fragment, start - left, readings, snapshot=True)
 
 
 def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None,
