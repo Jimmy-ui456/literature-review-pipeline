@@ -385,6 +385,70 @@ test('preview validation preserves literal identifiers, resolver links and Unico
   assert.deepEqual(saved.dois, dois)
 })
 
+test('single-line fields keep up to 500 Unicode characters without browser truncation', async () => {
+  // Native maxlength counts UTF-16 units and can silently drop the end of a pasted title.
+  for (const key of ['title', 'section', 'question']) {
+    const input = source.match(new RegExp('<input\\b[^>]*\\sid="' + key + '"[^>]*>'))[0]
+    assert.doesNotMatch(input, /\bmaxlength\s*=/i)
+  }
+  const e = editor(['first', 'fixed'], ['fixed'])
+  e.open('first')
+  const title = e.get('title')
+  title.value = '𠀀'.repeat(499) + '尾'
+  title.oninput()
+  const section = e.get('section')
+  section.value = '𠀀'.repeat(200) + '段'.repeat(300)
+  e.get('fields').oninput({ target: section })
+  const question = '如何' + '𠀀'.repeat(497) + '？'
+  e.typeQuestion(question)
+  e.open('fixed')
+  const saved = await e.downloadPlan()
+  assert.equal(saved.title, title.value)
+  assert.equal(saved.points[0].section, '𠀀'.repeat(200) + '段'.repeat(300))
+  assert.equal(saved.points[0].question, question)
+  assert.equal(saved.points[1].question, '问题 fixed')
+  assert.equal(e.get('title-warning').hidden, false)
+})
+
+test('oversize text and pasted controls stay editable without exporting an invalid outline', async () => {
+  for (const [key, label] of [['title', '综述题目'], ['section', '章节'], ['question', '问题']]) {
+    const e = editor(['first', 'second', 'fixed'], ['fixed'])
+    e.open('second')
+    const field = e.get(key)
+    const type = value => {
+      field.value = value
+      if (key === 'title') field.oninput()
+      else e.get('fields').oninput({ target: field })
+    }
+    const limit = '𠀀'.repeat(498) + '题目'
+    const controls = ['\t', '\u0000', '\u007f', '\u0085', '\u2028', '\u2029']
+    for (const [raw, excess] of [
+      ['一'.repeat(500) + '尾', '尾'], [limit + '𠀀尾', '𠀀尾'], [' ' + limit, '目'],
+      ...controls.map(c => ['标题𠀀' + c + '保留', c]),
+    ]) {
+      type(raw)
+      e.open('fixed')
+      assert.equal(e.submit(), 0, key)
+      assert.equal(e.active(), field)
+      assert.equal(field.value, raw)
+      assert.ok(field.hint.textContent.includes(label))
+      assert.match(field.hint.textContent, /500|单行/)
+      assert.equal(raw.slice(field.selectionStart, field.selectionEnd), excess)
+      assert.equal(e.get('notice').textContent, '改动尚未下载。')
+      if (key !== 'title') {
+        assert.equal(e.get('point').value, 'second')
+        assert.equal(e.get('fields').disabled, false)
+        assert.match(field.hint.textContent, /第 2 个问题/)
+      }
+    }
+    type(limit)
+    assert.equal(field.hint, undefined)
+    const saved = await e.downloadPlan()
+    assert.equal(key === 'title' ? saved.title : saved.points[1][key], limit)
+    assert.equal(saved.points[2].question, '问题 fixed')
+  }
+})
+
 test('the first invalid question receives focus even when submitting from a locked question', async () => {
   const e = editor(['first', 'second', 'fixed'], ['fixed'])
   e.open('first')

@@ -36,7 +36,7 @@ _FORM = """
 <div class="spread"><h2 id="editor-label">编辑下一版大纲</h2>
 <button type="button" id="close">返回报告</button></div>
 <p class="hint">改动只写入下载的大纲。请在文献库助手中重新生成报告，更新建议和缺口。本页可含已审原句，分享前请检查授权。</p>
-<label>综述题目<input id="title" required maxlength="500" aria-describedby="title-impact"></label>
+<label>综述题目<input id="title" required aria-describedby="title-impact"></label>
 <div id="title-warning" hidden>
 <p class="wip" id="title-impact" role="status"></p>
 <details><summary>查看受影响的问题编号</summary><code id="title-lock-ids"></code></details>
@@ -45,8 +45,8 @@ _FORM = """
 <div class="actions"><button type="button" id="up">上移</button><button type="button" id="down">下移</button>
 <button type="button" id="add">新增</button><button type="button" id="remove">移除</button></div></div>
 <fieldset id="fields">
-<div class="pair"><label>章节<input id="section" required maxlength="500"></label>
-<label>拟回答的问题<input id="question" required maxlength="500"></label></div>
+<div class="pair"><label>章节<input id="section" required></label>
+<label>拟回答的问题<input id="question" required></label></div>
 <div class="pair"><label>补检索词，每行一个<textarea id="terms" rows="2"></textarea></label>
 <label>必读 DOI，每行一个<textarea id="dois" rows="2"></textarea></label></div>
 <div class="actions"><label>文献用途<select id="role"></select></label>
@@ -292,26 +292,37 @@ function validDoi(value){
   // A legacy SICI contribution may contain one <...:...> segment.
   return !/[<>]/.test(name) || /^[^<>]+<[^<>:]*:[^<>]+>[^<>]*$/.test(name);
 }
+function headingProblem(key,value,label){
+  if(!value.trim()) return [key,'请填写'+label+'。'];
+  const at=value.search(/[\x00-\x1f\x7f\u0085\u2028\u2029]/);
+  if(at>=0) return [key,label+'应为单行文字，请去掉选中的控制字符或换行符。',{start:at,end:at+1}];
+  // Native maxlength can clip a paste. Count code points like synthesis_plan._text,
+  // then use the browser's UTF-16 offsets to select only the excess text.
+  const prefix=/^.{500}(?=.)/su.exec(value);
+  if(prefix) return [key,label+'最多 500 个字符，含首尾空格。已选中超出部分，请缩短后再下载。',
+    {start:prefix[0].length,end:value.length}];
+}
 function pointProblem(p){
-  if(!p.section.trim()) return ['section','请填写章节。'];
-  if(!p.question.trim()) return ['question','请填写拟回答的问题。'];
+  const heading=headingProblem('section',p.section,'章节') || headingProblem('question',p.question,'拟回答的问题');
+  if(heading) return heading;
   if(!Number.isInteger(p.min_papers)||p.min_papers<1||p.min_papers>500)
     return ['min_papers','篇数须为 1 至 500 的整数。'];
-  if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。',101];
-  if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。',101];
+  if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。',{entry:101}];
+  if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。',{entry:101}];
   const term=p.terms.findIndex(value=>!validTerm(value))+1;
   if(term) return ['terms','补检索词第 '+term+' 项无效。每项限 1 至 120 个字符，大小写转换后也须符合。'+
-    '请去掉英文括号、双引号和通配符等检索符号，避免单独填写 AND、OR 或 NOT。',term];
+    '请去掉英文括号、双引号和通配符等检索符号，避免单独填写 AND、OR 或 NOT。',{entry:term}];
   const doi=p.dois.findIndex(value=>!validDoi(value))+1;
-  if(doi) return ['dois','必读 DOI 第 '+doi+' 项无效。请填写完整的 DOI 或 doi.org 链接，每行一个。',doi];
+  if(doi) return ['dois','必读 DOI 第 '+doi+' 项无效。请填写完整的 DOI 或 doi.org 链接，每行一个。',{entry:doi}];
   if(p.claims.length>500) return ['filter','已关联论点超过 500 项，请先取消多余的关联。'];
 }
-function showProblem(id,message,entry){
+function showProblem(id,message,{entry,start,end}={}){
   const field=$(id);
   field.after(fieldError);
   fieldError.textContent=message;
   field.focus();
   field.scrollIntoView({block:'center'});
+  if(start!==undefined) return field.setSelectionRange(start,end);
   if(!entry) return;
   // The stored list omits blank lines. Select the offending entry in the original text.
   let count=0;
@@ -330,7 +341,8 @@ $('planner').onsubmit=e=>{
     if(p!==current) show(p);
     return showProblem(problem[0],'第 '+(i+1)+' 个问题 · '+problem[1],problem[2]);
   }
-  if(!outline.title.trim()) return showProblem('title','请填写综述题目。');
+  const title=headingProblem('title',outline.title,'综述题目');
+  if(title) return showProblem(...title);
   const link=node('a');
   link.href=URL.createObjectURL(new Blob([JSON.stringify(outline,null,2)],{type:'application/json'}));
   link.download='outline.next.json'; link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),5000);
