@@ -46,17 +46,32 @@ CHECKED_CONTEXT_FIELDS = (*_LITERAL_FIELDS, *_CONTEXT_FIELDS)
 # Explicit labels only. Do not infer ownership from word distance, especially
 # when the label is missing or there are several possible owners.
 _NAME = r"(?:[A-Z0-9][A-Za-z0-9_-]{0,35}|[a-z]|[a-z]{1,18}[-_]?\d{1,6})"
+_WHOLE_NAME = rf"{_NAME}(?![A-Za-z0-9_%]|\.\d)"
+# A statistic or score after an existing name is not another owner.
+_STAT_TERM = (r"(?i:R(?:²|\^?2)(?!\d)|[PQCTFZR][- \t]*(?:值|统计量|分数|检验"
+              r"|(?:value|statistic|score|test)(?![a-z])))")
+_SECOND_NAME = rf"(?!{_STAT_TERM}|(?i:{'|'.join(SCORE_METRICS.values())})){_WHOLE_NAME}"
+_EN_ROLE = r"(?i:models?|groups?|data[ -]?sets?|device|sample|sensor|strain|condition)"
+_ZH_ROLE = r"(?:模型|数据集|设备|样品|传感器|菌株|条件|组别|组)"
+_ZH_JOIN = r"\s*(?:[-_:]\s*)?"
+_ZH_LABEL = re.compile(_ZH_ROLE)
 _LABEL = re.compile(
-    r"(?:(?<![A-Za-z0-9_])(?P<en>(?i:models?|groups?|data[ -]?sets?|device|sample|sensor|strain|condition))"
-    r"(?:\s*[-_:]\s*|\s+)|(?P<zh>模型|数据集|设备|样品|传感器|菌株|条件|组别|组)\s*[-_:]?\s*)"
-    rf"(?P<name>{_NAME})(?![A-Za-z0-9_%]|\.\d)"
-    rf"|(?<![A-Za-z0-9_])(?P<prefix>{_NAME})\s*(?P<suffix>组|模型|数据集|设备|样品|传感器|菌株)"
+    # In "groups: Group A" the second Group introduces A. Hyphenated
+    # or underscored identifiers such as "Model Group-A" stay intact.
+    rf"(?:(?<![A-Za-z0-9_])(?P<en>{_EN_ROLE})(?:\s*[-_:]\s*|\s+)"
+    rf"(?!{_EN_ROLE}(?:\s+|:\s*){_SECOND_NAME})"
+    rf"|(?P<zh>{_ZH_ROLE}){_ZH_JOIN})"
+    rf"(?P<name>{_WHOLE_NAME})"
+    # A title in "Results\n模型A" is not a name ending with 模型.
+    rf"|(?<![A-Za-z0-9_])(?!(?i:results|abstract|discussion)\s+{_ZH_ROLE}{_ZH_JOIN}{_SECOND_NAME})"
+    rf"(?P<prefix>{_NAME})\s*(?P<suffix>组(?!别{_ZH_JOIN}{_WHOLE_NAME})|模型|数据集|设备|样品|传感器|菌株)"
 )
 _CODE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]{2,20}[-_]?\d{1,6})(?:[-_.][A-Za-z0-9]{1,12})?(?![A-Za-z0-9_])")
 _OWNER_JOIN = r"\s*(?:[，,、&/]|与|及|和|或|\b(?i:and|or|versus)\b)\s*"
 # In "Model A, F1-score ..." the second token names a metric. Similarly,
 # "N = 50" starts a statistic, not a second model or group.
 _SHORT_NAME = r"(?!(?:F1|R[2²])(?!\d)|[NPR]\s*[=<>≤≥])[A-Z]\d{0,3}"
+_OVERLAP_NAME = re.compile(rf"{_ZH_JOIN}(?!{_STAT_TERM})({_SHORT_NAME})(?![A-Za-z0-9_%-]|\s*[=<>≤≥:])")
 _NEXT_OWNER = re.compile(rf"{_OWNER_JOIN}({_SHORT_NAME})(?![A-Za-z0-9_%])")
 _PREV_OWNER = re.compile(rf"(?<![A-Za-z0-9_])({_SHORT_NAME}){_OWNER_JOIN}$")
 _OWNER = (rf"(?:(?:(?i:models?|groups?)\s+|(?:模型|组别)\s*)?{_SHORT_NAME}(?:组|模型)?"
@@ -162,6 +177,16 @@ _QUALIFIERS = {
 }
 
 
+def _competing_name(label: re.Match) -> re.Match | None:
+    # "X 模型 A" has two possible owners. In "X 模型 A 数据集"
+    # the A already belongs to a separate, complete label.
+    if label["prefix"]:
+        right = _OVERLAP_NAME.match(label.string, label.end())
+        if right and right[1] != label["prefix"] and not _LABEL.match(label.string, right.start(1)):
+            return right
+    return None
+
+
 def _labels(text: str) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for match in _LABEL.finditer(text):
@@ -170,8 +195,11 @@ def _labels(text: str) -> dict[str, set[str]]:
         names.add(match["name"] or match["prefix"])
         if match["name"] and (other := _NEXT_OWNER.match(text, match.end())):
             names.add(other[1])
-        if match["prefix"] and (other := _PREV_OWNER.search(text, max(0, match.start() - 24), match.start())):
-            names.add(other[1])
+        if match["prefix"]:
+            if other := _PREV_OWNER.search(text, max(0, match.start() - 24), match.start()):
+                names.add(other[1])
+            if right := _competing_name(match):
+                names.add(right[1])
     if not result and (actors := {name for pair in _ACTOR.findall(text) for name in pair if name}):
         result["actor"] = actors
     return result
@@ -542,6 +570,23 @@ def snapshot_contains_quote(source: str, fragment: str) -> bool:
     return _page_excerpt(source[left:stop], fragment, start - left, readings, snapshot=True)
 
 
+def _cuts_competing_name(quote: str, start: int, end: int) -> bool:
+    if quote.isascii() or (not start and end == len(quote)):
+        return False
+    text = normalize_scientific_text(quote)
+    if not _ZH_LABEL.search(text):
+        return False
+    # Fold full-width names in a private view. Keep the two boundaries
+    # aligned even when normalizing a character changes its length.
+    if text != quote:
+        start, end = (len(normalize_scientific_text(quote[:pos])) for pos in (start, end))
+    for label in _LABEL.finditer(text):
+        if other := _competing_name(label):
+            if label.start() < start < other.end() or label.start() < end < other.end():
+                return True
+    return False
+
+
 def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subject: str | None = None,
                     *, snapshot: tuple[str, int] | None = None) -> bool:
     """Check the selected span, keeping offsets in the caller's coordinate system."""
@@ -560,6 +605,8 @@ def _intact_excerpt(quote: str, fragment: str, start: int, parse: _Reader, subje
         offset += left
         start -= left
         end -= left
+    if _cuts_competing_name(quote, start, end):
+        return False
     # "A and B achieved ..." cannot become "B achieved ..." by trimming
     # a quotation. A separate result between the two owners breaks the list.
     values = parse(quote)
