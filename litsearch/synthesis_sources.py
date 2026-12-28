@@ -22,13 +22,14 @@ from .topics import Topic, _parse_topic
 
 REVIEW_HOLDS = frozenset({"retracted", "retraction_label", "publication_update", "metadata_conflict",
                           "ambiguous", "updates_unknown", "document_type", "recheck_claim", "recheck_quantity"})
+MAX_SYNTHESIS_JSON_BYTES = 16 * 1024 * 1024
 
 
 def digest(value: object) -> str:
     return text_hash(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
 
-def read_json(path: Path, limit: int = 16 * 1024 * 1024):
+def read_json(path: Path, limit: int = MAX_SYNTHESIS_JSON_BYTES):
     return loads(read_bounded(path, limit, f"{path.name} 超出读取上限，请拆分后重试"))
 
 
