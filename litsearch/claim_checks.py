@@ -25,6 +25,7 @@ def claim_id(record_hash: str, claim: dict) -> str:
 
 
 ISSUE_TEXT = {
+    "confidence_role_mismatch": "核实百分数表示的是指标读数、置信区间的水平还是置信度，保留原句中紧邻的说明",
     "ambiguous_quantity": "检查疑似不完整的数值、计量单位或科学计数法",
     "page_split_reading": "读数在换页处可能被截断，请对照相邻两页核实符号、数值和单位",
     "context_value_or_unit_not_in_claim": "结论未写出所填的完整数值和单位，核对正负号、范围与误差",
@@ -154,6 +155,23 @@ _LIMIT_AFTER = re.compile(
     rf"|(?P<below_reference>\s+or\s+(?:lower|fewer|less){_BOUND_NOTE}\s+than\b)"
     rf"|(?P<approximate>\s*左右{_ZH_BOUND_END})", re.I
 )
+# In "95% CI", the percentage describes the interval.
+# Keep the marker next to its number. A separate "(CI: ...)" does not
+# change the role of a preceding point estimate.
+_PERCENT_END = re.compile(r"(?:[%％]|(?i:percent|per\s+cent))\Z")
+_CI = r"(?:CI|C\.I(?!\.[a-z])\.?)"
+_CONFIDENCE_AFTER = re.compile(
+    rf"\s*(?:{PAGE_MARKER_RE.pattern}\s*)*(?:[-‐‑]\s*)?(?:"
+    rf"(?P<interval>{_CI}s?|confidence(?:\s+|-)intervals?|(?:的\s*)?置信区间)"
+    r"|(?P<level>confidence(?:\s+|-)levels?|(?:的\s*)?置信水平)"
+    r"|(?P<confidence>confidence|(?:的\s*)?置信度))(?![A-Za-z0-9_-])", re.I
+)
+_CONFIDENCE_BEFORE = re.compile(
+    rf"(?:(?P<level>\b(?:confidence|{_CI}) level|置信水平)"
+    r"|(?P<confidence>\bconfidence score|置信度)"
+    rf"|(?P<interval_label>\b(?:{_CI}|confidence interval)|置信区间))"
+    r"(?: (?:of|was|is|set (?:at|to))|为|是|设为)?\s*[:：=]?\s*$", re.I
+)
 _OTHER_VALUE = r"(?<![A-Za-z0-9_.])[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_]|\.\d)"
 _LIST_SEP = r"\s*(?:[,，、]|and|or|vs\.?|versus|和|与|及|或)\s*"
 _LEFT_VALUE = re.compile(rf"{_OTHER_VALUE}{_LIST_SEP}$", re.I)
@@ -254,6 +272,15 @@ def _modifiers(text: str, start: int, end: int) -> dict:
     before = _CONTRACTION.sub("not", " ".join(before.split()))
     after = normalize_scientific_text(text[end:end + 32])
     result = _change_or_limit(before, after)
+    if _PERCENT_END.search(text, start, end) or text.startswith("百分之", start):
+        if "[[PAGE " in before:
+            before = " ".join(PAGE_MARKER_RE.sub(" ", before).split())
+        if role := _CONFIDENCE_AFTER.match(text, end):
+            result["confidence_role"] = role.lastgroup
+        elif role := _CONFIDENCE_BEFORE.search(before):
+            # "Accuracy for Model CI was 95%" names a model.
+            if not any(m.start("name") == role.start() for m in _LABEL.finditer(before)):
+                result["confidence_role"] = role.lastgroup
     # Keep both parts of "did not increase by 5% or more". A bound
     # cannot replace a negation, a direction or a change of basis.
     if limit := _LIMIT_AFTER.match(text, end):
@@ -833,6 +860,12 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         if not same_reading:
             stated, claim_cues = _qualifiers(text, claim, primary)
             reported, quote_cues = _qualifiers(quote, values, primary)
+            # Diagnose the role only when both sides have a comparable
+            # reading. Missing and ambiguous numbers already have an issue.
+            claim_role = stated.pop("confidence_role", None)
+            source_role = reported.pop("confidence_role", None)
+            if claim_role != source_role and primary in keys and "ambiguous_attribution" not in issues:
+                issues.append("confidence_role_mismatch")
             if claim_cues != quote_cues:
                 conflicts.append("condition")
             conflicts.extend(k for k in stated.keys() & reported.keys() if stated[k] != reported[k])
