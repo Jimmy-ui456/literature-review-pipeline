@@ -273,7 +273,10 @@ $('close').onclick=()=>$('edit').close();
 function validTerm(value){
   if(!/^[^"\\\[\]{}:()*?~^\x00-\x1f\x7f]{1,120}$/u.test(value)) return false;
   const term=value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,'');
-  return term!=='' && !['AND','OR','NOT'].includes(term.toUpperCase());
+  // Python revalidates the case-folded phrase. Measure expansions such as ﬃ and ẞ
+  // without changing the spelling or counting supplementary characters twice.
+  const expanded=term.toLowerCase().toUpperCase();
+  return /^.{1,120}$/su.test(expanded) && !['AND','OR','NOT'].includes(term.toUpperCase());
 }
 function validDoi(value){
   if(/[\x00-\x1f\x7f]/.test(value)) return false;
@@ -297,7 +300,7 @@ function pointProblem(p){
   if(p.terms.length>100) return ['terms','补检索词共 '+p.terms.length+' 项，最多 100 项。',101];
   if(p.dois.length>100) return ['dois','必读 DOI 共 '+p.dois.length+' 项，最多 100 项。',101];
   const term=p.terms.findIndex(value=>!validTerm(value))+1;
-  if(term) return ['terms','补检索词第 '+term+' 项无效。每项限 1 至 120 个字符，'+
+  if(term) return ['terms','补检索词第 '+term+' 项无效。每项限 1 至 120 个字符，大小写转换后也须符合。'+
     '请去掉英文括号、双引号和通配符等检索符号，避免单独填写 AND、OR 或 NOT。',term];
   const doi=p.dois.findIndex(value=>!validDoi(value))+1;
   if(doi) return ['dois','必读 DOI 第 '+doi+' 项无效。请填写完整的 DOI 或 doi.org 链接，每行一个。',doi];

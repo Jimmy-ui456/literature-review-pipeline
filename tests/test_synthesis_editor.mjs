@@ -329,6 +329,24 @@ test('malformed phrases and DOI entries focus the original nonblank line without
   }
 })
 
+test('the normalized phrase must also fit when a copied ligature expands', async () => {
+  const e = editor(['q1'])
+  e.open('q1')
+  const field = e.get('terms')
+  field.tagName = 'TEXTAREA'
+  const valid = ['Eﬃcient ' + 'x'.repeat(110), 'Straße ' + 'x'.repeat(112), 'İ'.repeat(60), 'ẞ'.repeat(60)]
+  for (const limit of valid) {
+    field.value = 'control\n\n' + limit + 'x'
+    e.get('fields').oninput({ target: field })
+    assert.equal(e.submit(), 0)
+    assert.match(field.hint.textContent, /补检索词第 2 项.*120/)
+    assert.equal(field.value.slice(field.selectionStart, field.selectionEnd), limit + 'x')
+  }
+  field.value = valid.join('\n')
+  e.get('fields').oninput({ target: field })
+  assert.deepEqual((await e.download())[0].terms, valid)
+})
+
 test('a bad entry in an earlier question is still editable when submitting from a locked one', async () => {
   const e = editor(['first', 'second', 'locked'], ['locked'])
   e.open('second')
