@@ -236,6 +236,73 @@ function sameTitleChoices(n) {
   }))
 }
 
+test('resolver links and DOI prefixes find only that paper while keeping literal text search', async () => {
+  const choices = sameTitleChoices(8)
+  const names = ['10.5555/STUDY', '10.5555/study.2', '10.5555/a#b', '10.5555/a%23b',
+    '10.5555/Ñ', '10.5555/ñ', '10.5555/other', '10.5555/study']
+  for (const [i, entry] of choices.entries()) {
+    entry.doi = names[i]
+    entry.text = '论点 ' + i
+  }
+  choices[6].title = '访问 https://publisher.example/10.5555/study'
+  const e = editor(['q1'], [], choices, [], { q1: [choices[7].id] })
+  e.open('q1')
+  const filter = e.get('filter'), box = e.get('candidates')
+  for (const [query, expected] of [
+    ['https://doi.org/10.5555/study', [7, 0]],
+    ['  DOI : 10.5555/Study  ', [7, 0]],
+    ['doi: HTTP://DX.DOI.ORG/10.5555%2FSTUDY?view=1#top', [7, 0]],
+    ['https://doi.org/10.5555/a%23b?track=1', [2]],
+    ['https://doi.org/10.5555/a%2523b', [3]], ['DOI:10.5555/a%23b', [3]],
+    ['https://doi.org/10.5555/%C3%91', [4]], ['doi:10.5555/ñ', [5]],
+    ['https://doi.org/10.5555/a%zz', []], ['https://doi.org/10.5555/%C3', []],
+    ['https://doi.org.invalid/10.5555/study', []],
+    ['https://publisher.example/10.5555/study', [6]],
+    ['10.5555/stud', [7, 0, 1, 6]], ['论点 1', [1]], [choices[3].id, [3]],
+  ]) {
+    filter.value = query
+    filter.oninput()
+    const hits = box.children.map(el => Number(el.children[1].textContent.split(' ').at(-1)))
+    assert.deepEqual(hits, expected, query)
+    assert.ok(box.children.every(el => !el.children[0].checked))
+  }
+  assert.deepEqual((await e.download())[0].claims, [])
+})
+
+test('a pasted DOI never bypasses point requirements, selected links or locks', async () => {
+  const choices = sameTitleChoices(8)
+  for (const [i, entry] of choices.entries()) {
+    entry.doi = i ? '10.5555/key' : '10.5555/selected'
+    entry.text = '论点 ' + i
+    entry.quantitative = i !== 4
+  }
+  choices[2].role = 'background'
+  choices[6].caution = '需要核对'
+  const e = editor(['first', 'other'], [], choices, [choices[0].id])
+  e.open('first')
+  const filter = e.get('filter'), box = e.get('candidates')
+  filter.value = 'https://doi.org/10.5555/key'
+  filter.oninput()
+  assert.equal(box.children.length, 7)
+  for (const [key, value] of [['role', 'primary'], ['quantitative', true], ['pdf', true]]) {
+    const field = e.get(key)
+    if (key === 'role') field.value = value
+    else { field.type = 'checkbox'; field.checked = value }
+    e.get('fields').oninput({ target: field })
+  }
+  assert.equal(box.children.length, 1)
+  assert.equal(box.children[0].children[0].checked, true)
+  assert.deepEqual((await e.download())[0].claims, [choices[0].id])
+  const locked = editor(['q1'], ['q1'], choices, [choices[0].id])
+  locked.open('q1')
+  locked.get('filter').value = filter.value
+  locked.get('filter').oninput()
+  const pinned = locked.get('candidates').children
+  assert.equal(pinned.length, 7)
+  assert.ok(pinned.every(el => el.children[0].disabled))
+  assert.deepEqual((await locked.download())[0].claims, [choices[0].id])
+})
+
 test('editing search criteria keeps report suggestions distinct from explicit links', async () => {
   const choices = sameTitleChoices(3)
   choices[2].text = '原测试集'
