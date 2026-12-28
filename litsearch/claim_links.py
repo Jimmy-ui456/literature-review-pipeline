@@ -551,6 +551,12 @@ def _rows(report, catalog):
                 if "source_mismatch" in row["issues"]:
                     reasons.append("以下提示针对候选文献")
                 hint = notice + "。".join([*reasons, claim.caution])
+            shown = len(row["candidate_ids"])
+            if row["candidate_count"] > shown:
+                if hint and not hint.endswith("。"):
+                    hint += "。"
+                hint += (f"本句有 {row['candidate_count']} 条候选结论，仅列出 {shown} 个候选编号。"
+                         "顺序不代表匹配程度，请对照各批 review_ready.json 核对文献和原句，并另查暂缓记录。")
             for card in claim.data["evidence"]:
                 yield {**base, "核对提示": hint, "claim_id": uid if row["claim_ids"] else "",
                        "候选编号": uid if row["candidate_ids"] else "", "已审结论": claim.text,

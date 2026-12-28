@@ -70,6 +70,39 @@ class SourceGuidanceTests(unittest.TestCase):
                 self.assertEqual("第 1 批" in row["核对提示"], held)
                 self.assertEqual("未在当前" in row["核对提示"], not held)
 
+    def test_truncated_candidates_count_claims_and_preserve_source_warnings(self):
+        sources = [self.approved, self.other]
+        for i in range(4):
+            sources.append(fixture(self.root / f"more-{i}", title=f"Machine learning sample {i}",
+                                   doi=f"10.1234/extra-{i}"))
+        catalog = load_catalog(sources)
+        ids = sorted(uid for uid, c in catalog.claims.items() if c.data["kind"] == "quantitative")
+        self.assertEqual(len(ids), 6)
+        paper = catalog.claims[ids[0]].paper
+        hold = fixture(self.root / "held-first", doi=paper["doi"], title=paper["title"], misstate_value=True)
+        draft = f"{CLAIM} [10.1234/unknown]"
+        with patch("socket.socket.connect", side_effect=AssertionError):
+            report, rows, _ = self.run_check([*sources, hold], draft)
+            _, complete, _ = self.run_check(sources[:5], draft)
+        sentence, = report["sentences"]
+        self.assertEqual(sentence["candidate_count"], 6)
+        self.assertEqual(sentence["candidate_ids"], ids[:5])
+        self.assertFalse(sentence["claim_ids"])
+        self.assertEqual([row["候选编号"] for row in rows], ids[:5])
+        for row in rows:
+            self.assertFalse(row["claim_id"])
+            self.assertIn("6 条候选结论，仅列出 5 个候选编号", row["核对提示"])
+            self.assertIn("顺序不代表匹配程度", row["核对提示"])
+            self.assertIn("review_ready.json", row["核对提示"])
+            self.assertIn("审核批次来自候选文献", row["核对提示"])
+            self.assertIn("未在当前", row["核对提示"])
+        caution = rows[0]["核对提示"]
+        self.assertIn("第 7 批", caution)
+        self.assertIn("review_claim_checks.csv", caution)
+        self.assertLess(caution.index("第 7 批"), caution.index("6 条候选结论"))
+        self.assertEqual(len(complete), 5)
+        self.assertFalse(any("仅列出" in row["核对提示"] for row in complete))
+
     def test_only_the_cited_paper_gets_the_hold_when_another_has_the_same_wording(self):
         text = f"{CLAIM} [1]\n{CLAIM} [2]\nReferences\n[1] {DOI}\n[2] 10.1234/other"
         for runs, label in (([self.held, self.other], "第 1 批"), ([self.other, self.held], "第 2 批")):
