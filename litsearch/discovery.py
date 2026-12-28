@@ -16,7 +16,8 @@ import sys
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
-from .net import HttpClient
+from .discovery_window import PublicationWindow, summarize_dates
+from .net import RETRYABLE_STATUS, HttpClient, NetworkError
 from .topics import Topic, load_topic
 
 EPMC = "https://www.ebi.ac.uk/europepmc/webservices/rest"
@@ -173,10 +174,10 @@ def load_discovery_topic(name: str) -> Topic | dict:
 
 
 def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budgets: Budgets,
-               *, sources: list[str] | None = None) -> dict:
+               *, sources: list[str] | None = None, publication_window: PublicationWindow | None = None) -> dict:
     if isinstance(topic, dict):
         adapted = _engineering_topic(topic)
-        plan = build_plan(adapted, aliases, seeds, budgets, sources=sources)
+        plan = build_plan(adapted, aliases, seeds, budgets, sources=sources, publication_window=publication_window)
         plan["topic"] = topic
         plan["topic_fingerprint"] = hashlib.sha256(json.dumps(topic, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         if "crossref" in plan["sources"]:
@@ -196,7 +197,7 @@ def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budge
     baseline = topic.query("europepmc")
     broad = "(" + " OR ".join(f'TITLE_ABS:"{term}"' for term in terms) + ")"
     queries = list(dict.fromkeys([baseline, broad])) if "europepmc" in sources else []
-    return {"schema_version": 1, "topic": json.loads(json.dumps(topic.to_dict())), "topic_fingerprint": topic.fingerprint,
+    plan = {"schema_version": 1, "topic": json.loads(json.dumps(topic.to_dict())), "topic_fingerprint": topic.fingerprint,
             "aliases": aliases, "queries": queries, "sources": sources,
             "crossref_queries": terms if "crossref" in sources else [],
             "seeds": seeds, "budgets": asdict(budgets),
@@ -207,20 +208,33 @@ def build_plan(topic: Topic | dict, aliases: list[str], seeds: list[dict], budge
                        "No exhaustive recall claim",
                        "Crossref supplies deposited backward references; no forward citation endpoint",
                        "Citation-only metadata without a stable identifier remains unresolved"]}
+    if publication_window is not None:
+        plan["publication_window"] = asdict(publication_window)
+        plan["limits"].append("Provider publication dates filter keyword queries only; candidates still require date verification")
+    return plan
 
 
 class BudgetStop(Exception):
     pass
 
 
+class SourcePaused(NetworkError):
+    pass
+
+
+def _transport_failure_reason(error: Exception) -> str:
+    return "source_paused" if isinstance(error, SourcePaused) else "request_or_response_failure"
+
+
 def validate_plan(plan: Any) -> dict:
     if not isinstance(plan, dict) or not isinstance(plan.get("topic"), dict):
         raise ValueError("invalid plan")
+    publication_window = PublicationWindow.from_plan(plan)
     data = plan["topic"]
     if data.get("domain") == "engineering":
         _engineering_topic(data)
         rebuilt = build_plan(data, plan.get("aliases"), plan.get("seeds"), Budgets(**plan["budgets"]),
-                             sources=plan.get("sources"))
+                             sources=plan.get("sources"), publication_window=publication_window)
         if plan != rebuilt:
             raise ValueError("engineering protocol fingerprint or queries were modified")
         return plan
@@ -240,7 +254,7 @@ def validate_plan(plan: Any) -> dict:
     if not isinstance(plan.get("budgets"), dict) or set(plan["budgets"]) != set(Budgets.__dataclass_fields__):
         raise ValueError("invalid plan budgets")
     rebuilt = build_plan(Topic(**clean), plan.get("aliases"), plan.get("seeds"), Budgets(**plan["budgets"]),
-                         sources=plan.get("sources"))
+                         sources=plan.get("sources"), publication_window=publication_window)
     if plan != rebuilt:
         raise ValueError("plan fingerprint, queries, or protocol fields were modified")
     return plan
@@ -257,8 +271,9 @@ def _safe_endpoint(url: str) -> bool:
 
 class Discovery:
     def __init__(self, plan: dict, out_dir: Path, *, client: Any | None = None,
-                 replay_dir: Path | None = None) -> None:
+                 replay_dir: Path | None = None, retry_dir: Path | None = None, preflight: bool = False) -> None:
         self.plan, self.out_dir, self.client = validate_plan(plan), out_dir, client
+        self.publication_window = PublicationWindow.from_plan(self.plan)
         self.budgets = Budgets(**plan["budgets"])
         self.budgets.validate()
         self.requests: list[dict] = []
@@ -275,35 +290,82 @@ class Discovery:
         self._page_states: dict[str, dict] = {}
         self._task_results: dict[str, list] = {}
         self.seed_routes: list[dict] = []
-        self.replay: dict[str, bytes] | None = None
-        if replay_dir is not None:
-            if replay_dir.is_symlink():
+        self.replay = replay_dir is not None
+        self.retry = retry_dir is not None
+        self.preflight_enabled = preflight
+        self.preflight_results: dict[str, list[str]] = {}
+        self.transport_errors: dict[str, int] = {}
+        self.paused: set[str] = set()
+        self.network_attempts = self.reused_responses = self.paused_requests = 0
+        self.snapshots: dict[str, bytes] = {}
+        prior = replay_dir if replay_dir is not None else retry_dir
+        if prior is not None:
+            if prior.is_symlink():
                 raise ValueError("replay directory cannot be a symlink")
-            old_plan = _read_json(replay_dir / "plan.json")
+            old_plan = _read_json(prior / "plan.json")
             if old_plan != plan:
-                raise ValueError("replay requires exactly the original plan and budgets")
-            index = _read_json(replay_dir / "responses.json")
+                raise ValueError("snapshot reuse requires exactly the original plan and budgets")
+            validated_requests = None
+            if self.retry:
+                previous = _read_json(prior / "discovery.json")
+                if previous["status"] != "partial" or not previous["errors"]:
+                    raise ValueError("retry requires a partial run with recorded failures")
+                validated_requests = {
+                    page["request_id"] for route in previous["coverage"] for page in route["pages"]
+                    if page["status"] in {"page_validated", "metadata_absent"}
+                }
+            index = _read_json(prior / "responses.json")
             if not isinstance(index, list) or len(index) > 500:
                 raise ValueError("invalid replay index")
-            self.replay = {}
             for row in index:
                 if not isinstance(row, dict) or not _safe_endpoint(row.get("url", "")):
                     raise ValueError("invalid replay endpoint")
                 if row.get("status") != "received":
                     continue
+                if validated_requests is not None and row.get("request_id") not in validated_requests:
+                    continue
                 filename = row.get("file", "")
                 if not re.fullmatch(r"response_\d{4}\.json", filename):
                     raise ValueError("invalid replay snapshot path")
-                path = replay_dir / filename
+                path = prior / filename
                 if path.is_symlink():
                     raise ValueError("replay snapshot cannot be a symlink")
                 with path.open("rb") as stream:
                     body = stream.read(MAX_JSON + 1)
                 if len(body) > MAX_JSON or hashlib.sha256(body).hexdigest() != row.get("sha256"):
                     raise ValueError("replay snapshot digest/size mismatch")
-                if row["url"] in self.replay:
-                    raise ValueError("duplicate replay URL")
-                self.replay[row["url"]] = body
+                if row["url"] in self.snapshots:
+                    if self.replay or self.snapshots[row["url"]] != body:
+                        raise ValueError("duplicate replay URL")
+                self.snapshots[row["url"]] = body
+
+    def preflight_sources(self) -> None:
+        probes = {
+            "europepmc": EPMC + "/search?" + urlencode({"query": "EXT_ID:1 AND SRC:MED", "format": "json",
+                                                       "pageSize": 1, "resultType": "idlist"}),
+            "crossref": CROSSREF.rstrip("/") + "?rows=0",
+        }
+        providers = list(self.plan["sources"])
+        if self.plan["seeds"] and "europepmc" not in providers:
+            providers.append("europepmc")
+        for provider in providers:
+            outcomes = self.preflight_results.setdefault(provider, [])
+            for _ in range(2):
+                try:
+                    response = self.client.request(probes[provider], timeout=7, max_bytes=MAX_JSON,
+                                                   accept="application/json")
+                    data = _json(response.body)
+                    total = (data["hitCount"] if provider == "europepmc" else
+                             data["message"]["total-results"] if data["status"] == "ok" else None)
+                    if not 200 <= response.status < 300 or type(total) is not int or total < 0:
+                        raise ValueError("invalid preflight response")
+                except (NetworkError, ValueError, KeyError, TypeError) as exc:
+                    outcomes.append(type(exc).__name__)
+                    continue
+                outcomes.append("ok")
+                break
+            if outcomes[-1] != "ok":
+                self.paused.add(provider)
 
     def _stop(self, reason: str, route: dict) -> None:
         self.truncations.append({"reason": reason, "route": route})
@@ -381,12 +443,32 @@ class Discovery:
         entry = {"request_id": number, "url": url, "route": route, "status": "failed"}
         self.requests.append(entry)
         try:
-            if self.replay is not None:
-                if url not in self.replay:
+            if self.replay:
+                if url not in self.snapshots:
                     raise ValueError("requested response absent from replay")
-                body = self.replay[url]
+                body = self.snapshots[url]
+            elif self.retry and url in self.snapshots:
+                self.reused_responses += 1
+                entry["response_source"] = "prior_snapshot"
+                body = self.snapshots[url]
             elif self.client is not None:
-                response = self.client.request(url, max_bytes=MAX_JSON, accept="application/json")
+                provider = route["provider"]
+                if provider in self.paused:
+                    self.paused_requests += 1
+                    raise SourcePaused("provider paused")
+                self.network_attempts += 1
+                try:
+                    kwargs = {"timeout": 7} if self.preflight_enabled else {}
+                    response = self.client.request(url, max_bytes=MAX_JSON, accept="application/json", **kwargs)
+                except NetworkError as exc:
+                    if self.preflight_enabled:
+                        transient = exc.status is None or exc.status in RETRYABLE_STATUS
+                        streak = self.transport_errors.get(provider, 0) + 1 if transient else 0
+                        self.transport_errors[provider] = streak
+                        if streak >= 2:
+                            self.paused.add(provider)
+                    raise
+                self.transport_errors[provider] = 0
                 if not 200 <= response.status < 300:
                     raise ValueError("non-success API status")
                 body = response.body
@@ -405,7 +487,7 @@ class Discovery:
         except Exception as exc:
             # No exception text: third-party errors can include tokens or private URLs.
             self.errors.append({"request_id": number, "route": route, "error_type": type(exc).__name__,
-                                "reason": "request_or_response_failure"})
+                                "reason": _transport_failure_reason(exc)})
             raise
 
     def _page(self, data: dict, kind: str, offset: int, expected_total: int | None) -> tuple[list, int]:
@@ -505,7 +587,11 @@ class Discovery:
             self.page_attempts += 1
             audit["page_attempts"] += 1
             if kind == "search":
-                url = EPMC + "/search?" + urlencode({"query": query, "format": "json", "resultType": "core",
+                query_text = query
+                if self.publication_window and route["kind"] == "query":
+                    assert query is not None
+                    query_text = self.publication_window.europepmc(query)
+                url = EPMC + "/search?" + urlencode({"query": query_text, "format": "json", "resultType": "core",
                        "pageSize": self.budgets.page_size, "cursorMark": cursor, "synonym": "true"})
             else:
                 assert epmc is not None
@@ -515,8 +601,8 @@ class Discovery:
                 data, request_id = self._get(url, {**route, "page": page})
             except BudgetStop:
                 raise
-            except Exception:
-                self._fail_coverage(route, "request_or_response_failure")
+            except Exception as exc:
+                self._fail_coverage(route, _transport_failure_reason(exc))
                 state["done"] = True
                 raise
             try:
@@ -592,8 +678,8 @@ class Discovery:
             data, rid = self._get(CROSSREF + quote(doi, safe=""), route)
         except BudgetStop:
             raise
-        except Exception:
-            self._fail_coverage(route, "request_or_response_failure")
+        except Exception as exc:
+            self._fail_coverage(route, _transport_failure_reason(exc))
             raise
         message = data.get("message")
         if data.get("status") != "ok" or not isinstance(message, dict) or _doi(message.get("DOI")) != doi:
@@ -651,14 +737,16 @@ class Discovery:
             cursor, offset, total, page = state["cursor"], state["offset"], state["total"], state["page"]
             self.page_attempts += 1
             audit["page_attempts"] += 1
-            url = CROSSREF.rstrip("/") + "?" + urlencode(
-                {"query": query, "rows": self.budgets.page_size, "cursor": cursor})
+            params = {"query": query, "rows": self.budgets.page_size, "cursor": cursor}
+            if self.publication_window:
+                params["filter"] = self.publication_window.crossref()
+            url = CROSSREF.rstrip("/") + "?" + urlencode(params)
             try:
                 data, rid = self._get(url, {**route, "page": page})
             except BudgetStop:
                 raise
-            except Exception:
-                self._fail_coverage(route, "request_or_response_failure")
+            except Exception as exc:
+                self._fail_coverage(route, _transport_failure_reason(exc))
                 state["done"] = True
                 raise
             try:
@@ -1173,7 +1261,7 @@ class Discovery:
             route = seed_result["backward_citations"].get("route", {})
             if "parent" in route:
                 route["parent"] = self._canonical(route["parent"])
-        return {"schema_version": 2, "topic_fingerprint": self.plan["topic_fingerprint"],
+        report = {"schema_version": 2, "topic_fingerprint": self.plan["topic_fingerprint"],
                 "status": "partial" if self.errors or self.truncations else "bounded_retrieval_finished",
                 "candidate_status": "unreviewed", "approval": None, "exhaustive_recall": False,
                 "counts": {"requests": len(self.requests), "page_attempts": self.page_attempts,
@@ -1183,6 +1271,15 @@ class Discovery:
                 "coverage": self.coverage, "seed_routes": self.seed_routes,
                 "errors": self.errors, "truncations": self.truncations,
                 "identity_redirects": self.identity_redirects}
+        if self.publication_window:
+            report["publication_window"] = asdict(self.publication_window)
+            report["publication_date_clue_counts"] = summarize_dates(self.candidates, self.publication_window)
+        if self.preflight_enabled or self.retry:
+            report["transport"] = {"preflight": self.preflight_results,
+                                   "network_attempts": self.network_attempts,
+                                   "reused_responses": self.reused_responses,
+                                   "paused_requests": self.paused_requests}
+        return report
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -1192,17 +1289,21 @@ def _write_json(path: Path, value: Any) -> None:
 
 
 def execute(plan: dict, out_dir: Path, *, online: bool = False, client: Any | None = None,
-            replay_dir: Path | None = None) -> dict:
+            replay_dir: Path | None = None, retry_dir: Path | None = None, preflight: bool = False) -> dict:
     """Output directory must be absent or empty; create no changes in input areas."""
     if online and replay_dir is not None:
         raise ValueError("online and replay are mutually exclusive")
+    if (retry_dir is not None or preflight) and (not online or client is None):
+        raise ValueError("preflight and retry require an online client")
     if out_dir.is_symlink() or any(parent.is_symlink() for parent in out_dir.parents):
         raise ValueError("output path cannot traverse symlinks")
     if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
         raise ValueError("output directory must be fresh and empty")
-    if replay_dir is not None and out_dir.resolve() == replay_dir.resolve():
-        raise ValueError("replay input and output must be separate")
-    runner = Discovery(plan, out_dir, client=client if online else None, replay_dir=replay_dir)
+    prior = replay_dir if replay_dir is not None else retry_dir
+    if prior is not None and out_dir.resolve() == prior.resolve():
+        raise ValueError("snapshot input and output must be separate")
+    runner = Discovery(plan, out_dir, client=client if online else None, replay_dir=replay_dir,
+                       retry_dir=retry_dir, preflight=preflight)
     out_dir.mkdir(parents=True, exist_ok=True)
     _write_json(out_dir / "plan.json", plan)
     if not online and replay_dir is None:
@@ -1210,6 +1311,8 @@ def execute(plan: dict, out_dir: Path, *, online: bool = False, client: Any | No
                   "network_requests": 0, "candidate_status": "unreviewed", "approval": None,
                   "exhaustive_recall": False}
     else:
+        if preflight:
+            runner.preflight_sources()
         report = runner.run()
     _write_json(out_dir / "discovery.json", report)
     _write_json(out_dir / "responses.json", runner.requests)
@@ -1228,26 +1331,39 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--online", action="store_true")
     mode.add_argument("--replay", type=Path, help="replay prior plan and response snapshots without network")
+    mode.add_argument("--retry-from", type=Path, help="retry an earlier partial run online using its plan and verified snapshots")
+    parser.add_argument("--preflight", action="store_true", help="probe providers and pause a source after repeated transport failures")
     parser.add_argument("--email", default="", help="API contact passed only in User-Agent")
     parser.add_argument("--max-requests", type=int, default=50)
     parser.add_argument("--max-pages", type=int, default=30)
     parser.add_argument("--max-records", type=int, default=1000)
     parser.add_argument("--max-depth", type=int, default=1)
     parser.add_argument("--page-size", type=int, default=100)
+    parser.add_argument("--published-from", help="inclusive keyword search date in YYYY-MM-DD")
+    parser.add_argument("--published-until", help="inclusive keyword search date in YYYY-MM-DD")
     args = parser.parse_args(argv)
     try:
-        if args.replay:
-            plan = _read_json(args.replay / "plan.json")
+        has_bounds = args.published_from is not None
+        if has_bounds != (args.published_until is not None):
+            raise ValueError("both publication dates are required")
+        prior = args.replay or args.retry_from
+        if prior and has_bounds:
+            raise ValueError("snapshot reuse uses the original publication dates")
+        if prior:
+            plan = _read_json(prior / "plan.json")
             validate_plan(plan)
             # Replay uses the saved protocol exactly, not silently changed defaults.
         else:
             aliases = validate_aliases(_read_json(args.aliases_json)) if args.aliases_json else []
             seeds = validate_seeds(_read_json(args.seeds_json)) if args.seeds_json else []
+            window = PublicationWindow(args.published_from, args.published_until) if has_bounds else None
             plan = build_plan(load_discovery_topic(args.topic), aliases + args.alias, seeds,
                              Budgets(args.max_requests, args.max_pages, args.max_records, args.max_depth, args.page_size),
-                             sources=args.source)
-        client = HttpClient(email=args.email, retries=0) if args.online else None
-        report = execute(plan, args.out_dir, online=args.online, client=client, replay_dir=args.replay)
+                             sources=args.source, publication_window=window)
+        online = args.online or args.retry_from is not None
+        client = HttpClient(email=args.email, retries=0) if online else None
+        report = execute(plan, args.out_dir, online=online, client=client, replay_dir=args.replay,
+                         retry_dir=args.retry_from, preflight=args.preflight)
         print(json.dumps({"status": report["status"], "candidate_status": "unreviewed"}))
         return 2 if report["status"] == "partial" else 0
     except (ValueError, OSError, KeyError, TypeError):
