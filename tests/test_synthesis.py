@@ -105,6 +105,60 @@ class SynthesisTests(unittest.TestCase):
             self.assertCountEqual(shown, [doi_url(name) for name in names])
             self.assertCountEqual([norm_doi(value) for value in shown], names)
 
+    def test_markdown_keeps_backticks_in_a_doi_out_of_code_spans(self):
+        from litsearch.claim_links import audit
+
+        doi = "10.5555/a`b`%60#s"
+        run = fixture(self.root / "ticks", doi=doi)
+        catalog = load_catalog([run])
+        summary = self.make(runs=(run,), outline_file=save(self.spec, outline(*catalog.claims)))
+        self.assertEqual(summary["manual_citations"], 0)
+        md = self.out / "manuscript.md"
+        report = audit(md, catalog)
+        self.assertEqual(report["status"], "matched")
+        self.assertCountEqual(report["claim_index"], catalog.claims.keys())
+        self.assertEqual(md.read_text(encoding="utf8").count(r"\[10.5555/a\`b\`%60\#s\]"), 2)
+        if summary["word"]:
+            from litsearch_zotero.dynamic_citations import scan
+            word = self.out / "manuscript.docx"
+            self.assertEqual([g["dois"] for g in scan(word)["groups"]], [[doi], [doi]])
+            self.assertEqual(audit(word, catalog)["claim_index"], report["claim_index"])
+
+    def test_backticks_cannot_pair_across_two_different_sources(self):
+        from litsearch.claim_links import audit
+        from litsearch.outputs import _md_text
+        from litsearch.synthesis_export import _cite
+
+        names = ["10.5555/tick`one", "10.5555/tick%60one", "10.5555/tick`two"]
+        runs = [fixture(self.root / f"group-{i}", doi=doi) for i, doi in enumerate(names)]
+        catalog = load_catalog(runs)
+        claims = {c.paper["doi"]: c for c in catalog.claims.values() if c.data["kind"] == "quantitative"}
+        citation = _cite([claims[name].paper for name in names])
+        self.assertEqual(citation, " [" + "; ".join(names) + "]")
+        path = self.root / "group.md"
+        path.write_text(_md_text(claims[names[0]].text + citation), encoding="utf8")
+        row, = audit(path, catalog)["sentences"]
+        self.assertEqual(row["sources"], [["doi:" + name] for name in names])
+        self.assertEqual(row["issues"], ["multiple_sources"])
+        self.assertCountEqual(row["candidate_ids"], [c.uid for c in claims.values()])
+        self.assertFalse(row["claim_ids"])
+
+    def test_quoted_doi_inside_an_example_remains_unlinked(self):
+        from litsearch.claim_links import audit
+        from litsearch.core import doi_url
+
+        run = fixture(self.root / "example", doi="10.5555/tick`one%60")
+        catalog = load_catalog([run])
+        claim = next(iter(catalog.claims.values()))
+        marker = "[" + doi_url(claim.paper["doi"]) + "]"
+        sample = self.root / "example.md"
+        for example in ("`" + marker + "`", "``" + marker + "``", marker + "(#example)"):
+            with self.subTest(example=example):
+                sample.write_text(f"{claim.text} {example}", encoding="utf8")
+                report = audit(sample, catalog)
+                self.assertEqual(report["status"], "needs_review")
+                self.assertFalse(report["claim_index"])
+
     def test_tex_checks_both_cjk_fonts_and_keeps_the_ctex_fallback(self):
         self.make()
         tex = (self.out / "manuscript.tex").read_text(encoding="utf-8")
