@@ -33,15 +33,15 @@ def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None
         raise ValueError("新结果目录不能放在输入结果或上一版目录中")
     if (outline_file or previous) and (title or terms):
         raise ValueError("继续已有大纲时请直接在大纲中修改题目和检索词")
+    # An edited outline can be checked before replaying any screening results.
+    supplied = normalize_outline(read_json(outline_file)) if outline_file else None
     older = read_previous(previous) if previous else None
     catalog = load_catalog(list(runs))
     if outline_file:
-        raw = read_json(outline_file)
-    elif older:
-        raw = older.outline
+        outline = supplied
     else:
-        raw = initial_outline(catalog, title, terms)
-    outline = normalize_outline(raw)
+        raw = older.outline if older else initial_outline(catalog, title, terms)
+        outline = normalize_outline(raw)
     items = assign(outline, catalog)
     leads = find_leads(items, catalog)
     plans = recovery_plans(items, outline["sources"])
