@@ -60,7 +60,27 @@ class SavedJsonSizeTests(unittest.TestCase):
         target = self.root / "target"
         with patch.object(synthesis, "MAX_SYNTHESIS_JSON_BYTES", 1400), \
                 patch.object(synthesis_draft, "read_json", lambda path: read_json(path, 1400)):
-            with self.assertRaisesRegex(ValueError, "synthesis_manifest.json .*读取上限"):
+            with self.assertRaisesRegex(ValueError, "synthesis_manifest.json .*读取上限") as exc:
                 synthesis.prepare(target, title="验证")
+        self.assertIn("生成的版本记录", str(exc.exception))
+        self.assertIn("1400 字节", str(exc.exception))
         self.assertFalse(target.exists())
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_case_folding_can_make_a_readable_outline_too_large_to_save(self):
+        spec = synthesis.normalize_outline({"schema_version": 1, "title": "模型",
+                                            "points": [{"id": "q", "section": "方法", "question": "结果"}]})
+        spec["points"][0]["terms"] = ["İa"]
+        original = json.dumps(spec, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        path = self.root / "edited.json"
+        path.write_bytes(original)
+        limit = len(original)
+        self.assertEqual(read_json(path, limit), spec)
+        target = self.root / "target"
+        with patch.object(synthesis, "MAX_SYNTHESIS_JSON_BYTES", limit), \
+                patch.object(synthesis_draft, "read_json", lambda file: read_json(file, limit)):
+            message = rf"outline\.json 规范化后的大纲超出读取上限.*{limit + 1} 字节.*{limit} 字节"
+            with self.assertRaisesRegex(ValueError, message):
+                synthesis.prepare(target, outline_file=path)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [path])
