@@ -235,10 +235,15 @@ def _check_screen_count(manifest: dict, size: int | None, *, retained: bool) -> 
 
 def recheck_retained_copy(folder: Path, manifest: dict, checksum: str, count: int) -> None:
     """Re-read an exact copy of previously validated candidate rows before reusing their signatures."""
-    _, actual = _checked_screen_file(folder, manifest, retained=True)
+    recheck_screen_copy(folder, manifest, checksum, count, retained=True)
+
+
+def recheck_screen_copy(folder: Path, manifest: dict, checksum: str, count: int, *, retained: bool) -> None:
+    """Bind previously validated content to the bytes and count of this particular file."""
+    _, actual = _checked_screen_file(folder, manifest, retained=retained)
     if actual != checksum:
         raise ValueError("筛选记录超出大小限制或与运行清单不一致")
-    _check_screen_count(manifest, count, retained=True)
+    _check_screen_count(manifest, count, retained=retained)
 
 
 def checked_screen_rows(folder: Path, manifest: dict, *, retained: bool = False) -> list[dict]:

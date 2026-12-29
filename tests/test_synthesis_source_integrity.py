@@ -81,6 +81,137 @@ class SourceIntegrityTests(unittest.TestCase):
                 self.assertEqual([(c.runs, c.caution) for c in catalog.claims.values()], [([1, 2], "")] * 2)
                 self.assertEqual(sign.call_count, sum(unique.values()) * n)
 
+    def test_only_verified_records_supply_eligible_cards_to_the_review_queue(self):
+        folder = self.history("cards")
+        sample, = read(folder / "all_screened_records.json")
+        abstract = dict(source_kind="verified_abstract", eligible=True)
+        pdf = dict(source_kind="pdf_results", eligible=True)
+        rows = [
+            dict(sample, evidence=[pdf]),
+            dict(sample, identity_status="verified", evidence=[pdf, abstract]),
+            dict(sample, identity_status="verified", evidence=[dict(pdf, eligible=False), abstract]),
+            dict(sample, evidence=[pdf, abstract]),
+            dict(sample, identity_status="verified", evidence=[]),
+        ]
+        manifest = read(folder / "run_manifest.json")
+        for name in ("literature_records.json", "all_screened_records.json"):
+            manifest["record_files_sha256"][name] = checksum(save(folder / name, rows))
+        manifest["counts"].update(deduplicated=len(rows), retained=len(rows))
+        save(folder / "run_manifest.json", manifest)
+        with patch.object(synthesis_sources, "_step", wraps=synthesis_sources._step) as step:
+            catalog = load_catalog([folder])
+        self.assertEqual([lead.step for lead in catalog.leads],
+                         ["verify", "review_pdf", "review_abstract", "verify", "no_evidence"])
+        self.assertEqual([dict(call.args[2]) for call in step.call_args_list],
+                         [{}, {"pdf_results": 1, "verified_abstract": 1}, {"verified_abstract": 1}, {}, {}])
+        self.assertFalse(catalog.claims)
+
+    def test_pending_screen_copies_keep_each_run_and_validate_both_files(self):
+        first = self.history("first", source_notices=[
+            dict(source="crossref", relation="update-to", type="retraction", doi=DOI)
+        ])
+        second = shutil.copytree(first, self.root / "second")
+        third = shutil.copytree(first, self.root / "third")
+        manifest = read(second / "run_manifest.json")
+        manifest["input"] = {"status": "partial"}
+        save(second / "run_manifest.json", manifest)
+        copies = [first, second, third]
+        for details in (True, False):
+            with (self.subTest(details=details),
+                  patch.object(outputs, "read_bounded", wraps=outputs.read_bounded) as check,
+                  patch.object(outputs, "loads", wraps=outputs.loads) as decode):
+                catalog = load_catalog(copies, reading_details=details)
+                files = ("literature_records.json", "all_screened_records.json")
+                expected = [run / f for run in copies for f in files]
+                self.assertEqual([call.args[0] for call in check.call_args_list], expected)
+                decoded = [call.args[0] for call in decode.call_args_list]
+                self.assertEqual(decoded, [p.read_bytes() for p in expected[:2]])
+                self.assertEqual(catalog.partial_runs, {2})
+                self.assertEqual([(p.run, p.number, p.candidate) for p in catalog.leads],
+                                 [(1, 1, None), (2, 1, None), (3, 1, None)])
+                self.assertEqual(catalog.leads[0].title, "Synthetic paper" if details else "")
+                self.assertEqual(len({id(p) for p in catalog.leads}), 3)
+        self.assert_held(*copies)
+
+    def test_pending_screen_requires_current_total_bytes_and_strict_count(self):
+        first = self.history("one")
+        second = shutil.copytree(first, self.root / "two")
+        path = second / "all_screened_records.json"
+        other = second / "run_manifest.json"
+        for count in (True, 0, 1.0):
+            manifest = read(first / other.name)
+            manifest["counts"]["deduplicated"] = count
+            save(other, manifest)
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "第 2 批.*条数"):
+                load_catalog([first, second])
+        shutil.copyfile(first / other.name, other)
+        original = path.read_bytes()
+        changed = original.replace(b"Synthetic paper", b"Synthetic Paper")
+        self.assertNotEqual(original, changed)
+        self.assertEqual(len(original), len(changed))
+        path.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "第 2 批.*清单不一致"):
+            load_catalog([first, second])
+
+    def test_pending_screen_cannot_be_reused_for_a_different_topic(self):
+        from litsearch.topics import keyword_topic
+
+        first = self.history("one")
+        second = shutil.copytree(first, self.root / "two")
+        manifest = read(second / "run_manifest.json")
+        topic = keyword_topic(["independent validation"])
+        manifest.update(topic_hash=topic.fingerprint, topic=topic.to_dict())
+        save(second / "topic_snapshot.json", manifest["topic"])
+        save(second / "run_manifest.json", manifest)
+        with self.assertRaisesRegex(ValueError, "第 2 批.*总表第 1 条.*课题不同"):
+            load_catalog([first, second])
+
+    def test_repeated_quantity_holds_still_report_both_batches(self):
+        first = self.history("questionable", doi=DOI, review_status="blocked_quantity")
+        second = shutil.copytree(first, self.root / "also-questionable")
+        for files, label in (([self.source, first, second], "第 2、3 批"),
+                             ([first, second, self.source], "第 1、2 批")):
+            catalog = load_catalog(files)
+            self.assertEqual(len(catalog.claims), 2)
+            for claim in catalog.claims.values():
+                self.assertIn(label, claim.caution)
+                self.assertIn("review_claim_checks.csv", claim.caution)
+
+    def test_verified_rows_and_changed_candidate_lists_replay_the_full_screen(self):
+        first = self.history("verified", identity_status="verified")
+        second = shutil.copytree(first, self.root / "verified-again")
+        with patch.object(outputs, "loads", wraps=outputs.loads) as decode:
+            load_catalog([first, second])
+            body = (first / "all_screened_records.json").read_bytes()
+            self.assertEqual(sum(call.args[0] == body for call in decode.call_args_list), 2)
+        unverified = self.history("unverified")
+        changed = shutil.copytree(unverified, self.root / "now-retained")
+        name = "literature_records.json"
+        shutil.copyfile(changed / "all_screened_records.json", changed / name)
+        manifest = read(changed / "run_manifest.json")
+        manifest["counts"]["retained"] = 1
+        manifest["record_files_sha256"][name] = checksum(changed / name)
+        save(changed / "run_manifest.json", manifest)
+        for order, expected in (([unverified, changed], [None, 1]), ([changed, unverified], [1, None])):
+            self.assertEqual([lead.candidate for lead in load_catalog(order).leads], expected)
+
+    def test_intervening_notice_reaches_both_copies_of_pending_leads(self):
+        first = self.history("one", doi=DOI)
+        later = shutil.copytree(first, self.root / "two")
+        notice = self.history("warning", source_notices=[
+            dict(source="crossref", relation="update-to", type="retraction", doi=DOI)
+        ])
+        body = (first / "all_screened_records.json").read_bytes()
+        for runs in ([first, notice, later], [later, notice, first]):
+            with self.subTest(first=runs[0].name):
+                with patch.object(outputs, "loads", wraps=outputs.loads) as decode:
+                    catalog = load_catalog(runs)
+                    self.assertEqual(sum(call.args[0] == body for call in decode.call_args_list), 1)
+                left, _, right = catalog.leads
+                self.assertEqual((left.run, right.run), (1, 3))
+                self.assertEqual(left.caution, right.caution)
+                self.assertIn("更新通知", right.caution)
+
     def test_repeated_candidates_require_the_current_bytes_and_integer_count(self):
         first = self.history("one")
         name = "literature_records.json"

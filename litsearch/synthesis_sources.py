@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .article_ids import valid_pmid
@@ -16,6 +16,7 @@ from .evidence import (EVIDENCE_EXTRACTOR_VERSION, _reference_fields, apply_revi
                        bound_review_reference, text_hash)
 from .jsonio import MAX_INPUT_JSON_BYTES, loads, read_bounded
 from .models import SOURCE_QUARANTINE, Record
+from .outputs import recheck_screen_copy
 from .reading_groups import _RowSignatures, _signed_rows
 from .review_queue import _step
 from .topics import Topic, _parse_topic
@@ -129,6 +130,8 @@ class _SourceChecks:
 
     blocked: set[str] = field(default_factory=set)
     signatures: _RowSignatures = field(default_factory=_RowSignatures)
+    # (topic, retained file, full screen) -> lead range and retained count, in one catalog only.
+    pending_screens: dict[tuple[str, str, str], tuple[int, int, int]] = field(default_factory=dict, init=False)
     aliases: dict[str, str] = field(default_factory=dict)
     separate_reviews: list[_SingleIdReview] = field(default_factory=list)
     quantity_runs: dict[str, set[int]] = field(default_factory=dict)
@@ -267,6 +270,30 @@ def _copy_key(row: Record, signature: bytes | None) -> tuple[bytes, str] | None:
     return signature, digest([reference, original, row.abstract, row.verified_abstract, row.pmcid])
 
 
+def _pending_key(manifest: dict) -> tuple[str, str, str] | None:
+    hashes = manifest.get("record_files_sha256")
+    if isinstance(hashes, dict):
+        retained = hashes.get("literature_records.json")
+        screened = hashes.get("all_screened_records.json")
+        if isinstance(retained, str) and isinstance(screened, str):
+            return manifest["topic_hash"], retained, screened
+    return None
+
+
+def _copy_pending_leads(folder: Path, manifest: dict, catalog: Catalog, checks: _SourceChecks,
+                        key: tuple[str, str, str], n: int) -> bool:
+    """Use previously verified positions, never another run's approvals or metadata."""
+    if key not in checks.pending_screens:
+        return False
+    start, stop, kept = checks.pending_screens[key]
+    _, retained, screened = key
+    recheck_screen_copy(folder, manifest, retained, kept, retained=True)
+    recheck_screen_copy(folder, manifest, screened, stop - start, retained=False)
+    # Each batch needs its own pointers. Cautions are added after reading all runs.
+    catalog.leads.extend(replace(catalog.leads[i], run=n) for i in range(start, stop))
+    return True
+
+
 def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *,
               multiple: bool, reading_details: bool) -> list[dict]:
     manifest = read_json(folder / "run_manifest.json")
@@ -300,9 +327,20 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *,
     # Capture next steps before replay resets the in-memory review status.
     rows = []
     reuse = checks.signatures if multiple else None
-    for number, candidate, row, signature in _signed_rows(folder, manifest, reuse=reuse):
-        cards = Counter(c.get("source_kind") for c in row.evidence
-                        if c.get("eligible") is True and row.identity_status == "verified")
+    start = len(catalog.leads)
+    key = _pending_key(manifest) if multiple and not items else None
+    copied = key is not None and _copy_pending_leads(folder, manifest, catalog, checks, key, n)
+    screen = () if copied else _signed_rows(folder, manifest, reuse=reuse)
+    no_cards = Counter()
+    for number, candidate, row, signature in screen:
+        # These pending rows can only add to the shared blocked set. A verified
+        # identity or a review can introduce aliases or batch-specific holds.
+        verified = row.identity_status == "verified"
+        if verified or row.review_status != "pending":
+            key = None
+        cards = no_cards
+        if verified:
+            cards = Counter(c.get("source_kind") for c in row.evidence if c.get("eligible") is True)
         step = _step(row, candidate is not None, cards)
         if row.relevance_score <= 0 and has_retraction_label(row):
             step = "retraction_label"
@@ -319,6 +357,9 @@ def _read_run(folder: Path, n: int, catalog: Catalog, checks: _SourceChecks, *,
         if items or row.review_status == "approved":
             rows.append(row)
     _check_approvals(rows, items, topic, batch=n)
+    if (key is not None and not copied and len(checks.pending_screens) < 128
+            and len(catalog.leads) - start == counts["deduplicated"] > 0):
+        checks.pending_screens[key] = (start, len(catalog.leads), counts["retained"])
     info = {"topic": topic.name, "topic_hash": topic.fingerprint, "status": manifest["status"],
             "approved": len(items), "review_sha256": checksum,
             "screened_sha256": manifest["record_files_sha256"]["all_screened_records.json"],
