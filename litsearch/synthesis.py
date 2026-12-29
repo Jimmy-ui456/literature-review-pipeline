@@ -17,11 +17,16 @@ from .synthesis_plan import (LEAD_COLUMNS, LEAD_GROUPS, assign, find_leads, init
                              recovery_plans)
 from .synthesis_report import write_report, write_tables
 from .synthesis_repeats import write_check_index
-from .synthesis_sources import digest, load_catalog, read_json
+from .synthesis_sources import MAX_SYNTHESIS_JSON_BYTES, digest, load_catalog, read_json
 
 
 def _save(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    # Measure the actual UTF-8 bytes including native newlines. Omit formatting
+    # only when it prevents reopening. read_previous still enforces the limit.
+    if path.stat().st_size > MAX_SYNTHESIS_JSON_BYTES:
+        path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+                        encoding="utf-8")
 
 
 def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None = None,
