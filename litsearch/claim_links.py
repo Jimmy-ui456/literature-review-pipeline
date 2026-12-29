@@ -520,7 +520,8 @@ class _SourceHints(NamedTuple):
 def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
     """Index only the cited identifiers, without promoting a lead to a claim."""
     batches_by_step = {step: defaultdict(set) for step in (
-        "recheck_quantity", "metadata_conflict", "verify", "document_type", *_PUBLICATION_HINTS)}
+        "recheck_quantity", "metadata_conflict", "verify", "document_type",
+        "review_pdf", "review_abstract", *_PUBLICATION_HINTS)}
     if not any(lead.step in batches_by_step for lead in catalog.leads):
         return _SourceHints({}, {}, {})
     # _Index.inspect sorts each reference (DOI first). Index the few cited
@@ -543,7 +544,12 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
     for lead in catalog.leads:
         # Match the record's own identifiers, never those of an article mentioned by a notice.
         batches = batches_by_step.get(lead.step)
-        if batches is None or (lead.step == "verify" and lead.caution):
+        if batches is None:
+            continue
+        # The original queue can still list a card that another batch put on hold.
+        if lead.caution and lead.step in ("verify", "review_pdf", "review_abstract"):
+            continue
+        if lead.candidate is None and lead.step in ("review_pdf", "review_abstract"):
             continue
         if ids := by_doi.get(lead.doi):
             batches[ids].add(lead.run)
@@ -595,10 +601,29 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
                 f"若有 review_queue.csv，请在同一行整格匹配所引编号，{advice}")
 
     publication = {ids: publication_hint(ids) for ids in signals.keys() | type_batches.keys()}
-    for ids, runs in batches_by_step["verify"].items():
+
+    def verify_notice(runs: set[int]) -> str:
+        return f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
+
+    pending = batches_by_step["verify"]
+    pdf = batches_by_step["review_pdf"]
+    abstracts = batches_by_step["review_abstract"]
+    # Resolve holds first. A card and a pending identity check may point to different batches.
+    for ids in chain(pdf, abstracts):
+        if ids in hints or ids in conflict_hints or ids in publication:
+            continue
+        notice = verify_notice(pending[ids]) if ids in pending else ""
+        if runs := pdf.get(ids):
+            notice += f"第 {numbers(runs)} 批建议核对正文。"
+        if runs := abstracts.get(ids):
+            notice += f"第 {numbers(runs)} 批建议核对摘要，未核全文。"
+        hints[ids] = (f"{notice}同号只供查找，证据卡仍待人工审核，不能据此引用。"
+                      f"若有 review_queue.csv，请按正文所引 {_cited_labels(ids)} 在同一行整格匹配，查看“下一步”。"
+                      "在建议核对的批次，用该行的完整 record_hash 查 evidence_cards.json（如有），对照 record_key、题名和原文。")
+    for ids, runs in pending.items():
         if ids not in hints and ids not in conflict_hints and ids not in publication:
-            hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
-                          f"若有 review_queue.csv，请在同一行核对 {_cited_labels(ids)}。编号须整格匹配，再看“下一步”。")
+            hints[ids] = (f"{verify_notice(runs)}若有 review_queue.csv，请在同一行核对 {_cited_labels(ids)}。"
+                          "编号须整格匹配，再看“下一步”。")
     return _SourceHints(hints, conflict_hints, publication)
 
 
