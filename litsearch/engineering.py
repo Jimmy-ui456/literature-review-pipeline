@@ -15,6 +15,7 @@ from collections import Counter
 from dataclasses import fields
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -22,7 +23,7 @@ from zipfile import BadZipFile, ZipFile
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, DOI_RE, NUMERIC_GROUPS, REFERENCE_LABEL, URL_RE,
                                bibliography_dois, bibliography_heading, bracket_matches, markdown_citation_mask,
-                               markdown_content, rendered_numbers, word_text)
+                               markdown_comment_views, markdown_content, rendered_numbers, word_text)
 from .claim_checks import ISSUE_TEXT, check_quantities, snapshot_contains_quote
 from .core import doi_url, norm_doi, norm_title, title_key
 from .jsonio import loads, read_bounded
@@ -236,6 +237,14 @@ def split_document(
     return body, refs, errors
 
 
+def reference_comparisons(paragraphs: list[str], refs: dict[str, str], views: dict[int, str]) -> dict[str, str]:
+    """Only the original input can define an entry or establish its numbering."""
+    if not refs or not views:
+        return {}
+    _, visible, _ = split_document([views.get(i, line) for i, line in enumerate(paragraphs)])
+    return {n: visible.get(n, "") for n, text in refs.items() if text != visible.get(n, "")}
+
+
 def _citations(text: str, errors: list[str] | None = None, paragraph: int = 0, *, markdown: bool = False) -> set[str]:
     ids: set[str] = set()
     mask = markdown_citation_mask(text) if markdown else b""
@@ -275,14 +284,14 @@ def _quote_replays(quote: str, content: str, normalize: Callable[[str], str] = n
     return snapshot_contains_quote(source, norm_title(quote))
 
 
-def _reference_matches(refs: dict[str, str], sources: list[dict]):
-    """Resolve each entry once, retaining all matches in catalog order."""
+def _reference_matches(refs: dict[str, str], sources: list[dict], comparisons: dict[str, str]):
+    """Resolve both views of each entry against a single index in catalog order."""
     if not refs:
         return
     by_doi: dict[str, list[int]] = {}
     # A large catalog can have many more URLs than the draft uses.
-    urls = {n: {canonical_url(x) for x in links}
-            for n, entry in refs.items() if (links := URL_RE.findall(entry))}
+    urls = {entry: {canonical_url(x) for x in links}
+            for entry in chain(refs.values(), comparisons.values()) if (links := URL_RE.findall(entry))}
     wanted = {u for group in urls.values() for u in group}
     by_url: dict[str, list[int]] = {}
     for i, source in enumerate(sources):
@@ -292,7 +301,8 @@ def _reference_matches(refs: dict[str, str], sources: list[dict]):
             # Many anchors on the same page still represent a single URL.
             for url in wanted.intersection(canonical_url(u) for u in source["urls"]):
                 by_url.setdefault(url, []).append(i)
-    for n, entry in refs.items():
+
+    def resolve(entry: str):
         tokens = [bibliography_dois(x, by_doi) for x in BIBLIOGRAPHY_TOKEN.findall(entry)]
         ambiguous = any(len(ids) > 1 for ids in tokens)
         dois = {doi for ids in tokens for doi in ids if doi} if not ambiguous else set()
@@ -301,9 +311,24 @@ def _reference_matches(refs: dict[str, str], sources: list[dict]):
         if not ambiguous:
             for doi in dois:
                 indices.update(by_doi.get(doi, ()))
-            for url in urls.get(n, ()):
+            for url in urls.get(entry, ()):
                 indices.update(by_url.get(url, ()))
-        yield n, entry, dois, ambiguous, [sources[i] for i in sorted(indices)]
+        return dois, ambiguous, [sources[i] for i in sorted(indices)]
+
+    for n, entry in refs.items():
+        dois, ambiguous, matched = resolve(entry)
+        visible_ids = None
+        if n in comparisons and matched:
+            _, _, visible = resolve(comparisons[n])
+            visible_ids = {s["id"] for s in visible}
+        yield n, entry, dois, ambiguous, matched, visible_ids
+
+
+def _journal_named(source: dict, entry: str) -> bool:
+    # Only explicit journal aliases from the catalog are allowed.
+    key = title_key(entry)
+    return title_key(source["journal"]) in key or any(
+        title_key(alias) in key for alias in source.get("journal_aliases", []))
 
 
 def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path: Path | None = None) -> dict:
@@ -317,6 +342,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     if markdown:
         paragraphs, unclosed = markdown_content(paragraphs, skipped=skipped if claims_path else None)
     body, refs, hard = split_document(paragraphs)
+    comparisons = reference_comparisons(paragraphs, refs, markdown_comment_views(paragraphs)) if markdown else {}
     del paragraphs
     if unclosed:
         hard.append("unclosed_markdown_fence")
@@ -325,7 +351,7 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
     hard.extend("undefined_citation:" + n for n in sorted(used - refs.keys(), key=int))
     references, map_ids = [], {}
     identity_groups: dict[str, list[str]] = {}
-    for n, entry, dois, ambiguous, matched in _reference_matches(refs, sources):
+    for n, entry, dois, ambiguous, matched, visible_ids in _reference_matches(refs, sources, comparisons):
         # A publisher path and an exact catalog URL may point to different
         # records. Keep both for diagnostics, but do not cite either by guess.
         catalog_dois = {norm_doi(s["doi"]) for s in matched if s.get("doi")}
@@ -342,14 +368,15 @@ def audit_report(document: Path, catalog_path: Path, protocol: dict, claims_path
             hard.append("reference_" + n + ":conflicting_source_identifiers")
         elif not matched:
             notes.append("catalog_match_missing")
+        elif visible_ids is not None and not map_ids[n] <= visible_ids:
+            map_ids[n].intersection_update(visible_ids)
+            notes.append("markdown_reference_comment")
+            hard.append("reference_" + n + ":markdown_reference_comment")
         for s in matched:
-            if s.get("journal") and title_key(s["journal"]) not in title_key(entry):
-                # A known journal alias can be explicit in the catalog. No fuzzy
-                # guess turns Micromachines into ACS Omega or Nanomaterials.
-                aliases = s.get("journal_aliases", [])
-                if not any(title_key(x) in title_key(entry) for x in aliases):
-                    notes.append("journal_missing_or_conflicting:" + s["journal"])
-                    hard.append("reference_" + n + ":journal_missing_or_conflicting")
+            if s.get("journal") and (not _journal_named(s, entry)
+                                     or (n in comparisons and not _journal_named(s, comparisons[n]))):
+                notes.append("journal_missing_or_conflicting:" + s["journal"])
+                hard.append("reference_" + n + ":journal_missing_or_conflicting")
             if s["access_level"] in {"bibliographic", "unconfirmed"}:
                 notes.append("limited_to_" + s["access_level"])
         # One entry may supply a DOI and its duplicate only a publisher URL.
