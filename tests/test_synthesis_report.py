@@ -41,6 +41,59 @@ class ReportTests(unittest.TestCase):
                     self.assertIn(card["id"], text)
                     self.assertIn(card["quote"], text)
 
+    def test_shared_claim_links_target_the_same_question_and_keep_sentence_order(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            run = fixture(root / "source")
+            claims = load_catalog([run]).claims
+            first, second = claims
+            plan = outline(first, second)
+            plan["points"][0].update(id="part-A", claims=[first, second])
+            plan["points"][1]["id"] = "part-a"
+            start = root / "start"
+            prepare(start, runs=(run,), outline_file=save(root / "plan.json", plan))
+            upper, lower = (start / "draft.txt").read_text(encoding="utf-8").strip().split("\n\n")
+            draft = root / "edited.txt"
+            line = f"合成测试同时报告了验证设计和读数。 [@{second}, @{first}]"
+            draft.write_text("\n".join([upper.splitlines()[0], line, "", lower]), encoding="utf-8")
+            out = root / "next"
+            prepare(out, runs=(run,), previous=start, draft=draft)
+            page = (out / "index.html").read_text(encoding="utf-8")
+            for point, refs in (("part-A", [second, first]), ("part-a", [second])):
+                section = page.split(f'<article id="q-{point}">', 1)[1].split("</article>", 1)[0]
+                sentence = section.split("<ol>", 1)[1].split("</ol>", 1)[0]
+                links = [part.split('"', 1)[0] for part in sentence.split('href="#')[1:]]
+                self.assertEqual(links, [f"ref-{point}-{uid}" for uid in refs])
+                for uid in refs:
+                    target = f'id="ref-{point}-{uid}"'
+                    self.assertEqual(page.count(target), 1)
+                    quotation = section.split(target, 1)[1].split("</details>", 1)[0]
+                    self.assertIn(f">{uid}</code>", quotation)
+                    for card in claims[uid].data["evidence"]:
+                        self.assertIn(card["quote"], quotation)
+                        self.assertIn(card["id"], quotation)
+
+    def test_unknown_and_unlinked_claims_do_not_gain_links_to_other_sections(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            run = fixture(root / "source")
+            first, second = load_catalog([run]).claims
+            start, out = root / "start", root / "out"
+            prepare(start, runs=(run,), outline_file=save(root / "plan.json", outline(first, second)))
+            lines = (start / "draft.txt").read_text(encoding="utf-8").splitlines()
+            lines[1] = f"这句话未引用本问题的依据。 [@{second}, @{'0' * 24}]"
+            draft = root / "edited.txt"
+            draft.write_text("\n".join(lines), encoding="utf-8")
+            result = prepare(out, runs=(run,), previous=start, draft=draft)
+            self.assertEqual(result["exported_points"], 1)
+            page = (out / "index.html").read_text(encoding="utf-8")
+            design = page.split('<article id="q-design">', 1)[1].split("</article>", 1)[0]
+            self.assertNotIn('href="#ref-', design)
+            self.assertIn("未关联到本问题", design)
+            self.assertIn("不是当前已审论点", design)
+            self.assertIn(f'href="#ref-results-{second}"', page)
+            self.assertNotIn(f'id="ref-design-{second}"', page)
+
     def test_filtered_preview_never_assigns_a_hidden_cards_locator_to_a_visible_quote(self):
         with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
             catalog = load_catalog([fixture(Path(tmp) / "source")])
