@@ -479,11 +479,15 @@ def audit(document: Path, catalog: Catalog) -> dict:
             "sentences": rows}
 
 
-def _unapproved_ids(row: dict) -> tuple[str, ...]:
+def _hint_ids(row: dict) -> tuple[str, ...]:
     """Only trust a single, well-formed reference for queue navigation."""
-    if ("unapproved_source" in row["issues"] and len(row["markers"]) == len(row["sources"]) == 1
-            and set(row["issues"]) <= {"unapproved_source", "source_mismatch",
-                                       "ambiguous_claim", "withheld_source"}):
+    if len(row["markers"]) != 1 or len(row["sources"]) != 1:
+        return ()
+    issues = row["issues"]
+    if issues == ["withheld_source"]:
+        return tuple(row["sources"][0])
+    if ("unapproved_source" in issues and set(issues) <= {
+            "unapproved_source", "source_mismatch", "ambiguous_claim", "withheld_source"}):
         return tuple(row["sources"][0])
     return ()
 
@@ -500,15 +504,20 @@ def _cited_labels(ids: tuple[str, ...]) -> str:
                      else "PMID" + _lookup_value(key[5:]) for key in ids)
 
 
-def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ...], str]:
+class _SourceHints(NamedTuple):
+    unapproved: dict[tuple[str, ...], str]
+    conflicts: dict[tuple[str, ...], str]
+
+
+def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
     """Index only the cited identifiers, without promoting a lead to a claim."""
-    if not any(lead.step in ("recheck_quantity", "verify") for lead in catalog.leads):
-        return {}
+    if not any(lead.step in ("recheck_quantity", "metadata_conflict", "verify") for lead in catalog.leads):
+        return _SourceHints({}, {})
     # _Index.inspect sorts each reference (DOI first). Index the few cited
     # keys once so a large review queue can be scanned without reformatting it.
     by_doi, by_pmid, pairs = {}, {}, {}
     for row in sentences:
-        if not (ids := _unapproved_ids(row)):
+        if not (ids := _hint_ids(row)):
             continue
         if len(ids) == 2:
             doi, pmid = ids
@@ -518,13 +527,15 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
         else:
             by_pmid[ids[0].removeprefix("pmid:")] = ids
 
-    held, pending = defaultdict(set), defaultdict(set)
+    held, conflicts, pending = defaultdict(set), defaultdict(set), defaultdict(set)
     # The checks table uses a DOI-first record_key and has no separate PMID column.
     # Only the held row itself can supply a DOI for a PMID-only citation.
     held_dois: dict[tuple[str, ...], str | None] = {}
     for lead in catalog.leads:
         if lead.step == "recheck_quantity":
             batches = held
+        elif lead.step == "metadata_conflict":
+            batches = conflicts
         elif lead.step == "verify" and not lead.caution:
             batches = pending
         else:
@@ -552,27 +563,36 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> dict[tuple[str, ..
             return f"请在 review_claim_checks.csv 的 record_key 列查找{value}。按整格匹配，逐条核对原句。"
         return "请先在复核清单核对完整的 record_key，再查 review_claim_checks.csv。"
 
-    # Always show the more specific quantity hold when both queues match.
+    # Point to the rows that caused each warning, never to a pending copy with a propagated caution.
     hints = {ids: (f"第 {numbers(runs)} 批中，所引 {_cited_labels(ids)} 对应的记录因数值或归属存疑暂缓使用。"
                    f"{check_location(ids)}")
              for ids, runs in held.items()}
+    conflict_hints = {
+        ids: (f"第 {numbers(runs)} 批中，与所引 {_cited_labels(ids)} 同号的记录有书目冲突。核清前请勿引用。"
+              "若有 identity_audit.csv，请在同一行整格匹配所引编号，逐条核对题名和标识符。")
+        for ids, runs in conflicts.items()
+    }
     for ids, runs in pending.items():
-        if ids not in hints:
+        if ids not in hints and ids not in conflict_hints:
             hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
                           f"若有 review_queue.csv，请在同一行核对 {_cited_labels(ids)}。编号须整格匹配，再看“下一步”。")
-    return hints
+    return _SourceHints(hints, conflict_hints)
 
 
 def _rows(report, catalog):
     sources = None
     for row in report["sentences"]:
-        notice = ""
-        if ids := _unapproved_ids(row):
+        notice = conflict = ""
+        if ids := _hint_ids(row):
             if sources is None:
                 sources = _source_hints(catalog, report["sentences"])
-            notice = sources.get(ids, "")
+            conflict = sources.conflicts.get(ids, "")
+            if "unapproved_source" in row["issues"]:
+                notice = sources.unapproved.get(ids, "") + conflict
         hints = [k for k in row["issues"] if k != "unapproved_source"] if notice else row["issues"]
         if row["candidate_ids"] and "source_mismatch" in row["issues"]:
+            if conflict:
+                notice += "书目冲突提示针对正文所引编号。"
             notice += "本行的文献信息和审核批次来自候选文献。"
         base = {"paragraph": row["paragraph"], "sentence": row["sentence"], "status": row["status"],
                 "引用": " ".join(row["markers"]), "正文": row["text"], "issues": " | ".join(row["issues"]),
@@ -588,6 +608,9 @@ def _rows(report, catalog):
                 if "source_mismatch" in row["issues"]:
                     reasons.append("以下提示针对候选文献")
                 hint = notice + "。".join([*reasons, claim.caution])
+                # A withheld exact match already lists its own holds, including numerical checks.
+                if conflict and row["issues"] == ["withheld_source"]:
+                    hint += "。" + conflict
             shown = len(row["candidate_ids"])
             if row["candidate_count"] > shown:
                 if hint and not hint.endswith("。"):
