@@ -171,6 +171,24 @@ def markdown_literal_spans(text: str) -> Iterator[tuple[int, int]]:
             pending = start, width
 
 
+def markdown_comment_views(lines: list[str]) -> dict[int, str]:
+    """Build a second view of only lines with genuine single-line HTML comments."""
+    views = {}
+    for index, line in enumerate(lines):
+        if "<!--" not in line:
+            continue
+        parts, cursor = [], 0
+        for start, end in markdown_literal_spans(line):
+            if line.startswith("<!--", start):
+                # Preserve the boundary. A space could complete a preceding DOI
+                # or turn a following [1] into a new bibliography label.
+                parts.extend((line[cursor:start], "<>"))
+                cursor = end
+        if cursor:
+            views[index] = "".join(parts) + line[cursor:]
+    return views
+
+
 def markdown_citation_mask(text: str, *, numeric_links: dict[int, int] | None = None,
                            literals: Iterable[tuple[int, int]] | None = None) -> bytes:
     """Exclude inline code and link labels without changing the paragraph or its coordinates."""

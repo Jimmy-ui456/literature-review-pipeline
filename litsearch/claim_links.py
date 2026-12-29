@@ -13,11 +13,11 @@ from tempfile import TemporaryDirectory
 from typing import NamedTuple
 
 from .citation_numbers import (BIBLIOGRAPHY_TOKEN, BRACKETS, bibliography_doi_forms, bibliography_dois, bracket_matches,
-                               markdown_citation_mask, markdown_content, markdown_literal_spans,
+                               markdown_citation_mask, markdown_comment_views, markdown_content, markdown_literal_spans,
                                rendered_numbers, word_citation_types)
 from .claim_checks import ISSUE_TEXT, _check_quantities
 from .core import norm_doi
-from .engineering import NS, _document_input, digest, split_document, text_digest
+from .engineering import NS, _document_input, digest, reference_comparisons, split_document, text_digest
 from .outputs import _write_csv
 from .quantities import QuantitySignal, Reading, classify_quantity_signal, readings
 from .synthesis_sources import Catalog, load_catalog
@@ -34,6 +34,7 @@ _HINTS = {
     "invalid_citation_group": "编号组合无效，未采用部分编号",
     "undefined_citation": "参考文献表中缺少此编号",
     "identifier_missing": "请补充可核对的 DOI 或 PMID",
+    "markdown_reference_comment": "书目中的 HTML 注释影响论文编号，候选结论仅供比对，请核对可见的 DOI 或 PMID 后重查",
     "invalid_pmid": "文末 PMID 不完整或含有其他字符，请核实整条书目",
     "ambiguous_reference": "同一编号存在多个来源或同一来源重复编号",
     "unapproved_source": "所引来源未在当前已审核材料中找到",
@@ -70,8 +71,12 @@ def _display_spans(raw: str, leading: int):
 
 def _markdown_lines(
         lines: list[str], *, originals: dict[int, tuple[str, int]] | None = None,
+        comment_views: dict[int, str] | None = None,
 ) -> tuple[list[str], bool]:
     kept, unclosed = markdown_content(lines)
+    if comment_views is not None:
+        # Determine the markup before decoding literal escapes and entities.
+        comment_views.update((i, _markdown_display(line)) for i, line in markdown_comment_views(kept).items())
     decoded = [_markdown_display(line) for line in kept]
     if originals is not None:
         # The same displayed text can have different markup. Keep only affected
@@ -119,6 +124,7 @@ class _Reference(NamedTuple):
     identifiers: set[str]
     invalid_pmid: bool
     from_field: bool = False
+    visible_ids: set[str] | None = None
 
 
 def _include_lead_dois(known: set[str], catalog: Catalog, refs: dict[str, str],
@@ -187,6 +193,12 @@ def _citations(sentence: str, references: dict[str, _Reference], duplicate: set[
                 else:
                     if references[n].from_field:
                         issues.append("word_fields_uncertain")
+                    # Keep mixed identifiers for conflict checks, but a hidden
+                    # identifier alone must not nominate a source.
+                    if references[n].visible_ids is not None:
+                        issues.append("markdown_reference_comment")
+                        if not references[n].visible_ids:
+                            continue
                     cited.append(references[n].identifiers)
         else:
             keys = _inline_keys(display)
@@ -233,6 +245,15 @@ class _Index:
                 self.by_source["doi:" + doi].add(uid)
             if pmid := claim.paper["pmid"]:
                 self.by_source["pmid:" + pmid].add(uid)
+
+    def redundant_identifier(self, original: _Reference, visible: _Reference) -> bool:
+        """An extra name is harmless only when it cannot narrow the reviewed claims."""
+        if (visible.invalid_pmid or len(original.identifiers) != 2 or len(visible.identifiers) != 1
+                or not visible.identifiers < original.identifiers):
+            return False
+        doi, pmid = sorted(original.identifiers)
+        return (doi.startswith("doi:") and pmid.startswith("pmid:") and doi in self.by_source
+                and self.by_source[doi] == self.by_source.get(pmid))
 
     def _parse(self, text: str) -> list[Reading]:
         if len(text) > 2048:
@@ -400,9 +421,10 @@ def audit(document: Path, catalog: Catalog) -> dict:
     excluded, unclosed = 0, False
     markdown = document.suffix.lower() == ".md"
     originals = {}
+    comment_views = {}
     if markdown:
         original_count = len(paragraphs)
-        paragraphs, unclosed = _markdown_lines(paragraphs, originals=originals)
+        paragraphs, unclosed = _markdown_lines(paragraphs, originals=originals, comment_views=comment_views)
         excluded = original_count - len(paragraphs)
     # Build a second view of references using the very same line boundaries.
     # Mask fields only in this view. The displayed values remain review candidates.
@@ -423,6 +445,7 @@ def audit(document: Path, catalog: Catalog) -> dict:
             static_parts[number].append(line)
 
     body, refs, errors = split_document(paragraphs, inspect_reference=inspect_reference if field_masks else None)
+    comparisons = reference_comparisons(paragraphs, refs, comment_views)
     # Explicit DOI/PMID markers work without a numbered bibliography.
     if errors == ["bibliography_heading_missing"]:
         errors.clear()
@@ -432,6 +455,10 @@ def audit(document: Path, catalog: Catalog) -> dict:
     known_dois = {k[4:] for k in index.by_source if k.startswith("doi:")}
     _include_lead_dois(known_dois, catalog, refs, static_parts)
     references = {n: _identifiers(entry, known_dois) for n, entry in refs.items()}
+    for n, entry in comparisons.items():
+        visible = _identifiers(entry, known_dois)
+        if visible != references[n] and not index.redundant_identifier(references[n], visible):
+            references[n] = references[n]._replace(visible_ids=visible.identifiers)
     for n, parts in static_parts.items():
         plain = " ".join(parts)
         if n in field_labels or (plain != refs[n] and _identifiers(plain, known_dois) != references[n]):
