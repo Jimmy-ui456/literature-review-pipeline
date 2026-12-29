@@ -382,6 +382,61 @@ class SourceGuidanceTests(unittest.TestCase):
                     self.assertFalse(result["sentences"][0]["claim_ids"])
                     self.assertFalse(result["claim_index"])
 
+    def test_unapproved_abstract_points_to_the_queue_without_assigning_a_claim(self):
+        doi = "10.1234/synthetic-pending"
+        with (self.approved / "review_queue.csv").open(encoding="utf-8-sig", newline="") as source:
+            entry, = [r for r in csv.DictReader(source) if r["DOI"] == doi]
+        self.assertEqual(entry["建议操作"], "核对摘要")
+        cards = read(self.approved / "evidence_cards.json")
+        item, = [r for r in cards if r["record_hash"] == entry["record_hash"]]
+        self.assertEqual(item["record_key"], entry["record_key"])
+        self.assertTrue(any(card["eligible"] for card in item["cards"]))
+        for text in ("A different sentence", CLAIM):
+            draft = f"{text} [1]\nReferences\n[1] {doi}"
+            result, (row,), _ = self.run_check([self.approved], draft)
+            self.assertIn("unapproved_source", result["sentences"][0]["issues"])
+            self.assertFalse(result["scientific_approval"] or result["claim_index"] or row["claim_id"])
+            hint = row["核对提示"]
+            for expected in ("第 1 批建议核对摘要，未核全文", f"正文所引 DOI「{doi}」", "review_queue.csv",
+                             "待人工审核", "不能据此引用", "record_hash", "record_key", "evidence_cards.json"):
+                self.assertIn(expected, hint)
+            if text == CLAIM:
+                self.assertEqual(row["doi"], DOI)
+                self.assertIn("审核批次来自候选文献", hint)
+            else:
+                self.assertFalse(any(row[k] for k in ("候选编号", "审核批次", "原句")))
+
+    def test_card_locations_do_not_combine_records_or_override_cautions(self):
+        catalog = load_catalog([self.pair], reading_details=False)
+        held = next(row for row in catalog.leads if row.step == "recheck_quantity")
+        paper = replace(held, step="review_pdf", caution="")
+        abstract = replace(paper, step="review_abstract", background=True, run=2)
+        doc = self.root / "cards.md"
+        doc.write_text(f"{CLAIM} [1]\nReferences\n[1] {DOI} PMID: 12345678", encoding="utf8")
+
+        def hint(*leads):
+            catalog.leads = list(leads)
+            result = claim_links.audit(doc, catalog)
+            row, = claim_links._rows(result, catalog)
+            self.assertFalse(result["claim_index"] or row.get("claim_id"))
+            return row["核对提示"]
+
+        waiting = replace(paper, step="verify", run=3)
+        message = hint(replace(paper, run=10), abstract, paper, paper, waiting)
+        self.assertIn("第 1、10 批建议核对正文", message)
+        self.assertIn("第 2 批建议核对摘要，未核全文", message)
+        self.assertIn("第 3 批有与所引编号相同的待核验记录", message)
+        self.assertIn("同一行整格匹配", message)
+        self.assertIn("同号只供查找", message)
+        self.assertEqual(message.count("review_queue.csv"), 1)
+        self.assertNotIn("建议核对摘要", hint(paper))
+        self.assertNotIn("建议核对正文", hint(abstract))
+        self.assertNotIn("evidence_cards.json", hint(replace(paper, pmid=""), replace(abstract, doi="")))
+        self.assertNotIn("evidence_cards.json", hint(replace(paper, candidate=None), replace(abstract, caution="已排除")))
+        for step in ("recheck_quantity", "metadata_conflict", "publication_update", "document_type"):
+            with self.subTest(step=step):
+                self.assertNotIn("evidence_cards.json", hint(paper, abstract, replace(held, step=step)))
+
     def test_verification_batches_require_a_whole_reference_on_one_record(self):
         catalog = load_catalog([self.pair])
         lead = next(item for item in catalog.leads if item.step == "recheck_quantity")
