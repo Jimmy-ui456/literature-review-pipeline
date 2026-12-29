@@ -77,6 +77,43 @@ class SynthesisTests(unittest.TestCase):
         for name in ("Heading 1", "Normal"):
             self.assertEqual(names.count(name), 1, names)
 
+    @unittest.skipUnless(importlib.util.find_spec("docx"), "optional Word export dependency not installed")
+    def test_word_adds_only_one_template_per_body_style(self):
+        from docx import Document
+        from docx.document import Document as WordDocument
+        from litsearch.synthesis_export import _word
+
+        body = [("Heading 1" if i % 20 == 0 else "Normal", f"核对段落 {i}") for i in range(128)]
+        path = self.root / "paragraphs.docx"
+        with patch.object(WordDocument, "add_paragraph", autospec=True,
+                          side_effect=WordDocument.add_paragraph) as add:
+            self.assertTrue(_word(path, "标题", "说明", body))
+        # Title and note, then one style lookup and insertion per distinct style.
+        self.assertLessEqual(add.call_count, 4)
+        self.assertEqual([(p.style.name, p.text) for p in Document(path).paragraphs[2:]], body)
+
+    @unittest.skipUnless(importlib.util.find_spec("docx"), "optional Word export dependency not installed")
+    def test_word_keeps_empty_runs_out_and_section_properties_last(self):
+        from docx import Document
+        from docx.oxml.ns import qn
+        from litsearch.synthesis_export import _word
+
+        path = self.root / "mixed.docx"
+        body = [("Heading 1", ""), ("Normal", " \t 模型 A & <B> \x00\n 𠀀  "),
+                ("Normal", " \ufffe\t"), ("Heading 1", "下一节"), ("Normal", "[10.5555/test]"),
+                ("Normal", ""), ("Normal", "无引文")]
+        self.assertTrue(_word(path, "标题", "说明", body))
+        doc = Document(path)
+        self.assertEqual([node.tag for node in doc.element.body],
+                         [qn("w:p")] * (len(body) + 2) + [qn("w:sectPr")])
+        self.assertEqual([p.text for p in doc.paragraphs],
+                         ["标题", "说明", "", "模型 A & <B> 𠀀", "", "下一节", "[10.5555/test]", "", "无引文"])
+        for paragraph, (style, _) in zip(doc.paragraphs[2:], body, strict=True):
+            self.assertEqual(paragraph.style.name, style)
+            self.assertEqual(len(paragraph.runs), int(bool(paragraph.text)))
+            self.assertEqual([t.text for t in paragraph._p.iter(qn("w:t"))],
+                             [paragraph.text] if paragraph.text else [])
+
     def test_manual_dois_with_brackets_remain_distinct_without_becoming_citations(self):
         from litsearch.citation_numbers import URL_RE
         from litsearch.core import doi_url, norm_doi
