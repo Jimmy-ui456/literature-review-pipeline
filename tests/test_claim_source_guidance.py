@@ -277,11 +277,96 @@ class SourceGuidanceTests(unittest.TestCase):
             claim_links.run(doc, runs, out)
         self.assertFalse(out.exists())
 
+    def _conflict_run(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source = Path(temp.name) / "conflict.ris"
+        source.write_text("\n".join(
+            f"TY  - JOUR\nTI  - Machine learning {title}\nAU  - {author}\nPY  - {year}\nDO  - {DOI}\nER  - \n"
+            for title, author, year in (("validation", "Smith, John", 2023),
+                                        ("image classification", "Jones, R.", 2025))), encoding="utf8")
+        with patch("socket.socket.connect", side_effect=AssertionError):
+            return screen((str(source),), "machine learning", temp.name, keyword_hints=True).report.parent
+
+    def test_conflict_points_to_the_actual_batch_not_the_pending_or_text_candidate(self):
+        pending, conflict = self._pending_run(), self._conflict_run()
+        with (conflict / "identity_audit.csv").open(encoding="utf-8-sig", newline="") as handle:
+            self.assertEqual([(r["doi"], r["identity_status"]) for r in csv.DictReader(handle)],
+                             [(DOI, "metadata_conflict")] * 2)
+        draft = f"{CLAIM} [1]\nReferences\n[1] {DOI}"
+        for runs in ([pending, conflict, self.other], [self.other, pending, conflict]):
+            report, (row,), _ = self.run_check(runs, draft)
+            self.assertFalse(report["claim_index"] or row["claim_id"] or report["scientific_approval"])
+            self.assertTrue(row["候选编号"])
+            self.assertEqual(row["doi"], "10.1234/other")
+            self.assertEqual(row["审核批次"], str(runs.index(self.other) + 1))
+            hint = row["核对提示"]
+            self.assertIn(f"第 {runs.index(conflict) + 1} 批", hint)
+            self.assertIn(f"DOI「{DOI}」", hint)
+            self.assertIn("书目冲突", hint)
+            self.assertIn("核清前请勿引用", hint)
+            self.assertIn("identity_audit.csv", hint)
+            self.assertIn("逐条", hint)
+            self.assertIn("书目冲突提示针对正文所引编号", hint)
+            self.assertIn("审核批次来自候选文献", hint)
+            self.assertNotIn("review_queue.csv", hint)
+
+    def test_conflict_preserves_the_quantity_hold_and_does_not_follow_an_unrelated_citation(self):
+        conflict = self._conflict_run()
+        draft = f"{CLAIM} [1]\nReferences\n[1] {DOI}"
+        _, (row,), _ = self.run_check([conflict, self.held], draft)
+        hint = row["核对提示"]
+        self.assertIn("第 2 批", hint)
+        self.assertIn("第 1 批", hint)
+        self.assertLess(hint.index("review_claim_checks.csv"), hint.index("identity_audit.csv"))
+        for runs in ([self.approved, conflict], [self.approved, conflict, self.held]):
+            report, (row,), _ = self.run_check(runs, draft)
+            self.assertEqual(report["sentences"][0]["issues"], ["withheld_source"])
+            self.assertFalse(report["claim_index"] or row["claim_id"])
+            self.assertEqual(row["审核批次"], "1")
+            hint = row["核对提示"]
+            self.assertIn("第 2 批", hint)
+            self.assertIn("identity_audit.csv", hint)
+            self.assertNotIn("审核批次来自候选文献", hint)
+            self.assertNotIn("review_queue.csv", hint)
+            if self.held in runs:
+                self.assertIn("第 3 批", hint)
+                self.assertEqual(hint.count("review_claim_checks.csv"), 1)
+                self.assertLess(hint.index("review_claim_checks.csv"), hint.index("identity_audit.csv"))
+        _, (row,), _ = self.run_check([self.approved, conflict], draft.replace(DOI, "10.1234/unrelated"))
+        self.assertNotIn("identity_audit.csv", row["核对提示"])
+
+    def test_conflict_requires_the_whole_unambiguous_reference_on_one_record(self):
+        catalog = load_catalog([self.pair])
+        held = next(item for item in catalog.leads if item.step == "recheck_quantity")
+        pair = replace(held, step="metadata_conflict", caution="")
+        doc = self.root / "conflict.md"
+
+        def hint(entry, marker="[1]"):
+            doc.write_text(f"{CLAIM} {marker}\nReferences\n[1] {entry}", encoding="utf8")
+            result = claim_links.audit(doc, catalog)
+            row, = claim_links._rows(result, catalog)
+            self.assertFalse(result["claim_index"])
+            return row["核对提示"]
+
+        both = DOI + " PMID: 12345678"
+        catalog.leads = [replace(pair, pmid=""), replace(pair, doi="", run=2)]
+        self.assertNotIn("identity_audit.csv", hint(both))
+        self.assertIn("第 2 批", hint("PMID: 12345678"))
+        catalog.leads.extend([replace(pair, run=10), pair, pair])
+        self.assertIn("第 1、10 批", hint(both))
+        self.assertIn(f"DOI「{DOI}」和 PMID「12345678」", hint(both))
+        self.assertIn("同一行", hint(both))
+        self.assertNotIn("identity_audit.csv", hint(both + "X"))
+        self.assertNotIn("identity_audit.csv", hint(both + "\n[2] 10.1234/other", "[1,2]"))
+        self.assertNotIn("identity_audit.csv", hint(both + "\n[1] " + both))
+
     def test_longer_identifier_in_another_batch_is_not_a_queue_match(self):
         catalog = load_catalog([self.pair])
         held = next(item for item in catalog.leads if item.step == "recheck_quantity")
         doc = self.root / "prefix.md"
-        for lead in (held, replace(held, step="verify", caution="")):
+        for lead in (held, replace(held, step="verify", caution=""),
+                     replace(held, step="metadata_conflict", caution="")):
             longer = replace(lead, doi=DOI + "3", pmid="123456789")
             catalog.leads = [longer, replace(lead, run=2)]
             for entry in (DOI, "PMID: 12345678"):
