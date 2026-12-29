@@ -15,6 +15,16 @@ class SavedJsonSizeTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_editor_limit_applies_to_the_download_not_the_outline_fields(self):
+        from litsearch.synthesis_editor import editor
+        from litsearch.synthesis_sources import Catalog
+
+        markup = editor({"title": "中文", "points": []}, Catalog(), [])
+        data = json.loads(markup.split('id="data">', 1)[1].split("</script>", 1)[0])
+        self.assertEqual(data["maxBytes"], synthesis.MAX_SYNTHESIS_JSON_BYTES)
+        self.assertEqual(data["maxBytes"], 16 * 1024 * 1024)
+        self.assertNotIn("maxBytes", data["outline"])
+
     def test_reopen_when_only_the_formatted_manifest_exceeds_the_limit(self):
         title = '跨域  验证 "A" 𠀀'
         reference = self.root / "reference"

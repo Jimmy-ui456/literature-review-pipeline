@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm'
 const source = readFileSync(new URL('../litsearch/synthesis_editor.py', import.meta.url), 'utf8')
 const script = /_SCRIPT = r"""([\s\S]*?)"""/.exec(source)[1]
 
-function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
+function editor(ids, locked = [], choices = [], assigned = [], suggested = {}, maxBytes = 16 * 1024 * 1024) {
   const points = ids.map(id => ({
     id, question: '问题 ' + id, section: '验证', role: 'any', min_papers: 1, claims: [], terms: [], dois: [],
   }))
@@ -55,7 +55,7 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
     selectedIndex: { get: () => menu.options.findIndex(option => option.value === menu.value) },
   })
   get('data').textContent = JSON.stringify({
-    outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested,
+    outline: { title: '机器学习', points }, choices, roles: { any: '不限', primary: '原始研究' }, locked, suggested, maxBytes,
   })
   const buttons = ids.map(edit => ({ dataset: { edit } }))
   const downloads = []
@@ -71,7 +71,7 @@ function editor(ids, locked = [], choices = [], assigned = [], suggested = {}) {
     Blob, URL: { createObjectURL(blob) { downloads.push(blob); return 'blob:download' } }, setTimeout() {},
   })
   return {
-    get, buttons, css,
+    get, buttons, css, latestFile: () => downloads.at(-1),
     active: () => focused,
     submit() {
       get('planner').onsubmit({ preventDefault() {} })
@@ -834,4 +834,51 @@ test('opening original quotations is independent of choosing evidence and downlo
   const [point] = await e.download()
   assert.deepEqual(point.claims, [])
   assert.ok(!JSON.stringify(point).includes('card-b'))
+})
+
+test('only remove formatting if the original download exceeds the UTF-8 limit', async () => {
+  const label = '模型  验证 𠀀'
+  const sample = editor(['p1'])
+  sample.open('p1')
+  sample.typeQuestion(label)
+  const value = await sample.downloadPlan()
+  const formatted = JSON.stringify(value, null, 2), compact = JSON.stringify(value)
+  const capacity = text => new Blob([text]).size
+  assert.ok(capacity(formatted) > formatted.length)
+  assert.ok(capacity(formatted) > capacity(compact))
+  for (const [limit, expected] of [
+    [capacity(formatted), formatted],
+    [capacity(formatted) - 1, compact],
+    [capacity(compact), compact],
+  ]) {
+    const e = editor(['p1'], [], [], [], {}, limit)
+    e.open('p1')
+    e.typeQuestion(label)
+    assert.deepEqual(await e.downloadPlan(), value)
+    assert.equal(await e.latestFile().text(), expected)
+    assert.ok(e.latestFile().size <= limit)
+    assert.match(e.get('notice').textContent, /重新核对/)
+  }
+})
+
+test('a backup above the input limit keeps every edit and remains correctable', async () => {
+  const label = '独立站点 🧪'.repeat(68)
+  const sample = editor(['p1'])
+  sample.open('p1')
+  sample.typeQuestion(label)
+  const value = await sample.downloadPlan()
+  const limit = new Blob([JSON.stringify(value)]).size - 1
+  const e = editor(['p1'], [], [], [], {}, limit)
+  e.open('p1')
+  e.typeQuestion(label)
+  assert.deepEqual(await e.downloadPlan(), value)
+  assert.equal(await e.latestFile().text(), JSON.stringify(value, null, 2))
+  assert.match(e.get('notice').textContent, /无法直接读取.*备份.*拆分/)
+  assert.equal(e.get('notice').className, 'wip')
+  assert.equal(e.get('question').value, label)
+  e.typeQuestion('独立站点')
+  assert.equal(e.get('notice').className, 'hint')
+  assert.equal((await e.download())[0].question, '独立站点')
+  assert.match(e.get('notice').textContent, /重新核对/)
+  assert.ok(e.latestFile().size <= limit)
 })
