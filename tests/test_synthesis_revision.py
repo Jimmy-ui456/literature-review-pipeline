@@ -29,6 +29,41 @@ class RevisionTests(unittest.TestCase):
                           outline_file=save(self.root / "plan.json", self.plan), **kwargs)
         return target
 
+    def test_title_only_revision_needs_no_draft_line_counts(self):
+        first = self.build("first")
+        self.plan["title"] += "（续）"
+        with patch("litsearch.synthesis_draft.Counter", side_effect=AssertionError("unchanged lines")):
+            second = self.build("second", first)
+        with (second / "changes.csv").open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([r["核对事项"] for r in rows], ["综述题目"] * 2)
+        for row in rows:
+            self.assertEqual((row["增加的论点"], row["移除的论点"]), ("", ""))
+            self.assertEqual((row["新增或改写行"], row["移除或替换行"]), ("0", "0"))
+
+    def test_large_link_edits_keep_both_orders_and_repeated_lines(self):
+        point = self.plan["points"][0]
+        ids = [f"{n:024x}" for n in range(510)]
+        old = [*ids[:499][::-1], self.ids[0]]
+        new = [*ids[9:501], *ids[503:510][::-1], self.ids[0]]
+        self.assertEqual((len(old), len(new)), (500, 500))
+        point["claims"] = old
+        first = self.build("first")
+        line, = read_previous(first).lines["design"]
+        copy = self.root / "copy.txt"
+        raw = (first / "draft.txt").read_text(encoding="utf-8")
+        copy.write_text(raw.replace(line, line + "\n" + line), encoding="utf-8")
+        duplicate = self.build("duplicate", first, draft=copy)
+        point["claims"] = new
+        copy.write_text(raw, encoding="utf-8")
+        last = self.build("last", duplicate, draft=copy)
+        with (last / "changes.csv").open(encoding="utf-8-sig", newline="") as handle:
+            row, = csv.DictReader(handle)
+        self.assertEqual(row["增加的论点"].split(), [*ids[499:501], *ids[503:510][::-1]])
+        self.assertEqual(row["移除的论点"].split(), ids[:9][::-1])
+        self.assertEqual((row["新增或改写行"], row["移除或替换行"]), ("0", "1"))
+        self.assertNotIn(line, str(row))
+
     def test_automatic_lines_follow_selection_and_order(self):
         point = self.plan["points"][0]
         point["claims"] = self.ids.copy()

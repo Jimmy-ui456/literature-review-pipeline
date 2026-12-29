@@ -295,6 +295,7 @@ def revision_notes(outline: dict, blocks: list[Block], previous: Previous | None
         changes = []
         before = previous.lines.get(key, [])
         after = block.lines if block else []
+        lines_changed = before != after
         if old and block:
             if previous.outline["title"] != outline["title"]:
                 changes.append("综述题目")
@@ -307,19 +308,26 @@ def revision_notes(outline: dict, blocks: list[Block], previous: Previous | None
                 changes.append("旧版缺少证据绑定")
             elif previous.bindings[key] != block.binding:
                 changes.append("证据依据")
-            if before != after:
+            if lines_changed:
                 changes.append("工作稿")
             if (key in previous.locked) != block.locked:
                 changes.append("已锁定" if block.locked else "已解锁")
             if not changes:
                 continue
-        added = [k for k in new.get("claims", ()) if k not in old.get("claims", ())]
-        removed = [k for k in old.get("claims", ()) if k not in new.get("claims", ())]
+        old_claims, new_claims = old.get("claims", ()), new.get("claims", ())
+        added = removed = ""
+        if old_claims != new_claims:
+            old_ids, new_ids = set(old_claims), set(new_claims)
+            added = " ".join(k for k in new_claims if k not in old_ids)
+            removed = " ".join(k for k in old_claims if k not in new_ids)
         state = "新增" if not old else "移除" if not block else "变更"
-        count_before, count_after = Counter(before), Counter(after)
+        inserted = deleted = 0
+        if lines_changed:
+            count_before, count_after = Counter(before), Counter(after)
+            inserted = sum((count_after - count_before).values())
+            deleted = sum((count_before - count_after).values())
         result.append(dict(zip(CHANGE_COLUMNS, (
-            key, state, "、".join(changes), old_pos, new_pos, " ".join(added), " ".join(removed),
-            sum((count_after - count_before).values()), sum((count_before - count_after).values()),
+            key, state, "、".join(changes), old_pos, new_pos, added, removed, inserted, deleted,
             "是" if block and block.locked else "否" if block else "",
         ), strict=True)))
     return result
