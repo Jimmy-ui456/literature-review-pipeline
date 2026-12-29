@@ -5,7 +5,7 @@ import json
 
 from .synthesis_draft import Block
 from .synthesis_plan import ROLES
-from .synthesis_sources import Catalog, Claim
+from .synthesis_sources import MAX_SYNTHESIS_JSON_BYTES, Catalog, Claim
 
 
 def _choice(c: Claim) -> dict:
@@ -22,7 +22,7 @@ def _choice(c: Claim) -> dict:
 
 def editor(outline: dict, catalog: Catalog, blocks: list[Block]) -> str:
     choices = [_choice(c) for c in catalog.claims.values()]
-    payload = {"outline": outline, "choices": choices, "roles": ROLES,
+    payload = {"outline": outline, "choices": choices, "roles": ROLES, "maxBytes": MAX_SYNTHESIS_JSON_BYTES,
                "locked": [block.item.uid for block in blocks if block.locked],
                "suggested": {block.item.uid: block.item.suggestions for block in blocks}}
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
@@ -69,7 +69,7 @@ _SCRIPT = r"""
 'use strict';
 const $ = id => document.getElementById(id);
 const node = tag => document.createElement(tag);
-const {outline, choices, roles, locked, suggested} = JSON.parse($('data').textContent);
+const {outline, choices, roles, locked, suggested, maxBytes} = JSON.parse($('data').textContent);
 const lookup = new Map(choices.map(c=>[c.id,c])), points=outline.points;
 // Previous drafts are bound by ID. Never reissue an original or newly allocated ID.
 const originalIds=new Set(points.map(p=>p.id));
@@ -85,6 +85,7 @@ for(const [k,label] of Object.entries(roles)) $('role').add(new Option(label,k))
 function changed(){
   fieldError.remove();
   dirty=true;
+  $('notice').className='hint';
   $('notice').textContent='改动尚未下载。';
   $('edit-open').textContent='继续编辑 · 未下载';
 }
@@ -364,10 +365,22 @@ $('planner').onsubmit=e=>{
   }
   const title=headingProblem('title',outline.title,'综述题目');
   if(title) return showProblem(...title);
+  // Keep the readable original as a backup if even compact JSON is too large.
+  const jsonFile=indent=>new Blob([JSON.stringify(outline,null,indent)],{type:'application/json'});
+  let file=jsonFile(2);
+  if(file.size>maxBytes){
+    const compact=jsonFile(0);
+    if(compact.size<=maxBytes) file=compact;
+  }
   const link=node('a');
-  link.href=URL.createObjectURL(new Blob([JSON.stringify(outline,null,2)],{type:'application/json'}));
+  link.href=URL.createObjectURL(file);
   link.download='outline.next.json'; link.click(); setTimeout(()=>URL.revokeObjectURL(link.href),5000);
-  dirty=false; $('edit-open').textContent='编辑大纲与关联'; $('notice').textContent='请将下载的大纲交给文献库助手重新核对。';
+  dirty=false; $('edit-open').textContent='编辑大纲与关联';
+  const oversized=file.size>maxBytes;
+  $('notice').className=oversized?'wip':'hint';
+  $('notice').textContent=oversized?
+    '文件超过 '+maxBytes/(1024*1024)+' MiB，文献库助手无法直接读取。本次下载保留完整内容，可作备份。请在副本中拆分后再试。':
+    '请将下载的大纲交给文献库助手重新核对。';
 };
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue=''}});
 """
