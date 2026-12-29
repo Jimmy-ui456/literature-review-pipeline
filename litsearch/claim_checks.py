@@ -25,6 +25,7 @@ def claim_id(record_hash: str, claim: dict) -> str:
 
 
 ISSUE_TEXT = {
+    "extremum_mismatch": "最高值和最低值不对应，请对照原句核实读数、分组和时间点",
     "statistic_mismatch": "均值和中位数不对应，请对照原句核实该读数使用的统计量",
     "confidence_role_mismatch": "核实百分数表示的是指标读数、置信区间的水平还是置信度，保留原句中紧邻的说明",
     "ambiguous_quantity": "检查疑似不完整的数值、计量单位或科学计数法",
@@ -203,17 +204,6 @@ _STATISTIC = (r"(?:(?P<mean>(?<![A-Za-z0-9_-])mean(?![A-Za-z0-9_-])|均值|平�
 _STATISTIC_METRIC = (rf"(?:{'|'.join(_QUALIFIERS['metric'].values())}"
                      r"|voltage|power|temperature|latency|response time|duration|value"
                      r"|电压|功率|温度|延迟|响应时间|时长)")
-_STATISTIC_BEFORE = re.compile(
-    rf"(?P<paren>\( *)?{_STATISTIC}(?(paren) *\)) *"
-    rf"(?:(?:(?:test|validation|train(?:ing)?)(?:[ -]set)? |model )?{_STATISTIC_METRIC} *)?"
-    r"(?:(?:in the (?:test|validation|training) cohort|at week \d+|across \w+ folds) )?"
-    r"(?:(?:was|is|of|为|是|达到?) *)?[:=]? *(?:(?:approximately|about|roughly|大?约为?) *)?$", re.I
-)
-_STATISTIC_NOTE = re.compile(rf"\( *{_STATISTIC} *\)", re.I)
-_STATISTIC_CONTEXT = re.compile(
-    rf"(?:{_STATISTIC} *(?:[,&/、，]|and|or|与|和|或|及|of)? *(?:the )?"
-    r"|\b(?:at|above|below|near|than|over|under)(?: the)? |\bmodel )$", re.I
-)
 # "Mean" can be a verb. Only accept the noun after a clear boundary,
 # determiner, named measurement or owner, never an arbitrary subject.
 _MEAN_PREFIX = re.compile(
@@ -223,32 +213,96 @@ _MEAN_PREFIX = re.compile(
 )
 
 
-def _leading_statistic(before: str) -> str | None:
-    match = _STATISTIC_BEFORE.search(before)
-    if not match:
-        return None
-    prefix = before[:match.start()]
-    # Reject joint labels, bounds and names such as Model Median.
-    if (_STATISTIC_CONTEXT.search(prefix)
-            or any(m.start("name") == match.start() for m in _LABEL.finditer(before))):
-        return None
-    if not match["paren"] and (match["mean"] or "").lower() == "mean":
-        owner_end = len(prefix.rstrip())
-        if not _MEAN_PREFIX.search(prefix) and not any(m.end() == owner_end for m in _LABEL.finditer(prefix)):
+# In "below the maximum of 8 V", 8 V is the comparison threshold.
+# Only associate leading extrema at a reporting boundary or with an owner.
+_EXTREMUM_PREFIX = re.compile(
+    r"(?:^|[.,:;!?（(，。；：！？] *|^(?:results|abstract|discussion) "
+    r"|\b(?:was|is|had|reached|achieved|reported|showed|observed|measured|recorded|with) "
+    rf"|{_STATISTIC_METRIC} *(?:的 *)?)(?:\b(?:the|a|its) )?$", re.I
+)
+# Requirements can use the same labels as reported results, including
+# "82% (minimum) was required". Stay in the clause containing the reading.
+_EXTREMUM_CONDITION = re.compile(
+    r"\b(?:must|shall|should|require[ds]?|requirements?|thresholds?|cut-?off|target|goal|limit"
+    r"|not|never|below|above|under|over|than|mandatory|needed)\b"
+    r"|要求|阈值|上限|下限|至少|至多|不得|不应|必须|不低于|不高于|规定", re.I
+)
+_EXTREMUM_TRAILING = re.compile(
+    r" *(?:(?:(?:is|was|will be) )?(?:(?:the |a )?(?:target|threshold|limit|goal|requirement)"
+    r"|must|should|shall|required|needed|necessary|mandatory|not|never)\b|才达标|(?:[为是]|属于)?要求)", re.I
+)
+_NOTE_JOIN = re.compile(r" *(?:[,&/、，]|and|or|与|和|或|及)? *", re.I)
+
+
+def _ends_with_owner(prefix: str) -> bool:
+    end = len(prefix.rstrip())
+    return any(m.end() == end for m in _LABEL.finditer(prefix))
+
+
+# The pairs are independent. A superlative must not obscure an existing
+# mean/median conflict, and "min" can just be a unit of time.
+class _StatisticPair:
+    def __init__(self, marker: str, descriptor: str = "") -> None:
+        self.before = re.compile(
+            rf"(?P<paren>\( *)?{marker}(?(paren) *\)) *{descriptor}"
+            rf"(?:(?:(?:test|validation|train(?:ing)?)(?:[ -]set)? |model )?{_STATISTIC_METRIC} *{descriptor})?"
+            r"(?:(?:in the (?:test|validation|training) cohort|at week \d+|across \w+ folds) )?"
+            r"(?:(?:was|is|of|为|是|达到?) *)?[:=]? *(?:(?:approximately|about|roughly|大?约为?) *)?$", re.I
+        )
+        self.note = re.compile(rf"\( *{marker} *\)", re.I)
+        self.context = re.compile(
+            rf"(?:{marker} *(?:[,&/、，]|and|or|与|和|或|及|of)? *(?:the )?"
+            r"|\b(?:at|above|below|near|than|over|under)(?: the)? |\bmodel )$", re.I
+        )
+
+    def _leading(self, before: str, match: re.Match) -> str | None:
+        prefix = before[:match.start()]
+        # Reject joint labels, bounds and names such as Model Median.
+        if (self.context.search(prefix)
+                or any(m.start("name") == match.start() for m in _LABEL.finditer(before))):
             return None
-    return match.lastgroup
+        if not match["paren"] and match.lastgroup == "mean" and match["mean"].lower() == "mean":
+            if not _MEAN_PREFIX.search(prefix) and not _ends_with_owner(prefix):
+                return None
+        if match.lastgroup in ("low", "high"):
+            if not _EXTREMUM_PREFIX.search(prefix) and not _ends_with_owner(prefix.removesuffix("的")):
+                return None
+        return match.lastgroup
+
+    def label(self, before: str, after: str) -> str | None:
+        match = self.before.search(before)
+        leading = self._leading(before, match) if match else None
+        note = self.note.match(after)
+        if leading and note and leading != note.lastgroup:
+            return None
+        label = note.lastgroup if note else leading
+        if label in ("low", "high"):
+            # A note must not override a joint label or a model name.
+            if match and not leading:
+                return None
+            tail = after[note.end():] if note else after
+            if note and self.note.match(_NOTE_JOIN.sub("", tail, count=1)):
+                return None
+            clause = re.split(r"[,，;；.!?。！？]", before)[-1]
+            if _EXTREMUM_CONDITION.search(_CONTRACTION.sub("not", clause)) or _EXTREMUM_TRAILING.match(tail):
+                return None
+        return label
 
 
-def _statistic(text: str, start: int, end: int) -> str | None:
-    """Read only explicit labels attached to this value on the original card or in the claim."""
+_MEAN_MEDIAN = _StatisticPair(_STATISTIC)
+_EXTREMA = _StatisticPair(
+    r"(?:(?P<high>(?<![A-Za-z0-9_-])(?:maximum|highest)(?![A-Za-z0-9_-])|最[高大]值?)"
+    r"|(?P<low>(?<![A-Za-z0-9_-])(?:minimum|lowest)(?![A-Za-z0-9_-])|最[低小]值?))",
+    descriptor=r"(?:(?:observed|recorded|measured) )?",
+)
+
+
+def _statistic_window(text: str, start: int, end: int) -> tuple[str, str]:
+    """Keep local labels attached to the raw reading, even across a page break."""
     def nearby(part: str) -> str:
         return " ".join(PAGE_MARKER_RE.sub(" ", normalize_scientific_text(part)).split())
 
-    leading = _leading_statistic(nearby(text[max(0, start - 128):start]))
-    note = _STATISTIC_NOTE.match(nearby(text[end:end + 64]))
-    if not note:
-        return leading
-    return note.lastgroup if leading in (None, note.lastgroup) else None
+    return nearby(text[max(0, start - 128):start]), nearby(text[end:end + 64])
 
 
 def _competing_name(label: re.Match) -> re.Match | None:
@@ -947,9 +1001,12 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
             issues.append("ambiguous_attribution")
         if not same_reading and primary_span and not (issues or conflicts or missing or ambiguous):
             r = next(r for r in claim if r.key == primary)
-            label = _statistic(text, r.start, r.end)
-            if label and (original := _statistic(*primary_span)) and label != original:
-                issues.append("statistic_mismatch")
+            window = _statistic_window(text, r.start, r.end)
+            for pair, issue in ((_MEAN_MEDIAN, "statistic_mismatch"), (_EXTREMA, "extremum_mismatch")):
+                label = pair.label(*window)
+                if label and (original := pair.label(*_statistic_window(*primary_span))) and label != original:
+                    issues.append(issue)
+                    break
         if conflicts:
             result["conflicting_fields"] = sorted(set(conflicts))
             issues.append("subject_or_condition_mismatch")
