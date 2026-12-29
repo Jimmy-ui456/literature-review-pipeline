@@ -247,6 +247,57 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn("首轮需 31 页", html)
             self.assertNotIn("预算提示", preview(1, 9))
 
+    def test_search_plan_links_include_shared_doi_owners_without_moving_the_warnings(self):
+        value = outline()
+        doi = "10.1234/shared"
+        value["points"][0].update(terms=[f"split {i}" for i in range(6)], dois=[doi])
+        value["points"][1].update(terms=["confidence interval"], dois=[doi])
+        value["points"].append(dict(id="empty", section="方法", question="如何验证？", dois=[doi]))
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            out = root / "report"
+            result = prepare(out, outline_file=save(root / "plan.json", value))
+            self.assertEqual((result["plans"], result["planned_dois"], result["network_requests"]), (2, 1, 0))
+            html = (out / "index.html").read_text(encoding="utf8")
+            plans = html.split('id="search">', 1)[1].split("</section>", 1)[0]
+            first, second = plans.split("第 2 批计划")
+            ids = ("design", "results", "empty")
+            links = "、".join(f'<a href="#q-{uid}">{uid}</a>' for uid in ids)
+            self.assertIn(f"指定 DOI　{doi}　→　{links}", first)
+            self.assertIn('split 0　→　<a href="#q-design">design</a>', first)
+            self.assertIn('confidence interval　→　<a href="#q-results">results</a>', second)
+            self.assertIn("results 的检索词在其他批次", first)
+            self.assertIn("empty 未填写检索词", first)
+            self.assertNotIn(doi, second)
+            for uid in ids:
+                self.assertEqual(html.count(f'id="q-{uid}"'), 1)
+
+    def test_many_search_owners_use_one_ordered_directory_and_keep_each_mapping(self):
+        value = outline()
+        ids = [f"Q_{i}-a" for i in reversed(range(30))]
+        terms = [f"test point {i}" for i in range(50)]
+        points = [dict(id=uid, section="实验", question=uid, terms=terms) for uid in ids]
+        value["points"] = points + [dict(id="unused", section="空白", question="无检索项")]
+        with tempfile.TemporaryDirectory() as tmp, patch("socket.socket.connect", side_effect=AssertionError):
+            root = Path(tmp)
+            for extra in (False, True):
+                if extra:
+                    points[0]["terms"] = terms + ["one extra"]
+                out = root / str(extra)
+                prepare(out, outline_file=save(root / "plan.json", value))
+                html = (out / "index.html").read_text(encoding="utf8")
+                plans = html.split('id="search">', 1)[1].split("</section>", 1)[0]
+                links = "、".join(f'<a href="#q-{uid}">{uid}</a>' for uid in ids)
+                self.assertNotIn("#q-unused", plans)
+                if extra:
+                    self.assertEqual(plans.count('href="#q-'), len(ids))
+                    self.assertIn(links, plans.split("</details>", 1)[0])
+                    self.assertIn("one extra　→　" + ids[0], plans)
+                    self.assertEqual(plans.count("　→　" + "、".join(ids)), len(terms))
+                else:
+                    self.assertNotIn("plan-questions", plans)
+                    self.assertEqual(plans.count("　→　" + links), len(terms))
+
     def test_shared_doi_warning_names_only_the_question_without_a_matching_search(self):
         value = outline()
         for point in value["points"]:

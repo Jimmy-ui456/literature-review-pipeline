@@ -292,6 +292,28 @@ def _source_reminders(notes: dict[int, str]) -> str:
     return "".join(html)
 
 
+def _plan_owners(ids: list[str], *, links: bool) -> str:
+    if not links:
+        return h("、".join(ids))
+    return "、".join(f'<a href="#q-{h(uid)}">{h(uid)}</a>' for uid in ids)
+
+
+def _plan_directory(plans: list[dict], blocks: list[Block]) -> str:
+    """Bound repeated anchors while keeping every term and DOI's owners visible."""
+    def assignments():
+        for batch in plans:
+            yield from batch["terms"].values()
+            yield from batch["dois"].values()
+
+    # A shared search can repeat 500 question IDs on up to 200 lines.
+    if sum(map(len, assignments())) <= 1500:
+        return ""
+    owners = {uid for ids in assignments() for uid in ids}
+    ordered = [b.item.uid for b in blocks if b.item.uid in owners]
+    return (f'<details class="plan-questions"><summary>按编号返回问题（{len(ordered)} 个）</summary>'
+            f'<p>{_plan_owners(ordered, links=True)}</p></details>')
+
+
 def _budget_warning(batch: dict, sources: int) -> str:
     """Count shared terms and DOI routes once. Further pages depend on the results."""
     seeds = len(batch["dois"])
@@ -382,13 +404,16 @@ def write_report(folder: Path, outline: dict, catalog: Catalog, blocks: list[Blo
         html.append(f'<p class="wip">{summary["deferred_dois"]} 个指定 DOI 暂未列入计划，详见对应问题。</p>')
     if plans:
         html.append('<p>已合并相同检索词。当前只生成离线计划，尚未联网。新结果仍需单独筛选和人工审核。</p>')
+        directory = _plan_directory(plans, blocks)
+        if directory:
+            html.append(directory)
         for i, plan in enumerate(plans, 1):
             warning = _budget_warning(plan, len(outline["sources"]))
             html.append(f'<a href="{plan["file"]}">第 {i} 批计划</a> · {h("、".join(outline["sources"]))}{warning}<ul>')
             for term, ids in plan["terms"].items():
-                html.append(f'<li>{h(term)}　→　{h("、".join(ids))}</li>')
+                html.append(f'<li>{h(term)}　→　{_plan_owners(ids, links=not directory)}</li>')
             for doi, ids in plan["dois"].items():
-                html.append(f'<li>指定 DOI　{h(doi)}　→　{h("、".join(ids))}')
+                html.append(f'<li>指定 DOI　{h(doi)}　→　{_plan_owners(ids, links=not directory)}')
                 review = plan["doi_review"].get(doi)
                 if review and review["other_batch"]:
                     html.append(f'<small class="wip">{h("、".join(review["other_batch"]))} 的检索词在其他批次。'
