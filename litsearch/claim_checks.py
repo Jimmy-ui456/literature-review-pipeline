@@ -25,6 +25,7 @@ def claim_id(record_hash: str, claim: dict) -> str:
 
 
 ISSUE_TEXT = {
+    "statistic_mismatch": "均值和中位数不对应，请对照原句核实该读数使用的统计量",
     "confidence_role_mismatch": "核实百分数表示的是指标读数、置信区间的水平还是置信度，保留原句中紧邻的说明",
     "ambiguous_quantity": "检查疑似不完整的数值、计量单位或科学计数法",
     "page_split_reading": "读数在换页处可能被截断，请对照相邻两页核实符号、数值和单位",
@@ -193,6 +194,61 @@ _QUALIFIERS = {
     "arm": {"control": rf"\bcontrol\s+{_ARM_TARGET}|对照组",
             "treatment": rf"\btreatment\s+{_ARM_TARGET}|处理组|实验组"},
 }
+
+
+# Do not infer an aggregate from unrelated prose or from a metric name
+# such as "mean absolute error" or "average precision".
+_STATISTIC = (r"(?:(?P<mean>(?<![A-Za-z0-9_-])mean(?![A-Za-z0-9_-])|均值|平均值?)"
+              r"|(?P<median>(?<![A-Za-z0-9_-])median(?![A-Za-z0-9_-])|中位数?))")
+_STATISTIC_METRIC = (rf"(?:{'|'.join(_QUALIFIERS['metric'].values())}"
+                     r"|voltage|power|temperature|latency|response time|duration|value"
+                     r"|电压|功率|温度|延迟|响应时间|时长)")
+_STATISTIC_BEFORE = re.compile(
+    rf"(?P<paren>\( *)?{_STATISTIC}(?(paren) *\)) *"
+    rf"(?:(?:(?:test|validation|train(?:ing)?)(?:[ -]set)? |model )?{_STATISTIC_METRIC} *)?"
+    r"(?:(?:in the (?:test|validation|training) cohort|at week \d+|across \w+ folds) )?"
+    r"(?:(?:was|is|of|为|是|达到?) *)?[:=]? *(?:(?:approximately|about|roughly|大?约为?) *)?$", re.I
+)
+_STATISTIC_NOTE = re.compile(rf"\( *{_STATISTIC} *\)", re.I)
+_STATISTIC_CONTEXT = re.compile(
+    rf"(?:{_STATISTIC} *(?:[,&/、，]|and|or|与|和|或|及|of)? *(?:the )?"
+    r"|\b(?:at|above|below|near|than|over|under)(?: the)? |\bmodel )$", re.I
+)
+# "Mean" can be a verb. Only accept the noun after a clear boundary,
+# determiner, named measurement or owner, never an arbitrary subject.
+_MEAN_PREFIX = re.compile(
+    r"(?:^|[.,:;!?（(，。；：！？] *|^(?:results|abstract|discussion) "
+    r"|\b(?:a|the|its|their|our|with|of|as|sample|arithmetic|weighted|overall|pooled|estimated|observed) "
+    rf"|{_STATISTIC_METRIC} )$", re.I
+)
+
+
+def _leading_statistic(before: str) -> str | None:
+    match = _STATISTIC_BEFORE.search(before)
+    if not match:
+        return None
+    prefix = before[:match.start()]
+    # Reject joint labels, bounds and names such as Model Median.
+    if (_STATISTIC_CONTEXT.search(prefix)
+            or any(m.start("name") == match.start() for m in _LABEL.finditer(before))):
+        return None
+    if not match["paren"] and (match["mean"] or "").lower() == "mean":
+        owner_end = len(prefix.rstrip())
+        if not _MEAN_PREFIX.search(prefix) and not any(m.end() == owner_end for m in _LABEL.finditer(prefix)):
+            return None
+    return match.lastgroup
+
+
+def _statistic(text: str, start: int, end: int) -> str | None:
+    """Read only explicit labels attached to this value on the original card or in the claim."""
+    def nearby(part: str) -> str:
+        return " ".join(PAGE_MARKER_RE.sub(" ", normalize_scientific_text(part)).split())
+
+    leading = _leading_statistic(nearby(text[max(0, start - 128):start]))
+    note = _STATISTIC_NOTE.match(nearby(text[end:end + 64]))
+    if not note:
+        return leading
+    return note.lastgroup if leading in (None, note.lastgroup) else None
 
 
 def _competing_name(label: re.Match) -> re.Match | None:
@@ -799,6 +855,7 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
     available = set()
     units = Counter()
     targets = []
+    primary_span = None
     for card, quote, offset in sources:
         uid = card["id"]
         values = claim if quote == text else parse(quote)
@@ -838,6 +895,9 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
             targets.append((source, local, projected))
         for r in values:
             if r.key in keys:
+                if r.key == primary:
+                    # The selected excerpt may start just after the statistic.
+                    primary_span = (card["quote"], offset + r.start, offset + r.end)
                 result["matches"].append({"evidence_id": uid, "reading": r.text,
                                           "start": r.start + offset, "end": r.end + offset,
                                           "primary": r.key == primary})
@@ -885,6 +945,11 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
         if "ambiguous_attribution" not in issues and (
                 ambiguous or (not same_reading and _shared_value(quote, values))):
             issues.append("ambiguous_attribution")
+        if not same_reading and primary_span and not (issues or conflicts or missing or ambiguous):
+            r = next(r for r in claim if r.key == primary)
+            label = _statistic(text, r.start, r.end)
+            if label and (original := _statistic(*primary_span)) and label != original:
+                issues.append("statistic_mismatch")
         if conflicts:
             result["conflicting_fields"] = sorted(set(conflicts))
             issues.append("subject_or_condition_mismatch")
