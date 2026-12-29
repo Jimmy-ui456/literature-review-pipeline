@@ -25,6 +25,7 @@ def claim_id(record_hash: str, claim: dict) -> str:
 
 
 ISSUE_TEXT = {
+    "uncertainty_mismatch": "标准差和标准误不对应，请对照原句核实该读数的统计量",
     "extremum_mismatch": "最高值和最低值不对应，请对照原句核实读数、分组和时间点",
     "statistic_mismatch": "均值和中位数不对应，请对照原句核实该读数使用的统计量",
     "confidence_role_mismatch": "核实百分数表示的是指标读数、置信区间的水平还是置信度，保留原句中紧邻的说明",
@@ -214,15 +215,15 @@ _MEAN_PREFIX = re.compile(
 
 
 # In "below the maximum of 8 V", 8 V is the comparison threshold.
-# Only associate leading extrema at a reporting boundary or with an owner.
-_EXTREMUM_PREFIX = re.compile(
+# Expect explicit extrema and error labels at a reporting boundary or next to an owner.
+_REPORT_PREFIX = re.compile(
     r"(?:^|[.,:;!?（(，。；：！？] *|^(?:results|abstract|discussion) "
     r"|\b(?:was|is|had|reached|achieved|reported|showed|observed|measured|recorded|with) "
     rf"|{_STATISTIC_METRIC} *(?:的 *)?)(?:\b(?:the|a|its) )?$", re.I
 )
 # Requirements can use the same labels as reported results, including
 # "82% (minimum) was required". Stay in the clause containing the reading.
-_EXTREMUM_CONDITION = re.compile(
+_REPORT_CONDITION = re.compile(
     r"\b(?:must|shall|should|require[ds]?|requirements?|thresholds?|cut-?off|target|goal|limit"
     r"|not|never|below|above|under|over|than|mandatory|needed)\b"
     r"|要求|阈值|上限|下限|至少|至多|不得|不应|必须|不低于|不高于|规定", re.I
@@ -265,7 +266,7 @@ class _StatisticPair:
             if not _MEAN_PREFIX.search(prefix) and not _ends_with_owner(prefix):
                 return None
         if match.lastgroup in ("low", "high"):
-            if not _EXTREMUM_PREFIX.search(prefix) and not _ends_with_owner(prefix.removesuffix("的")):
+            if not _REPORT_PREFIX.search(prefix) and not _ends_with_owner(prefix.removesuffix("的")):
                 return None
         return match.lastgroup
 
@@ -284,7 +285,7 @@ class _StatisticPair:
             if note and self.note.match(_NOTE_JOIN.sub("", tail, count=1)):
                 return None
             clause = re.split(r"[,，;；.!?。！？]", before)[-1]
-            if _EXTREMUM_CONDITION.search(_CONTRACTION.sub("not", clause)) or _EXTREMUM_TRAILING.match(tail):
+            if _REPORT_CONDITION.search(_CONTRACTION.sub("not", clause)) or _EXTREMUM_TRAILING.match(tail):
                 return None
         return label
 
@@ -297,12 +298,86 @@ _EXTREMA = _StatisticPair(
 )
 
 
+# An abbreviation on its own may be a group or an instrument (e.g. SEM).
+# Only use it inside a mean ± error label on a complete paired reading.
+_UNCERTAINTY = (
+    r"(?P<paired>(?:\bmean|均值|平均值) *± *)?"
+    r"(?:(?P<deviation>\bstandard deviation\b|标准差|(?-i:SD))"
+    r"|(?P<error>\bstandard error(?: of (?:the )?mean)?\b|标准误差?|(?-i:SEM?)))"
+)
+_UNCERTAINTY_BEFORE = re.compile(
+    rf"(?P<open>\( *)?{_UNCERTAINTY}(?(open) *\))"
+    rf"(?: of (?:the )?{_STATISTIC_METRIC})? *(?:(?:was|is|为|是) *)?[:=]? *$", re.I
+)
+_UNCERTAINTY_NOTE = re.compile(rf"\( *{_UNCERTAINTY} *\)", re.I)
+_UNCERTAINTY_END = re.compile(
+    r"(?:\) *)*(?:$|(?:was|is) (?:measured|recorded|reported|observed)$"
+    r"|across |(?:on|in) (?:the )?(?:dataset|test set|validation set)\b)", re.I
+)
+_UNCERTAINTY_OTHER = re.compile(
+    r"\b(?:SD|SEM?|standard (?:deviation|error)s?|criteri(?:on|a)|constraints?|minimum|maximum|specifications?"
+    r"|excluded|exclusion|inclusion|eligibility)\b|标准[差误]|±|目标|达标|纳入|排除", re.I
+)
+_PAGE_START = re.compile(rf"\s*{PAGE_MARKER_RE.pattern}")
+_PARAGRAPH_GAP = re.compile(r"\r?\n[ \t]*\r?\n")
+
+
+def _uncertainty_label(text: str, start: int, end: int, *, paired: bool) -> str | None:
+    # Never discard a preceding denial or a trailing requirement just to
+    # fit the label window. A page marker can continue a paragraph.
+    left, right = _statement_bounds(text, start, end)
+    if max(start - left, right - end) > 128 or text.startswith(("?", "？"), right):
+        return None
+
+    def paragraphs(fragment: str) -> list[str]:
+        return _PARAGRAPH_GAP.split(_PAGE_START.sub(" ", normalize_scientific_text(fragment)))
+
+    before = " ".join(paragraphs(text[left:start])[-1].split())
+    after = " ".join(paragraphs(text[end:right])[0].split())
+    leading = _UNCERTAINTY_BEFORE.search(before)
+    note = _UNCERTAINTY_NOTE.match(after)
+    match = leading or note
+    if not match or (leading and note):
+        return None
+    if match["paired"] and not paired:
+        return None
+    if not match["paired"] and (match["deviation"] or match["error"]) in ("SD", "SE", "SEM"):
+        return None
+    prefix = (before[:leading.start()] if leading else before.rstrip("为是")).rstrip()
+    tail = after[note.end():].lstrip() if note else after
+    if not _UNCERTAINTY_END.match(tail):
+        return None
+    if prefix and not _REPORT_PREFIX.search(prefix + " ") and not _ends_with_owner(prefix.removesuffix("的")):
+        return None
+    context = prefix + " " + tail
+    if _UNCERTAINTY_OTHER.search(context) or _REPORT_CONDITION.search(_CONTRACTION.sub("not", context)):
+        return None
+    return match.lastgroup
+
+
 def _statistic_window(text: str, start: int, end: int) -> tuple[str, str]:
     """Keep local labels attached to the raw reading, even across a page break."""
     def nearby(part: str) -> str:
         return " ".join(PAGE_MARKER_RE.sub(" ", normalize_scientific_text(part)).split())
 
     return nearby(text[max(0, start - 128):start]), nearby(text[end:end + 64])
+
+
+def _statistic_issue(text: str, reading: Reading, span: tuple[str, int, int]) -> str | None:
+    window = _statistic_window(text, reading.start, reading.end)
+    for pair, issue in ((_MEAN_MEDIAN, "statistic_mismatch"), (_EXTREMA, "extremum_mismatch")):
+        label = pair.label(*window)
+        if label and (original := pair.label(*_statistic_window(*span))) and label != original:
+            return issue
+    before, after = window
+    if not after.startswith("(") and "±" not in before and "标准" not in before and "standard" not in before.lower():
+        return None
+    paired = "±" in reading.key[0]
+    if label := _uncertainty_label(text, reading.start, reading.end, paired=paired):
+        original = _uncertainty_label(*span, paired=paired)
+        if original and original != label:
+            return "uncertainty_mismatch"
+    return None
 
 
 def _competing_name(label: re.Match) -> re.Match | None:
@@ -1001,12 +1076,8 @@ def _check_quantities(text: str, context: dict, cards: list[dict], attribution: 
             issues.append("ambiguous_attribution")
         if not same_reading and primary_span and not (issues or conflicts or missing or ambiguous):
             r = next(r for r in claim if r.key == primary)
-            window = _statistic_window(text, r.start, r.end)
-            for pair, issue in ((_MEAN_MEDIAN, "statistic_mismatch"), (_EXTREMA, "extremum_mismatch")):
-                label = pair.label(*window)
-                if label and (original := pair.label(*_statistic_window(*primary_span))) and label != original:
-                    issues.append(issue)
-                    break
+            if issue := _statistic_issue(text, r, primary_span):
+                issues.append(issue)
         if conflicts:
             result["conflicting_fields"] = sorted(set(conflicts))
             issues.append("subject_or_condition_mismatch")
