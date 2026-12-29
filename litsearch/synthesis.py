@@ -25,8 +25,12 @@ def _save(path: Path, value: object) -> None:
     # Measure the actual UTF-8 bytes including native newlines. Omit formatting
     # only when it prevents reopening. read_previous still enforces the limit.
     if path.stat().st_size > MAX_SYNTHESIS_JSON_BYTES:
-        path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-                        encoding="utf-8")
+        compact = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if len(compact) > MAX_SYNTHESIS_JSON_BYTES:
+            label = "规范化后的大纲" if path.name == "outline.json" else "生成的版本记录"
+            raise ValueError(f"{path.name} {label}超出读取上限。去掉排版空白后仍有 {len(compact)} 字节，"
+                             f"上限为 {MAX_SYNTHESIS_JSON_BYTES} 字节。请在副本中拆分大纲后重试。")
+        path.write_bytes(compact)
 
 
 def prepare(out: Path, *, runs: tuple[Path, ...] = (), outline_file: Path | None = None,
