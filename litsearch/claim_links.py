@@ -520,7 +520,7 @@ class _SourceHints(NamedTuple):
 def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
     """Index only the cited identifiers, without promoting a lead to a claim."""
     batches_by_step = {step: defaultdict(set) for step in (
-        "recheck_quantity", "metadata_conflict", "verify", *_PUBLICATION_HINTS)}
+        "recheck_quantity", "metadata_conflict", "verify", "document_type", *_PUBLICATION_HINTS)}
     if not any(lead.step in batches_by_step for lead in catalog.leads):
         return _SourceHints({}, {}, {})
     # _Index.inspect sorts each reference (DOI first). Index the few cited
@@ -581,11 +581,20 @@ def _source_hints(catalog: Catalog, sentences: list[dict]) -> _SourceHints:
     for step, label in _PUBLICATION_HINTS.items():
         for ids, runs in batches_by_step[step].items():
             signals[ids].append(f"第 {numbers(runs)} 批{label}。")
-    publication = {
-        ids: (f"按正文所引 {_cited_labels(ids)} 查到同号记录。{''.join(messages)}核清前请勿引用。"
-              "若有 review_queue.csv，请在同一行整格匹配所引编号，核对原文和通知各自的编号及影响范围。")
-        for ids, messages in signals.items()
-    }
+    type_batches = batches_by_step["document_type"]
+
+    def publication_hint(ids: tuple[str, ...]) -> str:
+        messages = "".join(signals.get(ids, ()))
+        advice = "核对原文和通知各自的编号及影响范围。" if messages else ""
+        # A title containing "correction" may describe a technical method.
+        # Only the queue action, never the title itself, warrants this hint.
+        if runs := type_batches.get(ids):
+            messages += f"第 {numbers(runs)} 批需核对文献类型。"
+            advice += "查看建议操作为“核对文献类型”的行，对照题名、文献类型和“下一步”。"
+        return (f"按正文所引 {_cited_labels(ids)} 查到同号记录。{messages}核清前请勿引用。"
+                f"若有 review_queue.csv，请在同一行整格匹配所引编号，{advice}")
+
+    publication = {ids: publication_hint(ids) for ids in signals.keys() | type_batches.keys()}
     for ids, runs in batches_by_step["verify"].items():
         if ids not in hints and ids not in conflict_hints and ids not in publication:
             hints[ids] = (f"第 {numbers(runs)} 批有与所引编号相同的待核验记录，核实前请勿引用。"
