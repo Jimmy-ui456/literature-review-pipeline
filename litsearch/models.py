@@ -1,7 +1,39 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
+from types import MappingProxyType
 from typing import Any
+
+from .source_notices import checked_link
+
+
+SOURCE_QUARANTINE = "来源返回了未请求的记录或同一标识符的冲突内容，仅供排查"
+OUTSIDE_SNAPSHOT_SCOPE = "所选批次不含该查询，身份待核实"
+IDENTIFIER_CONFLICT = "同标识符元数据冲突，保留隔离待核实"
+MERGED_CITATION_CONFLICT = "合并前的书目定位信息不一致，请核对原始题录"
+MERGED_AUTHOR_CONFLICT = "合并前的首位作者不同，请核对原始署名顺序"
+
+
+@dataclass(slots=True)
+class BibliographyRow:
+    """One file position for round-trip checks. No abstract, URL or review state."""
+
+    position: int
+    title: str
+    doi: str
+    pmid: str
+    authors: list[str]
+    year: str
+    journal: str
+    volume: str
+    issue: str
+    pages: str
+    publication_types: list[str]
+    publisher: str
+    article_number: str
+    standard_numbers: list[str]
+    pmcid: str = ""
+    notice_labels: tuple[str, ...] = ()
 
 
 @dataclass
@@ -48,32 +80,46 @@ class Record:
     review_status: str = "pending"
     review_notes: str = ""
     publication_types: list[str] = field(default_factory=list)
+    publisher: str = ""
+    article_number: str = ""
+    standard_numbers: list[str] = field(default_factory=list)
+    source_notices: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, item: dict[str, Any]) -> "Record":
         """Load old and new JSON rows while rejecting malformed field types."""
 
-        allowed = {item_field.name for item_field in fields(cls)}
+        allowed = _RECORD_TYPES if cls is Record else {f.name for f in fields(cls)}
         values = {key: value for key, value in item.items() if key in allowed}
         if not isinstance(values.get("title"), str) or not values["title"].strip():
             raise ValueError("record.title must be a nonempty string")
-        sample = cls(title="sample")
+        # Subclasses can supply their own fields and default factories.
+        sample = None if cls is Record else cls(title="sample")
         for key, value in values.items():
-            default = getattr(sample, key)
-            if type(value) is not type(default):
-                raise ValueError(f"record.{key} must be {type(default).__name__}")
-            if isinstance(default, list):
+            expected = _RECORD_TYPES[key] if sample is None else type(getattr(sample, key))
+            if type(value) is not expected:
+                raise ValueError(f"record.{key} must be {expected.__name__}")
+            if isinstance(value, list):
+                if expected is list and not value:
+                    continue
                 element_type = int if key == "results_pages" else (
-                    dict if key in {"identity_checks", "evidence"} else str
+                    dict if key in {"identity_checks", "evidence", "source_notices"} else str
                 )
                 if any(type(element) is not element_type for element in value):
                     raise ValueError(f"record.{key} contains invalid elements")
                 if key == "results_pages" and any(page < 1 for page in value):
                     raise ValueError("results_pages must contain positive page numbers")
+                if key == "source_notices" and any(not checked_link(link) for link in value):
+                    raise ValueError("Invalid source notice")
         return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def input_conflicts(self) -> list[str]:
+        return [w for w in (IDENTIFIER_CONFLICT, MERGED_CITATION_CONFLICT, MERGED_AUTHOR_CONFLICT)
+                if w in self.processing_warnings]
 
     def clear_derived_fields(self) -> None:
         """Drop values produced by an older pipeline run, keeping source metadata."""
@@ -90,8 +136,17 @@ class Record:
         self.screening_reasons = []
         self.results_pages = []
         self.duplicate_keys = []
-        self.processing_warnings = []
+        # Preserve only fixed input restrictions. Re-importing a merged
+        # candidate cannot recover the original, contradictory observations.
+        quarantine = [SOURCE_QUARANTINE] if SOURCE_QUARANTINE in self.processing_warnings else []
+        self.processing_warnings = quarantine + self.input_conflicts
         self.clear_trust_fields()
+
+    def invalidate_evidence(self) -> None:
+        """Rebuild from the current sources before reapplying an inclusion."""
+        self.evidence = []
+        if self.review_status == "approved":
+            self.review_status, self.review_notes = "pending", ""
 
     def clear_trust_fields(self) -> None:
         """Imported JSON is not an authority; re-establish these fields on every run."""
@@ -106,6 +161,15 @@ class Record:
         self.evidence = []
         self.review_status = "pending"
         self.review_notes = ""
+
+
+def _record_types():
+    """Share field types only. Each record still owns its default lists and review state."""
+    sample = Record(title="sample")
+    return MappingProxyType({f.name: type(getattr(sample, f.name)) for f in fields(Record)})
+
+
+_RECORD_TYPES = _record_types()
 
 
 @dataclass(frozen=True)

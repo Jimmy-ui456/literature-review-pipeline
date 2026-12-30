@@ -2,6 +2,18 @@
 
 `python` 使用 SKILL.md 选定的解释器，文件路径替换为本次实际输入。主包只需基础依赖，运行目录与源码可不同；所有输入和输出建议用绝对路径。程序不自动下载安装外部桌面软件。
 
+## 专业词检索
+
+只规划时执行第一条。用户要求实际检索时执行第二条。第三条在已有检索结果后离线导入。
+
+```text
+python -m litsearch.discovery --keyword "photonic crystal fiber" --keyword "photonic crystal fibre" --source crossref --page-size 5 --max-pages 4 --out-dir runs/plan
+python -m litsearch.discovery --keyword "photonic crystal fiber" --keyword "photonic crystal fibre" --source crossref --page-size 5 --max-pages 4 --online --out-dir runs/search
+python -m litsearch --from-discovery runs/search --out-dir runs/screen
+```
+
+查看 `discovery.json` 中的覆盖、截断和错误。导入后从 `review_overview.html` 和 `review_queue.csv` 开始核对。用 `query_coverage.csv` 查看各检索词的贡献，用 `keyword_gaps.csv` 查看可能漏掉的写法，出现导入异常时再看 `import_issues.csv`。
+
 ## 首次检索
 
 ```text
@@ -54,3 +66,5 @@ python -m litsearch.discovery_bridge discovery-live/discovery.json --out-dir dis
 discovery：0 表示所请求的计划或预算内工作完成，2 表示 partial，1 表示失败。必须从报告判断是否真实联网，不能把 offline_plan 说成“已检索”。
 
 每次输出提供 literature_candidates.csv/.xlsx、identity_audit.csv 及本次相关的证据卡/人工模板；review_ready.json 可能合理为空。不要为填满最终参考文献清单而降低门禁。
+
+若还要按综述问题安排下一轮阅读和写作，按[综述编排](synthesis.md)将完整主管线结果作为输入。

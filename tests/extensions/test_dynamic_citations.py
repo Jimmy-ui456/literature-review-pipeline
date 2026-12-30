@@ -128,6 +128,136 @@ class DynamicCitationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             numeric_refs("[6–2]")
 
+    def test_separate_bracket_range_requires_interior_mapping_and_keeps_neighbors(self):
+        docx(self.source, ["Left [1]", "–", "[3], [5] right."])
+        refs = {str(n): f"10.1000/r{n}" for n in (1, 2, 3, 5)}
+        self.assertEqual(scan(self.source)["unresolved_numeric"], ["[1]–[3], [5]"])
+        with self.assertRaisesRegex(ValueError, "mapping"):
+            scan(self.source, {k: v for k, v in refs.items() if k != "2"})
+        plan = prepare(self.source, [item(v, "ABCD000" + k) for k, v in refs.items()], references=refs)
+        self.assertEqual(plan["groups"][0]["dois"], list(refs.values()))
+        convert(plan, self.output)
+        body = document_root(self.output).find(f".//{{{W}}}p")
+        self.assertEqual(paragraph_text(body), "Left [1,2,3,4] right.")
+
+    def test_distinct_numeric_ids_must_never_collapse_onto_one_reference(self):
+        refs = {"1": "10.1000/Test", "2": "https://doi.org/10.1000/test"}
+        for line in ("Claim [1,2].", "Claim [1] then [2].", "Claim [1]–[2]."):
+            with self.subTest(line=line):
+                docx(self.source, [line])
+                with self.assertRaisesRegex(ValueError, "Multiple reference numbers"):
+                    prepare(self.source, [item()], references=refs)
+        docx(self.source, ["Same reference [1] then [1]."])
+        plan = prepare(self.source, [item()], references=refs)
+        self.assertTrue(plan["ready"])
+        self.assertEqual(len(plan["groups"]), 2)
+
+    def test_url_indices_wrapped_dois_and_unclosed_clusters(self):
+        docx(self.source, ["See https://example.org/a[4] and 10.1234/x[7] then ",
+                           "[DOI: (https://doi.org/10.1000/foo(2024))]."])
+        result = scan(self.source)
+        self.assertFalse(result["unresolved_numeric"])
+        self.assertEqual(result["dois"], ["10.1000/foo(2024)"])
+        for display in ("[1,3", "[1]–[3", "[2,4–5."):
+            with self.subTest(display=display):
+                docx(self.source, ["Use [DOI: 10.1000/test] and ", display])
+                with self.assertRaisesRegex(ValueError, "Unclosed"):
+                    prepare(self.source, [item()])
+        docx(self.source, ["Model [0.91] and estimate [0.81, 0.92] are unrelated."])
+        self.assertFalse(scan(self.source)["unresolved_numeric"])
+
+    def test_explicit_doi_never_selects_a_different_suffix_or_case_variant(self):
+        for display, expected, wrong in (
+            ("10.1234/Study.", "10.1234/study.", "10.1234/study"),
+            ("10.1234/Study,", "10.1234/study,", "10.1234/study"),
+            ("10.1234/Study，", "10.1234/study，", "10.1234/study"),
+            ("10.1234/Study)", "10.1234/study)", "10.1234/study"),
+            ("10.1234/ÄBC", "10.1234/Äbc", "10.1234/äbc"),
+            ("https://doi.org/10.1234/A%23B", "10.1234/a#b", "10.1234/a%23b"),
+            ("https://doi.org/10.1234/A%3BB", "10.1234/a;b", "10.1234/a"),
+            ("https://doi.org/10.1234/A%2CB", "10.1234/a,b", "10.1234/a"),
+            ("https://doi.org/10.1234%2FA%2523B", "10.1234/a%23b", "10.1234/a#b"),
+            ("10.1234/A%23B", "10.1234/a%23b", "10.1234/a#b"),
+        ):
+            with self.subTest(display=display):
+                docx(self.source, [f"Use [DOI: {display}]."])
+                self.assertEqual(scan(self.source)["dois"], [expected])
+                self.assertFalse(prepare(self.source, [item(wrong)])["ready"])
+                plan = prepare(self.source, [item(wrong), item(expected, "BCDE2345")])
+                self.assertTrue(plan["ready"])
+                self.assertEqual(plan["bindings"][expected]["key"], "BCDE2345")
+                docx(self.source, ["Use [1]."])
+                self.assertEqual(scan(self.source, {"1": display})["dois"], [expected])
+
+    def test_chinese_url_boundaries_and_mixed_brackets_do_not_produce_partial_plans(self):
+        from litsearch.engineering import _citations
+        for token in ("https://example.org/abc[4]", "10.1234%2Fdata[4]", "10.1234/abc<1:X[4]>",
+                      "https://doi.org/10.1234/abc<1:X[4]>"):
+            with self.subTest(token=token):
+                text = f"参见 {token}。另一个结论［1］。"
+                docx(self.source, [text])
+                self.assertEqual(scan(self.source)["unresolved_numeric"], ["［1］"])
+                self.assertEqual(_citations(text), {"1"})
+        for display in ("［1]", "[1］", "[1]–［3]", "[1]–3", "[1]–3]"):
+            with self.subTest(display=display):
+                docx(self.source, ["[DOI: 10.1000/test] and " + display])
+                with self.assertRaises(ValueError):
+                    prepare(self.source, [item()], references={"1": "10.1000/test"})
+        docx(self.source, ["[DOI: https://doi.org/10.1234/abc%GG]"])
+        with self.assertRaises(ValueError):
+            scan(self.source)
+        for joined in ("10.1234/a,10.1234/b", "10.1234/a;10.1234/b"):
+            with self.subTest(joined=joined):
+                docx(self.source, ["Use [1]."])
+                with self.assertRaises(ValueError):
+                    scan(self.source, {"1": joined})
+        docx(self.source, ["[DOI: 10.1234/a,10.1234/b]"])
+        with self.assertRaises(ValueError):
+            scan(self.source)
+
+    def test_huge_or_illegal_groups_are_rejected_before_mapping(self):
+        for display in ("[" + ",".join(["1"] * 4200) + "]", "[1–502]", "[1]–[502]", "[3–4]–[5]"):
+            with self.subTest(length=len(display)), self.assertRaises(ValueError):
+                rendered_numbers(display)
+        self.assertEqual(len(rendered_numbers("[1–501]")), 501)
+
+    def test_same_five_paper_document_in_word_and_report_preflight(self):
+        from litsearch.engineering import audit_report, load_protocol
+        catalog = self.root / "sources.json"
+        bindings = {i: item_binding(item(f"10.1234/ml-{i}", f"ABCD000{i}")) for i in range(1, 6)}
+        sources = [{"id": str(i), "doi": row["doi"], "kind": "research", "access_level": "abstract",
+                    "urls": ["https://example.org/paper/" + str(i)], "citation": "Synthetic benchmark",
+                    "audit_note": "offline fixture"} for i, row in bindings.items()]
+        catalog.write_text(json.dumps({"schema_version": 1, "sources": sources}), encoding="utf8")
+        et = xml_module()
+        for display in ("[1,3–5]", "[1], [3–5]", "[1], [3]–[5]"):
+            with self.subTest(display=display):
+                root = et.Element(f"{{{W}}}document", nsmap={"w": W})
+                body = et.SubElement(root, f"{{{W}}}body")
+                for label, numbers in ((display, (1, 3, 4, 5)), ("[2]", (2,))):
+                    p = et.SubElement(body, f"{{{W}}}p")
+                    items = [{"uris": [bindings[i]["uri"]], "itemData": bindings[i]["itemData"]} for i in numbers]
+                    payload = {"citationID": "test" + str(numbers[0]), "citationItems": items}
+                    p.extend(field_runs("ADDIN ZOTERO_ITEM CSL_CITATION " + json.dumps(payload), label))
+                heading = et.SubElement(body, f"{{{W}}}p")
+                et.SubElement(et.SubElement(heading, f"{{{W}}}r"), f"{{{W}}}t").text = "参考文献"
+                for i, binding in bindings.items():
+                    p = et.SubElement(body, f"{{{W}}}p")
+                    runs = field_runs("ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY",
+                                      f"[ {i} ] Synthetic benchmark. doi:{binding['doi']}.")
+                    p.extend(runs[0 if i == 1 else 3:None if i == 5 else -1])
+                with ZipFile(self.output, "w") as archive:
+                    archive.writestr("word/document.xml", xml_bytes(root))
+                before = sha256(self.output)
+                result = verify(self.output)
+                self.assertTrue(result["numeric_correspondence_verified"], result["errors"])
+                self.assertEqual(result["number_to_doi"], {str(i): b["doi"] for i, b in bindings.items()})
+                report = audit_report(self.output, catalog, load_protocol("wet_etch"))
+                self.assertEqual(report["hard_issues"], [])
+                self.assertEqual(report["uncited_reference_numbers"], [])
+                self.assertEqual(report["inputs"]["document"]["sha256"], before)
+                self.assertEqual(sha256(self.output), before)
+
     def test_identity_and_remote_api_guard(self):
         broken = item()
         broken["csljson"] = json.dumps([{"DOI": "10.1000/wrong"}])

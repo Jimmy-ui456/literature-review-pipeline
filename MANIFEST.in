@@ -1,7 +1,13 @@
 include LICENSE .gitignore README.md CONTRIBUTING.md LICENSE-CANDIDATE.txt LICENSE-STATUS.md pyproject.toml MANIFEST.in release_allowlist.json
+include Sync-DeepSeek.cmd
+include Library-Assistant.cmd
+include Public-Search.cmd
+include package.json
+recursive-include dsh *.js *.yml *.md *.svg
+recursive-include locale *.json
 recursive-include litsearch *.py *.json
 recursive-include litsearch_zotero *.py
-recursive-include tests *.py
+recursive-include tests *.py *.mjs
 recursive-include examples/synthetic *.json
 recursive-include docs *.md
 recursive-include scripts *.py

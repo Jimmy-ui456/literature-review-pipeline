@@ -1,0 +1,34 @@
+{
+  "name": "dsh-literature-search",
+  "version": "1.0.0",
+  "description": "Literature search, table extraction and Word/Zotero citations for DeepSeek Harness.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dsh/host.js",
+  "exports": {
+    ".": "./dsh/host.js",
+    "./client": "./dsh/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./dsh/icon.svg",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./dsh/cordis.patch.yml"
+  },
+  "files": [
+    "dsh", "locale/*.json", "skills/*/SKILL.md", "skills/*/references/*.md",
+    "litsearch/**/*.py", "litsearch/profiles/*.json", "litsearch_zotero/**/*.py",
+    "scripts/dsh_run.py", "pyproject.toml", "docs/DEEPSEEK_HARNESS.md", "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jimmy-ui456/literature-review-pipeline.git"
+  },
+  "engines": { "dsh": ">=0.3.0-rc.3 <0.4.0" },
+  "dsh": {
+    "bundle": { "patch": "./dsh/cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-plugin-manager"]
+    }
+  }
+}

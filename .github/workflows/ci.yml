@@ -22,14 +22,20 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install package and build tools
         run: python -m pip install --upgrade pip build "setuptools>=77" "wheel>=0.45,<1"
+      - name: Validate the DSH plugin host, update controls and outline editor
+        run: node --test tests/test_dsh_plugin.mjs tests/test_synthesis_editor.mjs
       - name: Generate and gate release from the source checkout
         run: python scripts/build_release.py --out-dir dist/ci-release
       - name: Install built wheel
-        run: python -m pip install --force-reinstall "dist/ci-release/artifacts/d_pan_literature_pipeline-3.0.0-py3-none-any.whl[parsing,test,citations]"
+        run: python -m pip install --force-reinstall "dist/ci-release/artifacts/d_pan_literature_pipeline-3.0.0-py3-none-any.whl[parsing,test,citations,writing]"
       - name: Install OCR engine for synthetic integration checks
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr
-      - name: Validate installed wheel outside checkout
-        run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo
+      - name: Validate installed wheel and require real OCR
+        if: runner.os == 'Linux'
+        run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo --require-ocr
+      - name: Validate installed wheel
+        if: runner.os != 'Linux'
+        run: python -X utf8 dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo

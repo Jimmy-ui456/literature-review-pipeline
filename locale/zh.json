@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "文献检索与证据整理",
+    "description": "检索与核对文献、提取论文表格、检查 Word 和 Zotero 引文。运行工具需要 Python 3.10+ 和相应依赖。",
+    "detail": "dsh/guide.zh.md"
+  }
+}

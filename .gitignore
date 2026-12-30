@@ -8,6 +8,10 @@ tmp/
 *.egg-info/
 
 # Local runs and credentials
+.dsh/
+.litsearch-cache/
+runs/
+validation/
 outputs/
 outputs_*/
 pdf_library/

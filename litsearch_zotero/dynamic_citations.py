@@ -19,12 +19,19 @@ from urllib.request import ProxyHandler, Request, build_opener
 import uuid
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
+from litsearch.citation_numbers import (BIBLIOGRAPHY_TOKEN, REFERENCE_LABEL, bibliography_heading,
+                                        bibliography_dois, bracket_matches, numeric_refs as numeric_refs,
+                                        ordinary_field_text_nodes, word_field_mask,
+                                        rendered_numbers, word_citation_types, word_piece, word_text)
+from litsearch.core import norm_doi as canonical_doi
+
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 CP = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
 VT = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
 NS = {"w": W}
-DOI_RE = re.compile(r"10\.\d{4,9}/[^\s;,，；\]<>]+", re.I)
-BRACKETS = re.compile(r"\[[^\[\]\r\n]+\]")
+_DOI_START = r"(?ai:https?://(?:dx\.)?doi\.org/)?10\.[0-9]{4,9}(?:/|%2[fF])"
+DOI_RE = re.compile(r"(?<![A-Za-z0-9])" + _DOI_START + r"[^\s;；\]<>]+")
+_JOINED_NAMES = re.compile(r"[,，;；]" + _DOI_START)
 SCHEMA = "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
 DEFAULT_STYLE = "http://www.zotero.org/styles/ieee"
 ITEM_URI = re.compile(r"http://zotero\.org/(?:users/(?:local/[A-Za-z0-9]+|\d+)|groups/\d+)/items/[A-Z0-9]{8}")
@@ -61,7 +68,21 @@ def sha256(path: Path) -> str:
 def norm_doi(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("DOI must be a string")
-    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I).lower()
+    name = canonical_doi(value.strip())
+    # A citation or metadata field must never stand for a list of identifiers.
+    return "" if _JOINED_NAMES.search(name) else name
+
+
+def _explicit_doi(part: str, token: str) -> str:
+    """A bracketed identifier is a field. Only peel a visible enclosing pair."""
+    prefix = part[:part.index(token)].rstrip()
+    for left, right in (("(", ")"), ("（", "）")):
+        if prefix.endswith(left) and token.endswith(right) and token.count(right) > token.count(left):
+            token = token[:-1]
+    doi = norm_doi(token)
+    if not doi:
+        raise ValueError("Incomplete display DOI")
+    return doi
 
 
 def strict_json(value):
@@ -169,49 +190,34 @@ def document_root(path: Path):
 
 
 def paragraph_text(paragraph) -> str:
-    return "".join(paragraph.xpath(".//w:t/text()", namespaces=NS))
-
-
-def numeric_refs(text: str) -> list[str]:
-    if not re.fullmatch(r"\[\s*\d+(?:\s*[-–—]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—]\s*\d+)?)*\s*\]", text):
-        if re.fullmatch(r"\[[\d\s,，–—\-]+\]", text):
-            raise ValueError("Invalid numeric citation syntax")
-        return []
-    result = []
-    for part in re.split(r"[,，]", text[1:-1]):
-        limits = re.split(r"[-–—]", part.strip())
-        a, b = int(limits[0]), int(limits[-1])
-        if not 0 < a <= b <= a + 500:
-            raise ValueError("Invalid or oversized citation range")
-        result.extend(str(n) for n in range(a, b + 1))
-    if len(result) != len(set(result)):
-        raise ValueError("Duplicate reference numbers in citation")
-    return result
-
-
-def rendered_numbers(text: str) -> list[str]:
-    """Read numeric CSL results including IEEE's separate bracket pairs."""
-    text = re.sub(r"\]\s*[-–—]\s*\[", "–", text.strip())
-    if not re.fullmatch(r"\[\d[\d\s,，–—\-]*\](?:\s*[,，]\s*\[\d[\d\s,，–—\-]*\])*", text):
-        return []
-    return [n for part in re.findall(r"\[[^\]]+\]", text) for n in numeric_refs(part)]
+    return word_text(paragraph)
 
 
 def scan(path: Path, references: dict | None = None) -> dict:
+    inventory, _ = _scan(path, references, converting=False)
+    return inventory
+
+
+def _scan(path: Path, references: dict | None, *, converting: bool) -> tuple[dict, int | None]:
     if references is not None and (not isinstance(references, dict) or any(
             not isinstance(n, str) or not re.fullmatch(r"[1-9]\d*", n)
-            or not isinstance(d, str) or not DOI_RE.fullmatch(norm_doi(d)) for n, d in references.items())):
+            or not isinstance(d, str) or not norm_doi(d) for n, d in references.items())):
         raise ValueError("References must map positive reference-number strings to complete DOI strings")
     root = document_root(path)
+    ordinary = ordinary_field_text_nodes(root) if converting else set()
+    first_overlap = None
     groups, unresolved_numeric = [], []
+    used_dois = {}
     in_bibliography = False
     for index, paragraph in enumerate(root.xpath("/w:document/w:body//w:p", namespaces=NS)):
-        text = paragraph_text(paragraph)
-        if text.strip() in {"参考文献", "References", "Bibliography"}:
-            in_bibliography = True
         if in_bibliography:
             continue
-        for match in BRACKETS.finditer(text):
+        text = paragraph_text(paragraph)
+        if heading := bibliography_heading(text):
+            in_bibliography = True
+            text = text[:heading.start()]
+        field_mask = None
+        for match in bracket_matches(text):
             dois = []
             if DOI_RE.search(match[0]):
                 for part in re.split(r"[;；]", match[0][1:-1]):
@@ -221,18 +227,25 @@ def scan(path: Path, references: dict | None = None) -> dict:
                     tail = part[part.find(matches[0]) + len(matches[0]):].strip()
                     if tail.strip(".,，。 "):
                         raise ValueError("Unexpected text after a DOI may contain another source; use one DOI per semicolon-delimited source")
-                    dois.append(norm_doi(matches[0]))
+                    dois.append(_explicit_doi(part, matches[0]))
                 dois = list(dict.fromkeys(dois))
-            elif references is None and numeric_refs(match[0]):
-                unresolved_numeric.append(match[0])
-            if not dois and references is not None:
-                ids = numeric_refs(match[0])
-                if ids:
+            elif ids := rendered_numbers(match[0]):
+                if references is None:
+                    unresolved_numeric.append(match[0])
+                else:
                     missing = [n for n in ids if n not in references]
                     if missing:
                         raise ValueError(f"No explicit DOI mapping for reference numbers: {missing}")
-                    dois = list(dict.fromkeys(norm_doi(references[n]) for n in ids))
+                    for n in ids:
+                        doi = norm_doi(references[n])
+                        if used_dois.setdefault(doi, n) != n:
+                            raise ValueError(f"Multiple reference numbers map to one DOI: {used_dois[doi]}, {n}")
+                        dois.append(doi)
             if dois:
+                if ordinary and first_overlap is None and field_mask is None:
+                    field_mask = word_field_mask(paragraph, ordinary)
+                if field_mask and field_mask.find(b"\x01", match.start(), match.end()) >= 0:
+                    first_overlap = index + 1
                 groups.append({"paragraph": index, "start": match.start(), "end": match.end(),
                                "original": match[0], "dois": dois})
     field_codes = root.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS)
@@ -247,7 +260,14 @@ def scan(path: Path, references: dict | None = None) -> dict:
             "groups": groups, "dois": list(dict.fromkeys(d for g in groups for d in g["dois"])),
             "existing_fields": field_codes, "unresolved_numeric": unresolved_numeric,
             "references": references,
-            "existing_bibliography": in_bibliography}
+            "existing_bibliography": in_bibliography}, first_overlap
+
+
+def _check_field_overlap(paragraph: int | None) -> None:
+    # Existing citation fields require a different remedy and take precedence.
+    if paragraph is not None:
+        raise ValueError(f"Citation in paragraph {paragraph} intersects a Word field; "
+                         "check the field in Word before conversion")
 
 
 def item_binding(row: dict) -> dict:
@@ -265,7 +285,7 @@ def item_binding(row: dict) -> dict:
     if uri.rsplit("/", 1)[-1] != row["key"]:
         raise ValueError("Zotero item key/URI mismatch")
     doi = norm_doi(data.get("DOI", ""))
-    if not DOI_RE.fullmatch(doi) or doi != norm_doi(csl.get("DOI", "")):
+    if not doi or doi != norm_doi(csl.get("DOI", "")):
         raise ValueError(f"Zotero/CSL DOI mismatch: {row['key']}")
     if not csl.get("title") or not csl.get("issued") or not csl.get("author"):
         raise ValueError(f"Incomplete author/title/year metadata: {row['key']}")
@@ -278,14 +298,15 @@ def item_binding(row: dict) -> dict:
 
 def prepare(path: Path, snapshot: list[dict], selections: dict | None = None,
             references: dict | None = None, style: str = DEFAULT_STYLE) -> dict:
-    result = scan(path, references)
+    result, overlap = _scan(path, references, converting=True)
     if not result["groups"]:
         raise ValueError("No explicit DOI citations found; numeric citations require --references JSON")
     if result["unresolved_numeric"]:
         raise ValueError("Static numeric citations require an explicit --references mapping; mixed citations cannot be partially converted")
     codes = "".join(result["existing_fields"])
-    if "ZOTERO_" in codes or "EN.CITE" in codes:
+    if word_citation_types(codes):
         raise ValueError("Document already contains citation fields; use the Word plugin instead of reconverting")
+    _check_field_overlap(overlap)
     if not isinstance(style, str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", style):
         raise ValueError("Style must be a Zotero style identifier URL")
     if not isinstance(snapshot, list) or any(not isinstance(r, dict) or not isinstance(r.get("data"), dict) for r in snapshot):
@@ -349,7 +370,7 @@ def replace_span(paragraph, start: int, end: int, nodes: list) -> None:
     """Replace only simple text runs touched by the span; preserve other XML."""
     cursor, touched = 0, []
     for child in paragraph:
-        text = "".join(child.xpath(".//w:t/text()", namespaces=NS))
+        text = word_text(child)
         stop = cursor + len(text)
         if text and start < stop and end > cursor:
             if child.tag != f"{{{W}}}r" or any(c.tag not in {f"{{{W}}}rPr", f"{{{W}}}t", f"{{{W}}}lastRenderedPageBreak"} for c in child):
@@ -415,6 +436,22 @@ def set_preferences(members: dict[str, bytes], style: str) -> None:
         members["_rels/.rels"] = xml_bytes(rels)
 
 
+_LATER_SECTION = re.compile(
+    r"^(?:(?:Appendix|Appendices|Acknowledg(?:e?ments?)?|Supplement(?:ary|al|s)?|Supporting\s+Information)\b"
+    r"|附录|致谢|补充材料|补充信息)", re.I)
+
+
+def _starts_section(paragraph) -> bool:
+    """Check the whole visible paragraph before removing a reference-list tail."""
+    styles = paragraph.xpath("./w:pPr/w:pStyle/@w:val", namespaces=NS)
+    if any(re.match(r"heading|标题", style, re.I) for style in styles):
+        return True
+    # Outline levels 0–8 denote headings even with a custom style. 9 is body text.
+    if any(level != "9" for level in paragraph.xpath("./w:pPr/w:outlineLvl/@w:val", namespaces=NS)):
+        return True
+    return any(_LATER_SECTION.match(line.lstrip()) for line in paragraph_text(paragraph).splitlines())
+
+
 def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> dict:
     et = xml_module()
     if output.suffix.lower() != ".docx":
@@ -428,12 +465,13 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         raise ValueError("Output must be a new file; source is never overwritten")
     if sha256(source) != plan["input_sha256"]:
         raise ValueError("Source changed after planning; prepare again")
-    fresh = scan(source, plan.get("references"))
+    fresh, overlap = _scan(source, plan.get("references"), converting=True)
     if any(plan.get(key) != fresh[key] for key in ("groups", "dois", "input_sha256", "existing_bibliography")):
         raise ValueError("Plan citation inventory no longer matches a fresh scan")
     codes = "".join(fresh["existing_fields"])
-    if "ZOTERO_" in codes or "EN.CITE" in codes or fresh["unresolved_numeric"]:
+    if word_citation_types(codes) or fresh["unresolved_numeric"]:
         raise ValueError("Plan cannot bypass existing-field or unresolved-citation checks")
+    _check_field_overlap(overlap)
     if not isinstance(plan.get("style"), str) or not re.fullmatch(r"https?://www\.zotero\.org/styles/[a-z0-9-]+", plan["style"]):
         raise ValueError("Invalid citation style in plan")
     if not plan["groups"] or not isinstance(plan.get("bindings"), dict) or set(plan["bindings"]) != set(plan["dois"]):
@@ -460,6 +498,16 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
             if norm_doi(binding["itemData"].get("DOI", "")) != doi:
                 raise ValueError("Binding DOI mismatch")
     expected = [paragraph_text(p) for p in paragraphs]
+    body = root.find(f"{{{W}}}body")
+    headings = [p for p, text in zip(paragraphs, expected) if bibliography_heading(text)]
+    if headings:
+        if not replace_bibliography:
+            raise ValueError("Existing reference list: review it and explicitly pass --replace-bibliography")
+        heading = headings[0]
+        if (len(headings) != 1 or heading.getparent() is not body or
+                paragraph_text(heading).strip() not in {"参考文献", "References", "Bibliography"}):
+            raise ValueError("Use one separate top-level paragraph for the bibliography heading "
+                             "(References, Bibliography or 参考文献) before replacing it")
     for group in sorted(plan["groups"], key=lambda g: (g["paragraph"], g["start"]), reverse=True):
         par = paragraphs[group["paragraph"]]
         display = "[" + ",".join(str(order[d]) for d in group["dois"]) + "]"
@@ -472,7 +520,7 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         props = None
         cursor = 0
         for child in par:
-            t = "".join(child.xpath(".//w:t/text()", namespaces=NS))
+            t = word_text(child)
             if cursor <= group["start"] < cursor + len(t):
                 props = child.find(f"{{{W}}}rPr")
                 break
@@ -483,21 +531,12 @@ def convert(plan: dict, output: Path, *, replace_bibliography: bool = False) -> 
         expected[i] = expected[i][:group["start"]] + display + expected[i][group["end"]:]
     if expected != [paragraph_text(p) for p in paragraphs]:
         raise ValueError("Unexpected text changes outside citation spans")
-    body = root.find(f"{{{W}}}body")
-    headings = [p for p in list(body) if p.tag == f"{{{W}}}p" and paragraph_text(p).strip()
-                in {"参考文献", "References", "Bibliography"}]
     if headings:
-        if not replace_bibliography:
-            raise ValueError("Existing reference list: review it and explicitly pass --replace-bibliography")
-        heading = headings[-1]
         following = list(body)[body.index(heading) + 1:]
         if any(x.tag not in {f"{{{W}}}p", f"{{{W}}}sectPr"} for x in following):
             raise ValueError("Reference-list tail contains non-paragraph content")
         for paragraph in following:
-            text = paragraph_text(paragraph).strip()
-            styles = paragraph.xpath("./w:pPr/w:pStyle/@w:val", namespaces=NS)
-            if any(re.match(r"heading|标题", s, re.I) for s in styles) or re.match(
-                    r"^(?:Appendix|Acknowledg|Supplement|附录|致谢)\b", text, re.I):
+            if _starts_section(paragraph):
                 raise ValueError("Reference-list tail contains another section; do not replace it automatically")
         for child in following:
             if child.tag != f"{{{W}}}sectPr":
@@ -553,19 +592,20 @@ def _main_field_coverage(root) -> dict:
             elif kind == "end":
                 depth = max(0, depth - 1)
             if paragraph is not None:
-                outside.setdefault(paragraph, []).append("\n")
+                # A field boundary cannot complete a bracket or end a real line.
+                outside.setdefault(paragraph, []).append("\x00")
         elif el.tag == f"{{{W}}}fldSimple":
             if paragraph is not None:
-                outside.setdefault(paragraph, []).append("\n")
-        elif el.tag == f"{{{W}}}t" and not depth and paragraph is not None:
+                outside.setdefault(paragraph, []).append("\x00")
+        elif not depth and paragraph is not None and (piece := word_piece(el)):
             if not any(p.tag == f"{{{W}}}fldSimple" for p in el.iterancestors()):
-                outside.setdefault(paragraph, []).append(el.text or "")
+                outside.setdefault(paragraph, []).append(piece)
     candidates = []
     paragraphs = root.xpath("//w:p", namespaces=NS)
     for index, paragraph in enumerate(paragraphs):
-        for match in BRACKETS.finditer("".join(outside.get(paragraph, []))):
+        for match in bracket_matches("".join(outside.get(paragraph, []))):
             try:
-                numbers = numeric_refs(match[0])
+                numbers = rendered_numbers(match[0])
                 valid = True
             except ValueError:
                 numbers, valid = [], False
@@ -574,7 +614,7 @@ def _main_field_coverage(root) -> dict:
                                    "numbers": numbers, "syntax_valid": valid})
     codes = "".join(root.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS))
     warnings = ["static_numeric_candidates_need_classification"] if candidates else []
-    if "EN.CITE" in codes:
+    if "endnote" in word_citation_types(codes):
         warnings.append("endnote_fields_outside_zotero_scope")
     return {"verification_scope": "main_document_zotero_fields",
             "candidate_static_numbers": candidates, "coverage_warnings": warnings,
@@ -591,7 +631,7 @@ def _verify_root(root) -> dict:
     their numeric correspondence is necessarily unverified.
     """
     fields, stack, citations, bibliographies, errors = [], [], [], [], []
-    if root.xpath("//w:fldSimple[contains(@w:instr, 'ZOTERO_')]", namespaces=NS):
+    if any("zotero" in word_citation_types(code) for code in root.xpath("//w:fldSimple/@w:instr", namespaces=NS)):
         errors.append("unsupported_simple_zotero_fields")
     for el in root.iter():
         if el.tag == f"{{{W}}}fldChar":
@@ -608,16 +648,16 @@ def _verify_root(root) -> dict:
                     fields.append(stack.pop())
         elif stack and el.tag == f"{{{W}}}instrText":
             stack[-1]["code"] += el.text or ""
-        elif stack and stack[-1]["result"] and el.tag == f"{{{W}}}t":
-            stack[-1]["display"] += el.text or ""
-        elif stack and stack[-1]["result"] and el.tag == f"{{{W}}}p":
-            stack[-1]["display"] += "\n"
+        elif stack and stack[-1]["result"]:
+            piece = "\n" if el.tag == f"{{{W}}}p" else word_piece(el)
+            if piece:
+                stack[-1]["display"] += piece
     if stack:
         errors.append("unclosed_fields")
     uris, uri_dois, ids, singles, numeric_groups = {}, {}, set(), {}, []
     for f in fields:
         code = f["code"].strip()
-        if "ZOTERO_" in code and (not f["result"] or f["bad_separator"]):
+        if (not f["result"] or f["bad_separator"]) and "zotero" in word_citation_types(code):
             errors.append("invalid_zotero_field_separator")
         if code.startswith("ADDIN ZOTERO_ITEM CSL_CITATION "):
             try:
@@ -648,7 +688,7 @@ def _verify_root(root) -> dict:
                     errors.append("citation_item_identity_invalid")
                     continue
                 doi = norm_doi(raw_doi)
-                if not DOI_RE.fullmatch(doi):
+                if not doi:
                     errors.append("citation_item_identity_invalid")
                     continue
                 if doi in uris and uris[doi] != uri:
@@ -686,7 +726,7 @@ def _verify_root(root) -> dict:
             except ValueError:
                 errors.append("invalid_bibliography_json")
             bibliographies.append(f["display"])
-        elif re.match(r"ADDIN\s+ZOTERO_", code, flags=re.I):
+        elif "zotero" in word_citation_types(code):
             # A valid subset cannot establish a document-level correspondence
             # while a second Zotero field is truncated or uses an unknown type.
             errors.append("unsupported_or_malformed_zotero_field")
@@ -696,7 +736,8 @@ def _verify_root(root) -> dict:
         errors.append("expected_one_bibliography")
     bibliography = bibliographies[0] if len(bibliographies) == 1 else ""
     pending = not bibliography.strip() or "Zotero Refresh" in bibliography
-    entries = re.split(r"\[(\d+)\]", bibliography)
+    entries = REFERENCE_LABEL.split(bibliography)
+    entries[1::2] = [str(int(n)) for n in entries[1::2]]
     bibliography_numbers = entries[1::2]
     used_numbers = {n for refs, _ in numeric_groups for n in refs}
     if bibliography_numbers and set(bibliography_numbers) != used_numbers:
@@ -706,7 +747,7 @@ def _verify_root(root) -> dict:
     bib_map = {}
     for index in range(1, len(entries), 2):
         n, entry = entries[index:index + 2]
-        found = {norm_doi(x.rstrip(".,;。；")) for x in DOI_RE.findall(entry)}
+        found = {doi for token in BIBLIOGRAPHY_TOKEN.findall(entry) for doi in bibliography_dois(token, uris)}
         if found:
             if len(found) != 1 or not found.issubset(uris):
                 errors.append("bibliography_doi_mismatch:" + n)
@@ -749,8 +790,7 @@ def verify(path: Path) -> dict:
                 result["coverage_warnings"].append("unreadable_auxiliary_xml:" + name)
                 continue
             codes = "".join(other.xpath("//w:instrText/text()|//w:fldSimple/@w:instr", namespaces=NS))
-            kinds = [kind for token, kind in (("ZOTERO_", "zotero"), ("EN.CITE", "endnote"))
-                     if token in codes]
+            kinds = word_citation_types(codes)
             if kinds:
                 result["auxiliary_citation_parts"].append({"part": name, "field_types": kinds})
         result["auxiliary_parts_checked"] = True

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import dataclass, field
+from unittest.mock import patch
 
 from litsearch.models import Record
 
@@ -14,6 +16,42 @@ class RecordValidationTests(unittest.TestCase):
     def test_rejects_wrong_list_type(self) -> None:
         with self.assertRaisesRegex(ValueError, "authors"):
             Record.from_dict({"title": "Paper", "authors": "One Author"})
+
+    def test_batch_validation_builds_only_the_requested_records_with_independent_defaults(self):
+        Record.from_dict({"title": "Prior"})
+        with patch.object(Record, "__init__", autospec=True, side_effect=Record.__init__) as build:
+            rows = [Record.from_dict({"title": f"Paper {i}"}) for i in range(4)]
+        self.assertEqual(build.call_count, len(rows))
+        rows[0].authors.append("A")
+        rows[0].identity_checks.append({"status": "matched"})
+        rows[0].evidence.append({"eligible": True})
+        rows[0].review_status = "approved"
+        for row in [*rows[1:], Record.from_dict({"title": "Later"})]:
+            self.assertEqual((row.authors, row.identity_checks, row.evidence), ([], [], []))
+            self.assertEqual(row.review_status, "pending")
+
+    def test_repeated_validation_never_reuses_a_successful_value_check(self):
+        good = {"title": "Study", "results_pages": [1], "relevance_score": 1,
+                "source_notices": [{"source": "pubmed", "type": "incomplete"}]}
+        for name, value in (("authors", ["A", 2]), ("results_pages", [True]), ("results_pages", [0]),
+                            ("relevance_score", True), ("source_notices", [{"type": "incomplete"}]),
+                            ("identity_checks", [None]), ("evidence", ["approved"]), ("title", "  ")):
+            with self.subTest(name=name, value=value):
+                Record.from_dict(good)
+                with self.assertRaises(ValueError):
+                    Record.from_dict({**good, name: value})
+
+    def test_subclass_fields_are_validated_without_changing_base_schema(self):
+        @dataclass
+        class ExtendedRecord(Record):
+            batch: int = 0
+            temporary: str = field(init=False)
+
+        row = {"title": "Study", "batch": 4}
+        self.assertEqual(ExtendedRecord.from_dict(row).batch, 4)
+        with self.assertRaisesRegex(ValueError, "batch"):
+            ExtendedRecord.from_dict({**row, "batch": True})
+        self.assertFalse(hasattr(Record.from_dict(row), "batch"))
 
     def test_clears_old_derived_values_but_keeps_source_metadata(self) -> None:
         record = Record(

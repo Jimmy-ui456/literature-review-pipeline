@@ -5,13 +5,15 @@
 ## 常用命令
 
 ```text
-python -m litsearch.document_parse paper.pdf --pages 3-5 --table-strategy text --ocr off --out-dir table-01
+python -m litsearch.document_parse paper.pdf --pages 3-5 --table-strategy text --ocr off --review-html --review-xlsx --out-dir table-01
 python -m litsearch.document_parse scanned.pdf --pages 3 --ocr auto --language eng+chi_sim --out-dir ocr-01
 python -m litsearch.document_parse table.html --out-dir html-01
 python -m litsearch.document_parse scan.png --ocr always --language eng --out-dir image-01
 ```
 
-页序可用 `--pages 1,3-5`；先核对纸面页码对应关系。PDF 默认 table-strategy=lines、ocr=off，图片在 off 时不能做 OCR。auto 以整页原生文字字符数为阈值（`--min-native-chars` 默认 20），不能检测每个表区域是否为图片。原生页脚超过阈值、目标表却是扫描图时，auto 可能完全不做 OCR；核对目标页后用 `--ocr always --pages ...` 仅处理有关页面。中文语言包缺失时报告缺项，不把错误空文本当作论文无数据。
+页序可用 `--pages 1,3-5`，先核对纸面页码对应关系。PDF 默认 table-strategy=lines、ocr=off。auto 在原生文字少于 `--min-native-chars`（默认 20）时识别整页。文字较多时还可能识别单个表题下方的图片，检查 `pages[].ocr_focus` 和原图确认覆盖。中文语言包缺失时报告缺项。
+
+关键 PDF 扫描页可用 `--ocr always --dpi 200 --ocr-check-dpi 300 --review-xlsx` 比较两次读数。双栏表格漏识别时可加 `--ocr-check-region`。两个读数一致也要核实原图，保留未对齐项。含原文图像的 `table_review.html` 留在本机。
 
 预算参数见 `--help`，包括 `--max-pages`、`--max-input-bytes`、`--max-output-bytes`、`--max-seconds` 等；只在任务需要时调节。`--tesseract` 可指定已存在的引擎，不将用户路径拼成 shell 代码。CLI 在独立进程中执行以落实总时限；不要为省事改为无界循环解析。
 

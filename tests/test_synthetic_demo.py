@@ -140,6 +140,14 @@ class SyntheticDemoTests(unittest.TestCase):
                     run_synthetic_demo.validate_output(out_dir, 2)
             approved_path.write_text(original_approved, encoding="utf-8")
 
+            for suffix, data in (("bib", "@misc{bad, title={Test}}"),
+                                 ("xml", "<xml><records><record/></records></xml>")):
+                artifact = out_dir / f"review_references.{suffix}"
+                original = artifact.read_bytes()
+                artifact.write_text(data, encoding="utf-8")
+                with self.assertRaises(AssertionError):
+                    run_synthetic_demo.validate_output(out_dir, 2)
+                artifact.write_bytes(original)
             ris_path.write_text("TY  - JOUR\nTI  - Not synthetic\nER  -\n", encoding="utf-8")
             with self.assertRaises(AssertionError):
                 run_synthetic_demo.validate_output(out_dir, 2)

@@ -66,6 +66,10 @@ python -m litsearch.engineering audit --document draft.docx --catalog sources.js
 
 `target_material, protected_material, composition, chemistry, temperature, duration, geometry, metric, value, unit, measurement, uncertainty, limitations`。
 
+正文和 Word 引文核验共用数字解析，支持 `[1,3–5]`、`[1], [3]–[5]` 等写法。每个范围都检查中间编号。逆序、重复、过大或格式有误的组合会记为硬问题，不保留组合中的部分编号。数字方括号也可能是数组下标，最终含义需人工核对。
+
+主读数须完整出现在段落和本条快照的原文中。原文的 `82.1%` 不能支持 `2.1%`，不同对象的同单位读数也不能自动互换。原句有多组数据时，可在对应 check 内加入 `attribution`，其中 `evidence_id` 填本条 `source_ids` 的唯一来源编号，`subject` 与 `excerpt` 的填写方式见[归属片段示例](PIPELINE_GUIDE.md#核对数值和归属)。`quantity_checks.csv` 列出复核提示，`result.json` 保存相对原句的读数位置。重复段落不能仅凭同一段落哈希分配不同证据。
+
 参考实验的温度、材料比例、保护层、晶面、测量口径、产品版本与产能测试条件都应保留。EPC和REPC不是自动可互换的单位。8 Å与0.8 nm的等价转换、选择比重算、跨句数据归属等仍需显式人工记录；本版不会自动推断。
 
 ## 如何使用三版回归结果

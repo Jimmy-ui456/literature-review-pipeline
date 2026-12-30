@@ -118,9 +118,15 @@ def validate_output(out_dir: Path, expected_count: int) -> dict:
         raise AssertionError("demo output lost synthetic records")
     if not isinstance(approved, list) or approved != []:
         raise AssertionError("synthetic demo must never produce review-ready records")
-    ris_path = out_dir / "review_references.ris"
-    if not ris_path.is_file() or ris_path.read_text(encoding="utf-8").strip():
-        raise AssertionError("synthetic demo must not produce RIS references")
+    for suffix in ("ris", "bib"):
+        path = out_dir / f"review_references.{suffix}"
+        if not path.is_file() or path.read_text(encoding="utf-8").strip():
+            raise AssertionError(f"synthetic demo must not produce {suffix} references")
+    xml = out_dir / "review_references.xml"
+    if not xml.is_file() or xml.read_text(encoding="utf-8") != (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<xml><records>\n</records></xml>\n'
+    ):
+        raise AssertionError("synthetic demo must have an empty EndNote XML bibliography")
     for record in records:
         required_string_fields = (
             "title", "abstract", "doi", "pmid", "pmcid", "url", "identity_status", "review_status",
