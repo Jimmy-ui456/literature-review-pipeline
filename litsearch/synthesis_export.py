@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 
 from .article_ids import valid_pmid
@@ -114,16 +115,30 @@ def _word(path: Path, title: str, note: str, body: list[tuple[str, str]]) -> boo
             border.getparent().remove(border)
     document.add_paragraph(title, "Title")
     document.add_paragraph(note)
-    # Style ids belong to this document. Resolve each name through python-docx
-    # once, including the implicit default (None), then reuse its XML value.
-    style_ids: dict[str, str | None] = {}
+    # Resolve each paragraph style in this document. Keep blank templates only,
+    # so no text or references can carry over from a previous paragraph.
+    templates = {}
+    element = document.element.body
+    section = element.sectPr
+    append = section.addprevious if section is not None else element.append
+    text_tag = qn("w:t")
     for style, text in body:
-        paragraph = document.add_paragraph(_clean(text))
-        if style not in style_ids:
-            paragraph.style = style
-            style_ids[style] = paragraph._p.style
+        if style not in templates:
+            template = document.add_paragraph()
+            template.style = style
+            blank = template._p
+            element.remove(blank)
+            with_text = deepcopy(blank)
+            with_text.add_r().add_t("")
+            templates[style] = blank, with_text
+        blank, with_text = templates[style]
+        # _clean leaves a single text run with no tabs, breaks or edge spaces.
+        if cleaned := _clean(text):
+            paragraph = deepcopy(with_text)
+            next(paragraph.iter(text_tag)).text = cleaned
         else:
-            paragraph._p.style = style_ids[style]
+            paragraph = deepcopy(blank)
+        append(paragraph)
     document.save(str(path))
     return True
 
