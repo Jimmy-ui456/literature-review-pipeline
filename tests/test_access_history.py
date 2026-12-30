@@ -27,7 +27,7 @@ class ReadingLists(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         enter_context(self, network_blocked())
-        self.parent = Path(tmp.name)
+        self.parent = Path(tmp.name).resolve()
         self.run = self.parent / "search"
         save(self.run / "screen", records())
         self.catalog = access_batch.catalog(self.run)

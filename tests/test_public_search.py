@@ -52,7 +52,7 @@ class PublicSearchTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.parent = Path(temp.name)
+        self.parent = Path(temp.name).resolve()
         self.terms = "Photonic Fiber\nphotonic fibre\n PHOTONIC FIBER "
         self.query = search.prepare(self.terms, journal_only=True)
 

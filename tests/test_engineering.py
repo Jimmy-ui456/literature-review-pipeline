@@ -58,7 +58,7 @@ class EngineeringAuditTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.doc = self.root / "draft.md"
         self.catalog = self.root / "catalog.json"
         self.source = {"id": "s1", "citation": "Regression source", "journal": "Nanomaterials",

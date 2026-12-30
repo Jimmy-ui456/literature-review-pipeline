@@ -91,7 +91,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
     def test_offline_reuses_a_matching_historical_path_even_after_a_rejection(self):
         for replaced in (False, True):
             with self.subTest(replaced=replaced), tempfile.TemporaryDirectory() as directory:
-                library = Path(directory)
+                library = Path(directory).resolve()
                 old = library / "old.pdf"
                 body = fake_pdf(b"RIGHT")
                 old.write_bytes(body)
@@ -112,7 +112,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
     def test_offline_failed_candidates_leave_an_accurate_audit_and_no_stale_evidence(self):
         for fallback in (None, b"WRONG", b"CORRUPT"):
             with self.subTest(fallback=fallback), tempfile.TemporaryDirectory() as directory:
-                library = Path(directory)
+                library = Path(directory).resolve()
                 old = library / "old.pdf"
                 old.write_bytes(fake_pdf(b"WRONG"))
                 rec = Record(title=TITLE, doi=DOI, pdf_file=str(old), pdf_sha256="f" * 64,
@@ -134,7 +134,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
 
     def test_offline_only_reads_in_library_and_verifies_the_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             library = root / "pdfs"
             library.mkdir()
             outside = root / "external.pdf"
@@ -155,7 +155,7 @@ class PublicationPdfRecoveryTests(unittest.TestCase):
     def test_offline_cli_falls_back_to_matching_local_body_only_when_extracting(self):
         for skip in (False, True):
             with self.subTest(skip=skip), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
+                root = Path(directory).resolve()
                 library = root / "pdfs"
                 library.mkdir()
                 old = library / "old.pdf"

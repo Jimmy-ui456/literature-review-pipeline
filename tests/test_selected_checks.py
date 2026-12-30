@@ -50,7 +50,7 @@ class SelectedCheckTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         enter_context(self, network_blocked())
         enter_context(self, patch.object(search, "MIN_INTERVAL", 0))
         self.original = self.search([sample(n, n != 7) for n in range(1, 8)])
