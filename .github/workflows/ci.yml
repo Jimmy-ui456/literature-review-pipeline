@@ -38,4 +38,4 @@ jobs:
         run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo --require-ocr
       - name: Validate installed wheel
         if: runner.os != 'Linux'
-        run: python dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo
+        run: python -X utf8 dist/ci-release/source/scripts/ci_validate_installed.py --fixture-source dist/ci-release/source --source-root . --demo-out .validation/ci-demo
